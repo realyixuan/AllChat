@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ededed" />
+    <title>AllChat · humans, agents & tools</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2307c160'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%2307c160'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%2307c160'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/css/styles.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <aside class="sidebar" id="sidebar">
+        <header class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="26" height="26"><path d="M5 6h22a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H15l-7 5v-5H5a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z" fill="currentColor"/><circle cx="11" cy="15" r="2" fill="#fff"/><circle cx="19" cy="15" r="2" fill="#fff"/><circle cx="27" cy="15" r="2" fill="#fff"/></svg>
+          </div>
+          <div class="brand-copy">
+            <span class="brand-name">AllChat</span>
+            <span class="brand-sub">humans · agents · tools</span>
+          </div>
+          <div class="brand-actions">
+            <button class="icon-btn" id="new-room-btn" title="New conversation" aria-label="New conversation">
+              <svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="room-search" type="search" placeholder="Search conversations" autocomplete="off" />
+        </div>
+
+        <div class="sidebar-body">
+          <nav class="room-list" id="room-list" aria-label="Conversations"></nav>
+          <div class="contacts-pane" id="contacts-pane" hidden>
+            <div class="contacts-head">
+              <span class="contacts-heading">Contacts</span>
+              <div class="contacts-actions">
+                <button class="btn small" id="add-person-btn" type="button">+ Person</button>
+                <button class="btn small" id="add-tool-btn" type="button">+ Tool</button>
+              </div>
+            </div>
+            <div class="contact-list" id="contact-list" aria-label="People and tools"></div>
+          </div>
+        </div>
+
+        <nav class="sidebar-tabs" id="sidebar-tabs" role="tablist" aria-label="Sidebar sections"></nav>
+
+        <footer class="me-bar" id="me-bar"></footer>
+      </aside>
+
+      <main class="chat" id="chat">
+        <header class="chat-header" id="chat-header"></header>
+        <div class="message-scroll" id="message-scroll">
+          <div class="message-list" id="message-list"></div>
+        </div>
+        <div class="composer-wrap">
+          <div class="reply-bar" id="reply-bar" hidden></div>
+          <div class="mention-pop" id="mention-pop" hidden role="listbox"></div>
+          <div class="composer" id="composer-box">
+            <button class="icon-btn composer-btn" id="mention-btn" title="Mention someone" aria-label="Mention someone">@</button>
+            <textarea id="composer" rows="1" placeholder="Message…" maxlength="20000"></textarea>
+            <div class="composer-side">
+              <div class="to-hint" id="to-hint">To: everyone</div>
+              <button class="send-btn" id="send-btn" title="Send (Enter)">Send</button>
+            </div>
+          </div>
+          <div class="composer-tip">
+            <span><b>Enter</b> to send · <b>Shift+Enter</b> new line</span>
+            <span id="agent-mode-chip" class="agent-mode-chip" title="Agent runtime mode">Agents: all</span>
+          </div>
+        </div>
+      </main>
+
+      <aside class="drawer" id="drawer" hidden aria-label="Room info"></aside>
+    </div>
+
+    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+    <div id="live-region" class="sr-only" aria-live="polite"></div>
+
+    <script src="/vendor/marked.min.js"></script>
+    <script src="/vendor/purify.min.js"></script>
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>

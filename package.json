@@ -1,0 +1,26 @@
+{
+  "name": "allchat",
+  "version": "0.1.4",
+  "private": true,
+  "type": "module",
+  "description": "Agent-oriented team chat: humans, their OpenCode agents, and tool bots in one room.",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "node --watch server/index.mjs",
+    "seed": "node server/seed-cli.mjs",
+    "test": "node --test test/unit.test.mjs test/integration.test.mjs",
+    "test:ui": "node test/ui.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.4",
+    "express": "^4.21.2",
+    "marked": "^15.0.7",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^24.0.0"
+  }
+}

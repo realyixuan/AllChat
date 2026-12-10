@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# AllChat runtime
+node_modules/
+data/
+*.log
+.DS_Store
+
+.artifacts/
