@@ -1,0 +1,146 @@
+"""End-to-end tests for the split deployment: relay + client node."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import subprocess
+import tempfile
+import time
+import unittest
+
+import websockets
+
+from tests.helpers import PROJECT_ROOT, free_port, http_json, start_client, start_relay, wait_for, wait_health
+
+
+class ClientNodeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.relay_port = free_port()
+        cls.client_port = free_port()
+        cls.relay_base = f"http://127.0.0.1:{cls.relay_port}"
+        cls.client_base = f"http://127.0.0.1:{cls.client_port}"
+        cls.relay = start_relay(port=cls.relay_port, data_dir=pathlib.Path(cls.tmp.name))
+        wait_health(cls.relay_base)
+        cls.client = start_client(port=cls.client_port, relay=cls.relay_base)
+        wait_for(
+            lambda: http_json(f"{cls.client_base}/__client")[1].get("ok"),
+            label="client node",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.stop()
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def test_serves_the_web_ui_from_its_own_origin(self):
+        status, _body, headers = http_json(f"{self.client_base}/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("content-type", ""))
+
+    def test_reports_its_relay(self):
+        status, body, _ = http_json(f"{self.client_base}/__client")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["role"], "client")
+        self.assertEqual(body["relay"], self.relay_base)
+        self.assertEqual(body["port"], self.client_port)
+
+    def test_proxies_api_reads(self):
+        status, body, _ = http_json(f"{self.client_base}/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+    def test_proxies_api_writes_to_the_relay(self):
+        unique = f"via-client-{time.time_ns()}"
+        status, body, _ = http_json(
+            f"{self.client_base}/api/rooms/r_dev/messages",
+            method="POST",
+            body={"authorId": "u_alice", "text": unique},
+        )
+        self.assertEqual(status, 201, body)
+        relay_status, relay_body, _ = http_json(f"{self.relay_base}/api/rooms/r_dev/messages?limit=50")
+        self.assertEqual(relay_status, 200)
+        self.assertTrue(any(m["text"] == unique for m in relay_body["messages"]))
+
+    def test_proxies_error_shapes(self):
+        status, body, _ = http_json(f"{self.client_base}/api/does-not-exist")
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["status"], 404)
+
+    def test_tunnels_the_websocket(self):
+        async def scenario():
+            async with websockets.connect(f"ws://127.0.0.1:{self.client_port}/ws") as ws:
+                await ws.send(json.dumps({"type": "hello", "userId": "u_bob"}))
+                hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual(hello["type"], "hello")
+                unique = f"ws-client-{time.time_ns()}"
+                http_json(
+                    f"{self.client_base}/api/rooms/r_dev/messages",
+                    method="POST",
+                    body={"authorId": "u_bob", "text": unique},
+                )
+                while True:
+                    event = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                    if event.get("type") == "message" and event["message"]["text"] == unique:
+                        return True
+
+        self.assertTrue(asyncio.run(scenario()))
+
+    def test_reports_502_and_still_serves_ui_when_relay_is_down(self):
+        # Stop the relay, then prove the API says 502 while the UI still loads.
+        self.relay.stop()
+        try:
+            status, body, _ = http_json(f"{self.client_base}/api/health")
+            self.assertEqual(status, 502)
+            self.assertIn("relay unreachable", body["error"]["message"])
+
+            status, _body, headers = http_json(f"{self.client_base}/")
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", headers.get("content-type", ""))
+        finally:
+            self.relay = start_relay(port=self.relay_port, data_dir=pathlib.Path(self.tmp.name))
+            wait_health(self.relay_base)
+
+
+class InstallerTest(unittest.TestCase):
+    def run_installer(self, script: str, *args: str):
+        return subprocess.run(
+            ["bash", f"deploy/{script}", *args],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_server_unit(self):
+        result = self.run_installer("install-server.sh", "--dry-run", "--port", "9911")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[Unit]", result.stdout)
+        self.assertIn("Description=AllChat relay", result.stdout)
+        self.assertIn("Environment=PORT=9911", result.stdout)
+        self.assertIn("Environment=HOST=0.0.0.0", result.stdout)
+        self.assertIn("Environment=DATA_DIR=/var/lib/allchat", result.stdout)
+        self.assertIn("allchat", result.stdout)
+        self.assertIn("ExecStart=", result.stdout)
+        self.assertIn("WantedBy=multi-user.target", result.stdout)
+
+    def test_client_unit(self):
+        result = self.run_installer(
+            "install-client.sh", "--dry-run", "--relay", "http://10.0.0.5:8899", "--port", "9912"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Description=AllChat client node", result.stdout)
+        self.assertIn("Environment=ALLCHAT_RELAY=http://10.0.0.5:8899", result.stdout)
+        self.assertIn("Environment=PORT=9912", result.stdout)
+
+    def test_invalid_port_is_rejected(self):
+        result = self.run_installer("install-server.sh", "--dry-run", "--port", "abc")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("port must be a number", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

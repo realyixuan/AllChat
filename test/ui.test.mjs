@@ -11,6 +11,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -70,7 +71,11 @@ async function main() {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'allchat-ui-'));
   const base = `http://127.0.0.1:${port}`;
   let logs = '';
-  const serverProc = spawn(process.execPath, ['server/index.mjs'], {
+  // The relay is Python now; this file only drives Chromium against it.
+  const python = existsSync(path.join(PROJECT_ROOT, '.venv', 'bin', 'python'))
+    ? path.join(PROJECT_ROOT, '.venv', 'bin', 'python')
+    : 'python3';
+  const serverProc = spawn(python, ['-m', 'allchat', 'relay'], {
     cwd: PROJECT_ROOT,
     env: {
       ...process.env,

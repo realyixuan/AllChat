@@ -1,24 +1,20 @@
 {
   "name": "allchat",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "private": true,
-  "type": "module",
-  "description": "Agent-oriented team chat: humans, their OpenCode agents, and tool bots in one room.",
+  "description": "Agent-oriented team chat: a Python message-switching relay, per-host client nodes that serve the web UI, and tool bots.",
   "scripts": {
-    "start": "node server/index.mjs",
-    "dev": "node --watch server/index.mjs",
-    "seed": "node server/seed-cli.mjs",
-    "test": "node --test test/unit.test.mjs test/integration.test.mjs",
+    "setup": "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt",
+    "start": ".venv/bin/python -m allchat relay",
+    "start:relay": ".venv/bin/python -m allchat relay",
+    "start:client": ".venv/bin/python -m allchat client",
+    "test": ".venv/bin/python -m unittest discover -s tests -v",
+    "test:relay": ".venv/bin/python -m unittest tests.test_relay -v",
+    "test:client": ".venv/bin/python -m unittest tests.test_client -v",
     "test:ui": "node test/ui.test.mjs"
   },
   "engines": {
-    "node": ">=20"
-  },
-  "dependencies": {
-    "dompurify": "^3.2.4",
-    "express": "^4.21.2",
-    "marked": "^15.0.7",
-    "ws": "^8.18.0"
+    "python": ">=3.10"
   },
   "devDependencies": {
     "puppeteer-core": "^24.0.0"

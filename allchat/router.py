@@ -1,0 +1,149 @@
+"""Mention parsing and the server-authoritative dispatch plan.
+
+Everything here is pure: no I/O, no globals mutated. The relay calls
+:func:`plan_dispatch` to decide which agents and tools a stored message wakes.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable
+
+from .config import MAX_HOPS
+
+# Deliberately ASCII: JavaScript's ``\w`` is [A-Za-z0-9_], and the UI relies on
+# the same boundaries (for example, an email address is not a mention).
+MENTION_RE = re.compile(r"(^|[^A-Za-z0-9_@/])@([a-z0-9][a-z0-9_-]{0,31})", re.IGNORECASE)
+ALL_TOKENS = {"all", "everyone", "channel", "here"}
+
+FENCE_RE = re.compile(r"```[\s\S]*?```")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+
+
+def strip_code(text: Any) -> str:
+    """Blank out fenced and inline code so ``@name`` inside code is not a mention."""
+    source = "" if text is None else str(text)
+    source = FENCE_RE.sub(lambda match: " " * len(match.group(0)), source)
+    return INLINE_CODE_RE.sub(lambda match: " " * len(match.group(0)), source)
+
+
+def extract_mentions(text: Any, users: Iterable[dict]) -> dict:
+    scan = strip_code(text)
+    by_handle = {user["handle"].lower(): user for user in users}
+    mentioned: list[str] = []
+    unknown: list[str] = []
+    mention_all = False
+
+    for match in MENTION_RE.finditer(scan):
+        handle = match.group(2).lower()
+        if handle in ALL_TOKENS:
+            mention_all = True
+            continue
+        user = by_handle.get(handle)
+        if user:
+            if user["id"] not in mentioned:
+                mentioned.append(user["id"])
+        elif handle not in unknown:
+            unknown.append(handle)
+
+    return {"mentionedIds": mentioned, "mentionAll": mention_all, "unknownHandles": unknown}
+
+
+def strip_mentions(text: Any, users: Iterable[dict]) -> str:
+    """Turn ``"@redis GET deploy:version"`` into ``"GET deploy:version"``."""
+    known = {user["handle"].lower() for user in users}
+    source = "" if text is None else str(text)
+
+    def replace(match: re.Match) -> str:
+        prefix, handle = match.group(1), match.group(2).lower()
+        if handle in ALL_TOKENS or handle in known:
+            return prefix
+        return match.group(0)
+
+    stripped = MENTION_RE.sub(replace, source)
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+    return stripped.strip()
+
+
+def is_agent_eligible(user: dict | None) -> bool:
+    if not user or user.get("kind") != "human":
+        return False
+    agent = user.get("agent") or {}
+    return bool(agent.get("enabled")) and agent.get("trigger") != "off"
+
+
+def plan_dispatch(
+    *,
+    message: dict,
+    room: dict,
+    users: list[dict],
+    parent: dict | None = None,
+    max_hops: int = MAX_HOPS,
+) -> dict:
+    """Decide which tools run and which agents are woken. No side effects."""
+    plan: dict = {"agentJobs": [], "toolJobs": [], "blockedBy": None}
+    if not message or not room or message.get("kind") == "system":
+        return plan
+    if (message.get("meta") or {}).get("seeded"):
+        return plan
+    if int(message.get("depth") or 0) >= max_hops:
+        plan["blockedBy"] = "max-hops"
+        return plan
+
+    by_id = {user["id"]: user for user in users}
+    explicit = set(message.get("mentions") or [])
+    responders = set(message.get("responders") or [])
+    is_tool_result = message.get("kind") == "tool"
+    is_agent_message = message.get("kind") == "agent"
+
+    for member_id in room.get("memberIds") or []:
+        if member_id == message.get("authorId"):
+            continue
+        member = by_id.get(member_id)
+        if not member:
+            continue
+
+        if member.get("kind") == "tool":
+            if member_id in explicit:
+                plan["toolJobs"].append({"user": member, "reason": "mention"})
+            continue
+
+        if member.get("kind") != "human" or not is_agent_eligible(member):
+            continue
+
+        is_tool_callback = bool(
+            is_tool_result and parent and parent.get("kind") == "agent" and parent.get("authorId") == member_id
+        )
+
+        if is_tool_result and not is_tool_callback:
+            continue
+        if is_agent_message and member_id not in explicit and not is_tool_callback:
+            continue
+        if member_id in responders and not is_tool_callback:
+            continue
+
+        reason = None
+        if is_tool_callback:
+            reason = "tool-result"
+        elif member_id in explicit:
+            reason = "mention"
+        elif not explicit and message.get("kind") == "human" and room.get("type") == "dm":
+            reason = "dm"
+        elif (
+            not explicit
+            and message.get("kind") == "human"
+            and (member.get("agent") or {}).get("trigger") == "all"
+        ):
+            reason = "trigger-all"
+
+        if reason:
+            plan["agentJobs"].append({"user": member, "reason": reason})
+
+    return plan
+
+
+def is_addressed(message: dict, user_id: str) -> bool:
+    mentions = message.get("mentions") or []
+    if not mentions:
+        return True
+    return user_id in mentions

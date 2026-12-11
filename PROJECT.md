@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.4 · **Status:** Implemented (v0.1.4) · **Last updated:** 2026-12-09
+> **Version:** 1.6 · **Status:** Implemented (v0.2.0, Python) · **Last updated:** 2026-12-11
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -21,21 +21,34 @@ agent. Agents are external services — currently **OpenCode** — and the brows
 agent runtime invokes them through the OpenCode HTTP API (with a thin credential-
 injecting proxy to avoid CORS and key exposure in every request).
 
+Deployments can be split: the relay only switches messages, and each host runs a
+**client node** that connects to the relay and serves the web UI on that host, so a
+browser only ever talks to a machine on its own network.
+
 ```text
-┌────────────┐   @mention / text    ┌────────────────────┐
-│  Browser   │ ───────────────────► │  AllChat relay     │
-│  (WeChat-  │ ◄─────────────────── │  Express + WS      │
-│   like UI) │   message / job      │  JSON persistence  │
-└─────┬──────┘                      └──────┬─────────────┘
-      │ agent runtime (browser JS)          │ tool exec (server)
-      │ POST /api/agent/invoke              │ spawn configured script
-      ▼                                     ▼
-┌──────────────┐                      ┌──────────────┐
-│  OpenCode    │                      │ redis-tool   │
-│  HTTP API    │                      │ ops-tool     │
-│  (per user)  │                      │ ci-tool      │
-└──────────────┘                      └──────────────┘
+┌────────────┐   http://this-host:8900  ┌──────────────────┐
+│  Browser   │ ◄─────────────────────── │  Client node      │
+│  (WeChat-  │   static UI + /api + /ws │  client/          │
+│   like UI) │ ───────────────────────► │  FastAPI + proxy  │
+└─────┬──────┘                          └────────┬─────────┘
+      │ agent runtime (browser JS)               │ HTTP + WS proxy
+      │ POST /api/agent/invoke                   ▼
+      │                                 ┌──────────────────┐
+      │                                 │  Relay           │
+      │                                 │  allchat/relay   │
+      │                                 │  routing + store │
+      │                                 └────────┬─────────┘
+      ▼                                          │ tool exec
+┌──────────────┐                                 ▼
+│  OpenCode    │                          ┌──────────────┐
+│  HTTP API    │                          │ redis-tool   │
+│  (per user)  │                          │ ops-tool     │
+└──────────────┘                          │ ci-tool      │
+                                          └──────────────┘
 ```
+
+A single process can still do everything (`python -m allchat relay`), which is the
+mode used by the tests and by a laptop demo.
 
 ---
 
@@ -231,9 +244,11 @@ Safety rules:
 | Component | Responsibility | Tech |
 |-----------|----------------|------|
 | **Web client** (`web/`) | WeChat-like UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
-| **Relay server** (`server/`) | Static hosting, REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence | Node.js 20+, Express 4, `ws` |
+| **Relay server** (`allchat/relay.py`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. Also serves the web assets in single-process mode | Python ≥ 3.10, FastAPI, uvicorn |
+| **Client node** (`allchat/client_node.py`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
+| **Installers** (`deploy/`) | Install relay or client node as a systemd service, with `--dry-run`, `--uninstall`, `--purge` | Bash |
 | **OpenCode** | LLM agent sessions, tools, model access | External HTTP service (V2 API) |
-| **Tool scripts** (`tools/`) | Redis queries, host operations, mock CI | Node.js scripts reading env |
+| **Tool scripts** (`tools/*.py`) | Redis queries, host operations, mock CI | Python scripts reading `ALLCHAT_*` env |
 
 ### 5.2 Key design decisions
 
@@ -249,7 +264,7 @@ Safety rules:
 - **Tools are users.** Tool participants share the same membership, mention and
   message model; only their executor differs.
 - **JSON store.** Simple, inspectable, zero native dependencies, good enough for a
-  team room. The store interface is isolated in `server/store.mjs` for a future
+  team room. The store interface is isolated in `allchat/store.py` for a future
   SQLite swap.
 
 ### 5.3 Agent runtime protocol
@@ -331,6 +346,31 @@ states that the tool has answered, includes the original request and the tool ou
 fenced block, and instructs the agent not to call that tool again but to finish with the
 final answer. The relay also records the originating human message so the agent stays on
 task.
+
+### 5.6 Client node (split deployment)
+
+`allchat/client_node.py` is the per-host edge. It exists so a person's browser never has to
+reach the relay directly, which matters when the relay is on another machine, another
+subnet, or behind a firewall.
+
+- **Origin** — serves `web/` from its own address, so the browser's origin is
+  `http://<this-host>:8900`. No CORS configuration is involved anywhere.
+- **API proxy** — every `/api/*` request is forwarded to the relay with the original
+  method, path, query and body. Hop-by-hop headers are dropped; `Host` is rewritten.
+- **WebSocket tunnel** — `/ws` upgrades are tunnelled at the TCP level: the upgrade
+  request is replayed against the relay and the two sockets are piped together. The
+  relay's `hello`/`message`/`presence` protocol is unchanged.
+- **No state** — the node does not cache or replicate rooms or messages. Restarting it
+  loses nothing; the relay remains the only source of truth.
+- **Identity endpoint** — `GET /__client` returns `{role, version, relay, port, uptime}`
+  so an operator can verify which relay a host is attached to.
+- **Failure behaviour** — if the relay is unreachable, API calls return `502` with a
+  JSON error naming the relay, while the web UI itself keeps loading.
+- **Configuration** — `--relay`, `--port`, `--host`, or `ALLCHAT_RELAY` / `PORT` / `HOST`.
+  It binds `0.0.0.0` by default, like the relay.
+
+Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
+`deploy/install-client.sh` install either role as a systemd unit.
 
 ---
 
@@ -455,34 +495,64 @@ AllChat v1 is a **trusted-LAN demo**, not an internet-facing product.
   `opencode service status` and reads `~/.config/opencode/service.json` (or
   `$XDG_CONFIG_HOME/opencode/service.json`) to fill agent endpoints for seeded
   users. Failure is non-fatal.
-- `npm run seed -- --reset` wipes and reseeds demo data.
+- Delete `DATA_DIR/store.json` (with the relay stopped) to reseed the demo dataset.
+- Python dependencies live in `requirements.txt`; `npm run setup` creates `.venv` and installs them.
 
 ---
 
 ## 11. Running
 
+Single process (relay + web UI, the mode the tests use):
+
 ```bash
-npm install
+npm run setup        # python3 -m venv .venv && pip install -r requirements.txt
 npm start            # http://0.0.0.0:8899  → LAN http://<host-ip>:8899
-npm test             # unit + integration (mock OpenCode)
-npm run test:ui      # optional headless-browser smoke test
+npm test             # unittest: router, tools, relay, client node, installers
+npm run test:ui      # optional headless-browser smoke test (needs Node + Chromium)
 ```
 
-Requirements: Node.js ≥ 20, a running OpenCode service for live agents, and Redis
+Split deployment (relay switches messages, each host runs a client node):
+
+```bash
+# on the relay host
+PORT=8899 npm run start:relay
+
+# on each user's host — this is what the browser opens
+npm run start:client -- --relay http://<relay-host>:8899 --port 8900
+# → http://0.0.0.0:8900, LAN http://<this-host>:8900
+```
+
+As systemd services (see `DEPLOY.md`):
+
+```bash
+sudo ./deploy/install-server.sh --port 8899
+sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900
+```
+
+Requirements: Python ≥ 3.10, a running OpenCode service for live agents, and Redis
 for the demo `@redis` tool (the tool prints a helpful error if unavailable).
+Node.js is only needed for the optional browser smoke test.
 
 ---
 
 ## 12. Testing strategy
 
-1. **Unit** — mention parsing (boundaries, code blocks, case), command extraction,
-   shell-safe template substitution, trigger/eligibility rules, hop guards.
-2. **Integration** — boot the relay with a temp data dir and a mock OpenCode
-   server; send a message mentioning a tool; assert the tool reply is posted; invoke
-   an agent; assert the reply is stored and mentions in it are routed.
-3. **UI smoke** — headless Chromium: load the page, send `@redis PING`, see the
-   tool card, open settings, switch identity, capture screenshots.
-4. **Manual live** — real OpenCode agent + real Redis tool, verifying the
+`npm test` runs `python -m unittest discover -s tests`:
+
+1. **Router** — mention boundaries, code-block exclusion, unknown handles, all-tokens,
+   shell-safe mention stripping, trigger/DM/tool-callback dispatch, hop guards.
+2. **Tools** — env delivery, template quoting, exit codes, process-group timeout,
+   ANSI stripping and truncation.
+3. **Relay** — boot a real relay subprocess with a temp data dir; health, bootstrap
+   shape, message post/read, mention resolution, client-id dedupe, tool execution
+   (a tool mention produces a tool reply), JSON 404s, and a WebSocket broadcast.
+4. **Client node** — boot a real relay and client node on free ports; the node serves
+   the UI from its own origin, proxies reads/writes/error shapes, bridges the
+   WebSocket, returns `502` while still serving the UI when the relay dies, and both
+   installers render valid systemd units and reject bad input.
+5. **UI smoke** (`npm run test:ui`) — headless Chromium against a Python relay:
+   the same page, tool card, identity switch and sanitisation checks as before.
+6. **Manual live** — real OpenCode agent + real Redis tool, verifying the
    agent → tool → agent loop.
 
 ---
@@ -508,3 +578,5 @@ for the demo `@redis` tool (the tool prints a helpful error if unavailable).
 | 1.2 | 2026-12-09 | Participant browsing moved into a WeChat-style sidebar: Chats/Contacts tabs, Contacts lists people and tool users in the side panel, unread badge on the tab bar, contacts search and add/edit actions. |
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
+| 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.6 | 2026-12-11 | Both roles rewritten in Python: FastAPI relay (`allchat/relay.py`) with the same REST/WS contract, and a FastAPI client node (`allchat/client_node.py`). Demo tools ported to Python. Installers now build a venv and start `python -m allchat`, systemd units updated, Node server and its `.mjs` tests removed, test suite replaced with `unittest` (router, tools, relay, client node, installers). Version 0.2.0. |

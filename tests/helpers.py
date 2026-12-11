@@ -1,0 +1,133 @@
+"""Shared helpers for the integration tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
+PYTHON = str(PROJECT_ROOT / ".venv" / "bin" / "python")
+if not pathlib.Path(PYTHON).exists():
+    PYTHON = sys.executable
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_for(predicate, *, timeout: float = 20.0, interval: float = 0.1, label: str = "condition"):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            value = predicate()
+            if value:
+                return value
+        except Exception as error:  # noqa: BLE001 - retries are the point
+            last_error = error
+        time.sleep(interval)
+    raise TimeoutError(f"timed out waiting for {label}" + (f": {last_error}" if last_error else ""))
+
+
+def _maybe_json(raw: str):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def http_json(url: str, *, method: str = "GET", body: dict | None = None, timeout: float = 10.0):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        request.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+            return response.status, _maybe_json(raw), dict(response.headers)
+    except urllib.error.HTTPError as error:
+        raw = error.read().decode("utf-8", "replace")
+        return error.code, _maybe_json(raw), dict(error.headers)
+
+
+class Process:
+    """A child process with captured output."""
+
+    def __init__(self, argv: list[str], env: dict | None = None, cwd: pathlib.Path | None = None):
+        self.output = ""
+        self.process = subprocess.Popen(
+            argv,
+            cwd=str(cwd or PROJECT_ROOT),
+            env={**os.environ, **(env or {})},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        import threading
+
+        self._thread = threading.Thread(target=self._drain, daemon=True)
+        self._thread.start()
+
+    def _drain(self) -> None:
+        assert self.process.stdout is not None
+        try:
+            for line in self.process.stdout:
+                self.output += line
+        except ValueError:
+            pass
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        if self.process.stdout is not None:
+            try:
+                self.process.stdout.close()
+            except ValueError:
+                pass
+
+    def __enter__(self) -> "Process":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.stop()
+
+
+def start_relay(*, port: int, data_dir: pathlib.Path) -> Process:
+    return Process(
+        [PYTHON, "-m", "allchat", "relay"],
+        env={
+            "PORT": str(port),
+            "HOST": "127.0.0.1",
+            "DATA_DIR": str(data_dir),
+            "ALLCHAT_DISABLE_AUTODETECT": "1",
+        },
+        cwd=PROJECT_ROOT,
+    )
+
+
+def start_client(*, port: int, relay: str) -> Process:
+    return Process(
+        [PYTHON, "-m", "allchat", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"],
+        cwd=PROJECT_ROOT,
+    )
+
+
+def wait_health(base: str) -> None:
+    wait_for(lambda: http_json(f"{base}/api/health")[1].get("ok"), label=f"relay health at {base}")

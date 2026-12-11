@@ -1,0 +1,392 @@
+"""Minimal OpenCode V2 HTTP client plus the AllChat prompt contract."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import pathlib
+import re
+import shutil
+import time
+import urllib.parse
+from datetime import datetime
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+from .util import is_safe_agent_url, truncate
+
+
+class OpencodeError(Exception):
+    def __init__(self, message: str, *, status: int = 502, tag: str | None = None, body: Any = None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.tag = tag
+        self.body = body
+
+
+def normalize_url(raw: Any) -> str:
+    url = str(raw or "").strip().rstrip("/")
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = f"http://{url}"
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = parts.hostname or ""
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    netloc = host
+    if parts.port:
+        netloc = f"{host}:{parts.port}"
+    rebuilt = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return rebuilt.rstrip("/")
+
+
+def parse_model_ref(value: Any) -> dict | None:
+    if not value:
+        return None
+    if isinstance(value, dict) and value.get("providerID") and value.get("modelID"):
+        out = {"providerID": value["providerID"], "id": value["modelID"]}
+        if value.get("variant"):
+            out["variant"] = value["variant"]
+        return out
+    text = str(value).strip()
+    if not text:
+        return None
+    if "/" in text:
+        provider, _, model = text.partition("/")
+        if provider:
+            return {"providerID": provider, "id": model}
+    return {"providerID": text, "id": text}
+
+
+async def detect_local_opencode() -> dict:
+    """Discover the local OpenCode service URL and Basic-auth password."""
+    env_url = os.environ.get("OPENCODE_URL")
+    if env_url:
+        return {
+            "url": normalize_url(env_url),
+            "username": os.environ.get("OPENCODE_USERNAME") or "opencode",
+            "password": os.environ.get("OPENCODE_PASSWORD") or "",
+            "source": "env",
+        }
+
+    url = ""
+    source = ""
+    executable = shutil.which("opencode")
+    if executable:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                executable,
+                "service",
+                "status",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+            match = re.search(r"https?://\S+", stdout.decode("utf-8", "replace"))
+            if match:
+                url = normalize_url(match.group(0))
+                source = "service-status"
+        except (OSError, asyncio.TimeoutError):
+            pass
+
+    password = ""
+    candidates = []
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        candidates.append(pathlib.Path(xdg) / "opencode")
+    candidates.append(pathlib.Path.home() / ".config" / "opencode")
+    for directory in candidates:
+        config = directory / "service.json"
+        try:
+            parsed = json.loads(config.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if parsed.get("password"):
+            password = str(parsed["password"])
+        if not url and parsed.get("port"):
+            url = normalize_url(f"http://127.0.0.1:{parsed['port']}")
+        if not url and parsed.get("url"):
+            url = normalize_url(parsed["url"])
+        if password:
+            source = source or "service-config"
+        break
+
+    return {
+        "url": url,
+        "username": os.environ.get("OPENCODE_USERNAME") or "opencode",
+        "password": password,
+        "source": source or "none",
+    }
+
+
+class OpencodeClient:
+    def __init__(self, url: str, username: str = "opencode", password: str = "", request_timeout: float = 20.0):
+        if not is_safe_agent_url(url):
+            raise OpencodeError("Agent URL must be a valid http(s) URL that is not a metadata endpoint.", status=400)
+        self.url = normalize_url(url)
+        self.username = username or "opencode"
+        self.password = password or ""
+        self.request_timeout = request_timeout
+
+    def _auth_header(self) -> dict:
+        token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
+        return {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
+
+    async def _request(self, pathname: str, *, method: str = "GET", body: Any = None, timeout: float | None = None) -> Any:
+        try:
+            async with httpx.AsyncClient(timeout=timeout or self.request_timeout) as client:
+                response = await client.request(
+                    method,
+                    f"{self.url}{pathname}",
+                    headers=self._auth_header(),
+                    content=None if body is None else json.dumps(body),
+                )
+        except httpx.TimeoutException:
+            raise OpencodeError("OpenCode request timed out.", status=504) from None
+        except httpx.HTTPError as error:
+            raise OpencodeError(f"Cannot reach OpenCode at {self.url}: {error}", status=502) from None
+
+        raw = response.text
+        data: Any = None
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = {"raw": raw}
+
+        if response.status_code >= 400:
+            detail = (data or {}).get("message") if isinstance(data, dict) else None
+            detail = detail or (data or {}).get("raw") if isinstance(data, dict) else None
+            detail = detail or response.reason_phrase
+            raise OpencodeError(
+                f"OpenCode {response.status_code}: {str(detail)[:300]}",
+                status=response.status_code,
+                tag=(data or {}).get("_tag") if isinstance(data, dict) else None,
+                body=data,
+            )
+        return data
+
+    async def info(self) -> Any:
+        return await self._request("/api/info", timeout=8)
+
+    async def models(self) -> list:
+        result = await self._request("/api/model", timeout=15)
+        return (result or {}).get("data") or []
+
+    async def agents(self) -> list:
+        result = await self._request("/api/agent", timeout=10)
+        return (result or {}).get("data") or []
+
+    async def create_session(self, *, title: str, model: dict | None = None, agent_id: str | None = None, directory: str | None = None) -> Any:
+        body: dict = {"title": title}
+        if model:
+            body["model"] = model
+        if agent_id:
+            body["agent"] = agent_id
+        if directory:
+            body["location"] = {"directory": directory}
+        result = await self._request("/api/session", method="POST", body=body)
+        return (result or {}).get("data")
+
+    async def prompt(self, session_id: str, text: str) -> Any:
+        return await self._request(
+            f"/api/session/{urllib.parse.quote(session_id, safe='')}/prompt",
+            method="POST",
+            body={"text": text},
+            timeout=20,
+        )
+
+    async def messages(self, session_id: str, limit: int = 60) -> list:
+        result = await self._request(
+            f"/api/session/{urllib.parse.quote(session_id, safe='')}/message?limit={limit}&order=desc",
+            timeout=15,
+        )
+        return (result or {}).get("data") or []
+
+    async def delete_session(self, session_id: str) -> Any:
+        return await self._request(
+            f"/api/session/{urllib.parse.quote(session_id, safe='')}",
+            method="DELETE",
+            timeout=10,
+        )
+
+    async def wait_for_reply(
+        self,
+        session_id: str,
+        *,
+        since: int,
+        timeout_ms: int = 180_000,
+        poll_ms: int = 1_000,
+        on_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict:
+        deadline = time.monotonic() + timeout_ms / 1000
+        latest_text = ""
+        latest_assistant = None
+
+        while time.monotonic() < deadline:
+            listing = await self.messages(session_id)
+            assistants = sorted(
+                (
+                    message
+                    for message in listing
+                    if message.get("type") == "assistant" and ((message.get("time") or {}).get("created") or 0) >= since
+                ),
+                key=lambda message: (message.get("time") or {}).get("created") or 0,
+            )
+            assistant = assistants[-1] if assistants else None
+
+            if assistant:
+                latest_assistant = assistant
+                text = assistant_text(assistant)
+                if text and text != latest_text:
+                    latest_text = text
+                    if on_delta:
+                        await on_delta(text)
+                if assistant.get("error"):
+                    error = assistant["error"]
+                    detail = (
+                        ((error.get("data") or {}).get("message"))
+                        if isinstance(error, dict)
+                        else None
+                    ) or (error.get("message") if isinstance(error, dict) else None) or (error.get("name") if isinstance(error, dict) else None) or json.dumps(error)
+                    raise OpencodeError(f"Agent error: {str(detail)[:400]}", status=502)
+
+                assistant_created = (assistant.get("time") or {}).get("created") or 0
+                idle_after = any(
+                    message.get("type") == "idle" and ((message.get("time") or {}).get("created") or 0) >= assistant_created
+                    for message in listing
+                )
+                finished = bool(assistant.get("time", {}).get("completed")) if isinstance(assistant.get("time"), dict) else False
+                if (finished or idle_after) and assistant.get("finish") != "tool-calls":
+                    return {"text": text or "(the agent returned no text)", "message": assistant, "partial": False}
+
+            await asyncio.sleep(poll_ms / 1000)
+
+        if latest_assistant:
+            return {
+                "text": latest_text or "(the agent is still working)",
+                "message": latest_assistant,
+                "partial": True,
+            }
+        raise OpencodeError("Agent did not reply before the timeout.", status=504)
+
+
+def assistant_text(message: dict | None) -> str:
+    if not message or not isinstance(message.get("content"), list):
+        return ""
+    parts = [
+        part["text"]
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+    ]
+    return "".join(parts).strip()
+
+
+def summarize_models(models: list) -> list:
+    return [
+        {
+            "id": f"{model.get('providerID')}/{model.get('modelID')}",
+            "name": model.get("name") or model.get("modelID"),
+            "providerID": model.get("providerID"),
+            "modelID": model.get("modelID"),
+            "status": model.get("status"),
+            "variants": [variant.get("id") for variant in model.get("variants") or []],
+        }
+        for model in models
+    ]
+
+
+def _short_time(timestamp: int) -> str:
+    moment = datetime.fromtimestamp(timestamp / 1000)
+    return f"{moment.hour:02d}:{moment.minute:02d}"
+
+
+def _one_line(text: Any, limit: int = 320) -> str:
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    return truncate(compact, limit)[0]
+
+
+def _format_transcript(messages: list[dict], users_by_id: dict, limit: int = 14) -> str:
+    lines = []
+    for message in messages[-limit:]:
+        author = users_by_id.get(message.get("authorId"))
+        who = f"@{author['handle']}" if author else message.get("authorId")
+        suffix = " [tool output]" if message.get("kind") == "tool" else " [agent]" if message.get("kind") == "agent" else ""
+        lines.append(f"[{_short_time(message.get('createdAt') or 0)}] {who}{suffix}: {_one_line(message.get('text'))}")
+    return "\n".join(lines)
+
+
+def build_agent_prompt(
+    *,
+    owner: dict,
+    room: dict,
+    users: list[dict],
+    transcript_messages: list[dict],
+    message: dict,
+    reason: str,
+    original_request: str | None = None,
+) -> str:
+    """The prompt frame sent to OpenCode: who the agent is, who is present, how to call tools."""
+    users_by_id = {user["id"]: user for user in users}
+    author = users_by_id.get(message.get("authorId"))
+    author_label = f"@{author['handle']}" if author else "someone"
+
+    participant_lines = []
+    for member_id in room.get("memberIds") or []:
+        member = users_by_id.get(member_id)
+        if not member:
+            continue
+        if member.get("kind") == "tool":
+            participant_lines.append(
+                f"- @{member['handle']} — Tool: {member['displayName']}. "
+                f'Invoke with "@{member["handle"]} <command>". {((member.get("tool") or {}).get("description")) or ""}'
+            )
+        else:
+            agent_flag = " · has an agent" if (member.get("agent") or {}).get("enabled") else ""
+            participant_lines.append(
+                f"- @{member['handle']} — {member['displayName']} · {member.get('role') or 'member'}{agent_flag}"
+            )
+    participants = "\n".join(participant_lines)
+
+    transcript = _format_transcript(transcript_messages, users_by_id)
+    tool_result = reason == "tool-result" or message.get("kind") == "tool"
+
+    header = (
+        f'[AllChat] You are the personal agent of @{owner["handle"]} '
+        f'({owner["displayName"]} · {owner.get("role") or "team member"}) in the AllChat room "#{room["name"]}".\n'
+        f"You speak on {owner['displayName']}'s behalf. Be concise, practical and format the answer as Markdown.\n\n"
+        f"Participants in this room:\n{participants}\n\n"
+        f"Recent conversation (oldest first, for context):\n{transcript or '(no earlier messages)'}"
+    )
+
+    if tool_result:
+        original = f"\nOriginal request:\n{original_request}\n" if original_request else ""
+        return (
+            f"{header}\n\n"
+            f"A tool you called has now answered.{original}\n"
+            f"Tool result from {author_label}:\n"
+            f"```\n{message.get('text')}\n```\n\n"
+            "Finish the task now:\n"
+            "1. Answer the original request using the tool output above. Treat it as authoritative.\n"
+            f"2. Do NOT call {author_label} again for this question, and do not repeat the same command.\n"
+            "3. If the tool failed, say what failed and suggest the next step.\n"
+            "4. Reply with the final answer only — no name prefix, no \"Agent:\" prefix. Markdown is welcome."
+        )
+
+    return (
+        f"{header}\n\n"
+        f"New message:\n{author_label}: {message.get('text')}\n\n"
+        "A new message is addressed to you. Answer it as the owner's delegate.\n\n"
+        "Rules:\n"
+        f"1. Reply with the answer only. Do not prefix it with your name, \"@{owner['handle']}:\", or \"Agent:\".\n"
+        "2. If you need live data or an action, put the tool call on its own line, for example: @redis GET deploy:version\n"
+        "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
+        "4. Mention a teammate with @handle only when they must act; otherwise answer the room.\n"
+        "5. Keep it under ~200 words unless the question needs more detail. Use Markdown tables/code when useful."
+    )

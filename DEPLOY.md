@@ -1,0 +1,245 @@
+# Deploying AllChat
+
+AllChat can run as one process (laptop demo) or as two roles:
+
+```
+[ browser ] --http--> [ client node, port 8900 ] --proxy--> [ relay, port 8899 ]
+   user's host              user's host                       one host anywhere
+```
+
+- **Relay** — owns rooms, messages, routing, tools and persistence. It is the only
+  source of truth.
+- **Client node** — one per user host. Serves the web UI from its own address and
+  forwards `/api/*` and `/ws` to the relay. It stores nothing.
+
+Users open `http://<their-own-host>:8900`. The relay does not need to be reachable
+from their browser.
+
+Both roles are Python (FastAPI + uvicorn).
+
+---
+
+## 1. Requirements
+
+| Item | Requirement |
+|------|-------------|
+| OS | Linux with systemd |
+| Python | ≥ 3.10 with `venv` (`python3 -m venv --help`) |
+| Privileges | `root` for the installers (`sudo`) |
+| Network | Relay reachable from each client node on the relay port |
+
+Optional, only for live agent replies:
+
+- An OpenCode service reachable from the browser (or via the relay proxy).
+- Redis if you want the demo `@redis` tool to answer.
+
+Node.js is **not** required at runtime. It is only used by the optional browser
+smoke test (`npm run test:ui`).
+
+---
+
+## 2. Install the relay
+
+On the machine that will switch messages:
+
+```bash
+git clone <repo> allchat && cd allchat
+sudo ./deploy/install-server.sh --port 8899
+```
+
+Defaults: prefix `/opt/allchat`, service user `allchat`, data dir `/var/lib/allchat`.
+
+Useful flags:
+
+```bash
+sudo ./deploy/install-server.sh --port 8899 --prefix /opt/allchat --user allchat
+./deploy/install-server.sh --port 8899 --dry-run    # print the unit, change nothing
+```
+
+Verify:
+
+```bash
+curl -s http://127.0.0.1:8899/api/health
+# {"ok":true,"version":"0.2.0",...}
+
+systemctl status allchat-server --no-pager
+journalctl -u allchat-server -f
+```
+
+The relay prints every LAN URL it is reachable on at boot, and binds `0.0.0.0`.
+
+---
+
+## 3. Install a client node
+
+On each host where people chat:
+
+```bash
+git clone <repo> allchat && cd allchat
+sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900
+```
+
+Verify the node and its uplink:
+
+```bash
+curl -s http://127.0.0.1:8900/__client
+# {"ok":true,"role":"client","version":"0.2.0","relay":"http://...:8899",...}
+
+curl -s http://127.0.0.1:8900/api/health   # proxied from the relay
+```
+
+Then open the UI from any machine that can reach the host:
+
+```
+http://<client-host>:8900
+```
+
+---
+
+## 4. What the installers do
+
+1. Check root, `python3` ≥ 3.10 and `venv`.
+2. Create the system service account (`allchat`, no login shell).
+3. Copy the project to `/opt/allchat` (excluding `.git`, `.venv`, `node_modules`,
+   `data`, `.artifacts`).
+4. Create `/opt/allchat/.venv` and `pip install -r requirements.txt` into it.
+5. Create `/var/lib/allchat` (mode `0750`, owned by the service user) — relay only.
+6. Write `/etc/systemd/system/allchat-{server,client}.service`.
+7. `systemctl daemon-reload` + `enable --now`.
+8. Print the unit path, log command and restart command.
+
+The rendered unit looks like:
+
+```ini
+[Unit]
+Description=AllChat client node (web UI + relay uplink)
+After=network-online.target
+
+[Service]
+Type=simple
+User=allchat
+Group=allchat
+WorkingDirectory=/opt/allchat
+Environment=ALLCHAT_RELAY=http://chat.lan:8899
+Environment=PORT=8900
+Environment=HOST=0.0.0.0
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/allchat/.venv/bin/python -m allchat client
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The interpreter is pinned to the virtualenv created at install time, so the service
+never depends on a user's shell `PATH`.
+
+---
+
+## 5. Operations
+
+```bash
+# status / logs
+systemctl status allchat-server
+journalctl -u allchat-server -f --since today
+
+# restart after changing a unit or config
+systemctl restart allchat-client
+
+# stop without disabling
+systemctl stop allchat-client
+```
+
+Ports to open on the firewall:
+
+| Host | Port | Protocol | Who connects |
+|------|------|----------|--------------|
+| relay | 8899 | TCP (HTTP + WS) | client nodes |
+| client node | 8900 | TCP (HTTP + WS) | browsers |
+
+Only the client port needs to be reachable by users. The relay port can stay on a
+private network.
+
+### Upgrading
+
+```bash
+cd allchat && git pull
+sudo ./deploy/install-server.sh --port 8899      # or install-client.sh with its flags
+systemctl restart allchat-server
+```
+
+The installer re-copies the tree, recreates the virtualenv if needed and reinstalls
+`requirements.txt`. Chat data in `/var/lib/allchat` is not touched.
+
+### Uninstalling
+
+```bash
+sudo ./deploy/install-server.sh --uninstall           # stop, disable, remove unit
+sudo ./deploy/install-server.sh --uninstall --purge   # also delete /opt/allchat
+```
+
+`/var/lib/allchat` (message history) is never deleted automatically. Remove it by
+hand if you really mean to.
+
+---
+
+## 6. Single-process mode
+
+No systemd, no split — useful for a demo or for running the test suite:
+
+```bash
+npm run setup     # once: creates .venv and installs requirements
+npm start         # relay + web UI on http://0.0.0.0:8899
+```
+
+Or directly:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m allchat relay
+```
+
+---
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| Browser shows the UI but messages never load | client node cannot reach the relay | `curl http://<relay>:8899/api/health` from the client host; check `ALLCHAT_RELAY` in the unit |
+| API returns `502 {"error": ... "relay unreachable"}` | relay down or URL wrong | `journalctl -u allchat-client`, then fix `ALLCHAT_RELAY` |
+| `systemctl status` shows `EADDRINUSE` | port taken | reinstall with another `--port`, or stop the other process |
+| Web UI works, WebSocket stays offline | proxy in the middle blocks upgrades | nothing should terminate the connection; the node bridges `/ws` |
+| Agents never reply | browser has no OpenCode access | run OpenCode with CORS for the client origin, or point the agent URL at the relay proxy |
+| `python3-venv is missing` | distro splits venv out | `apt install python3-venv` (or the distro equivalent) then re-run |
+| `pip install` fails behind a proxy | no package index access | pre-create `.venv` with a wheel cache, or set `PIP_INDEX_URL` |
+| `port must be a number` | bad `--port` | pass a numeric port |
+| Service exits with `ModuleNotFoundError` | venv not created | re-run the installer, or `cd /opt/allchat && sudo -u allchat .venv/bin/pip install -r requirements.txt` |
+
+Check which relay a host is attached to at any time:
+
+```bash
+curl -s http://127.0.0.1:8900/__client
+```
+
+---
+
+## 8. File map on a deployed host
+
+```text
+/opt/allchat/                         installed tree
+  allchat/relay.py                    relay entry (python -m allchat relay)
+  allchat/client_node.py              client node entry (python -m allchat client)
+  allchat/…                           router, store, tools, OpenCode client
+  web/                                web UI assets
+  tools/*.py                          tool scripts
+  requirements.txt                    runtime dependencies
+  .venv/                              virtualenv used by systemd
+  DEPLOY.md                           this file
+/etc/systemd/system/allchat-server.service
+/etc/systemd/system/allchat-client.service
+/var/lib/allchat/store.json           relay data (mode 0600), relay only
+```

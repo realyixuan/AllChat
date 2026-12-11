@@ -30,40 +30,49 @@ description matches the code.
    this contract unless the roadmap item for a server-side runtime is implemented (then
    update `PROJECT.md`).
 3. **Routing is server-authoritative.** Mention parsing, `depth`, `chainId`, and
-   `responders` are computed in `server/router.mjs`. Never trust client-supplied depth or
+   `responders` are computed in `allchat/router.py`. Never trust client-supplied depth or
    responder lists.
 4. **Tools are participants.** Keep the same membership/mention/message model; only the
    executor differs. Tool commands are configured templates executed in
-   `server/tool-runner.mjs`.
-5. **No build step.** The web client is plain ES modules; vendor browser libraries under
-   `web/vendor/`. `npm install && npm start` must always be enough.
-6. **Bind `0.0.0.0`.** Never default the server to loopback. Print the LAN URL on boot.
-7. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
+   `allchat/tools.py`.
+5. **Python owns the runtime.** Relay and client node are FastAPI/uvicorn apps; do not
+   reintroduce a Node server. Node is only test tooling for the browser smoke test.
+6. **The client node is stateless.** `allchat/client_node.py` serves `web/` and proxies;
+   never cache or replicate chat state there.
+7. **No build step.** The web client is plain ES modules; vendor browser libraries under
+   `web/vendor/`. `npm run setup && npm start` must always be enough.
+8. **Bind `0.0.0.0`.** Never default a role to loopback. Print LAN URLs on boot.
+9. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
    truncation. Sanitise Markdown with DOMPurify. Never render raw HTML from users.
-8. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
+10. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
    included in participant API responses. Do not commit `data/` or `.env` files.
 
 ## File map
 
 ```text
-server/index.mjs        Express app, REST, WebSocket, boot
-server/store.mjs        JSON persistence + seed helpers
-server/seed.mjs         Demo team, rooms, tools, history
-server/router.mjs       Mention parsing + trigger/loop policy
-server/tool-runner.mjs  Spawn tool scripts safely, truncate, timeout
-server/opencode.mjs     OpenCode V2 client, session map, polling
-server/util.mjs         ids, sanitisation, time, shell quote
+allchat/relay.py        FastAPI relay: REST, WebSocket hub, routing, agent calls
+allchat/client_node.py  FastAPI client node: static UI + API/WS proxy
+allchat/store.py        JSON persistence (atomic, 0600) + debounce
+allchat/seed.py         Demo team, rooms, tools, history
+allchat/router.py       Mention parsing + trigger/loop policy
+allchat/tools.py        Execute tool scripts safely, truncate, timeout
+allchat/opencode.py     OpenCode V2 client, session map, polling, prompt contract
+allchat/util.py         ids, sanitisation, shell quote, SSRF guard
+allchat/config.py       paths, limits, LAN address discovery
+allchat/__main__.py     `python -m allchat relay|client`
 web/index.html          Shell markup
 web/css/styles.css      WeChat-like theme
 web/js/*.js             api, state, render, markdown, agent runtime, app
 web/vendor/             marked + DOMPurify
-tools/*.mjs             Demo tool scripts (redis, ops, ci)
-test/*.mjs              node:test unit/integration + headless UI smoke
+tools/*.py              Demo tool scripts (redis, ops, ci)
+tests/*.py              unittest: router, tools, relay, client node, installers
+deploy/install-*.sh     systemd installers (venv + unit)
 ```
 
 ## Conventions
 
-- Node.js ESM only (`"type": "module"`), 2-space indent, single quotes, semicolons.
+- Python 3.10+ only for the runtime; 4-space indent, type hints, `from __future__ import annotations`.
+- Node/ESM is confined to `test/ui.test.mjs` (browser tooling).
 - Keep server modules free of UI assumptions; keep UI modules free of `eval`/inline HTML.
 - Every new REST endpoint gets input validation, a JSON error shape, and a row in the
   `PROJECT.md` API table.
@@ -73,8 +82,9 @@ test/*.mjs              node:test unit/integration + headless UI smoke
 ## Testing before declaring done
 
 ```bash
-npm test            # unit + integration (mock OpenCode, real tool subprocess)
-npm run test:ui     # headless Chromium smoke (if chromium/puppeteer-core available)
+npm run setup       # create .venv and install requirements (once)
+npm test            # python -m unittest discover -s tests -v
+npm run test:ui     # headless Chromium smoke (needs Node + puppeteer-core)
 ```
 
 Add a test for every routing rule, parser edge case, or executor change. Run the UI smoke

@@ -1,0 +1,981 @@
+"""The AllChat relay: message switching, routing, tools and persistence.
+
+Every behaviour here mirrors the documented wire contract in ``PROJECT.md``:
+the same REST paths, status codes, JSON shapes and WebSocket events. The web UI
+is served from this app too, which keeps single-process mode working.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import pathlib
+import time
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+
+from .config import (
+    DATA_DIR,
+    JOB_TTL_MS,
+    MAX_HOPS,
+    MAX_TEXT,
+    PROJECT_ROOT,
+    VERSION,
+    WEB_ROOT,
+    listen_hosts,
+)
+from .opencode import (
+    OpencodeClient,
+    OpencodeError,
+    build_agent_prompt,
+    detect_local_opencode,
+    parse_model_ref,
+    summarize_models,
+)
+from .router import extract_mentions, plan_dispatch, strip_mentions
+from .store import Store
+from .tools import format_tool_output, run_tool_script
+from .util import (
+    ApiError,
+    as_string,
+    is_safe_agent_url,
+    is_valid_handle,
+    new_id,
+    now_ms,
+    sanitize_user,
+    sanitize_users,
+    truncate,
+)
+
+log = logging.getLogger("allchat.relay")
+
+AGENT_TRIGGERS = ("mention", "all", "off")
+
+
+def _room_payload(store: Store, room: dict) -> dict:
+    return {**room, "lastMessage": store.last_message(room["id"])}
+
+
+class Hub:
+    """The WebSocket fan-out. Delivery failures never take the relay down."""
+
+    def __init__(self) -> None:
+        self._clients: dict[int, tuple[WebSocket, dict]] = {}
+
+    def add(self, ws: WebSocket) -> None:
+        self._clients[id(ws)] = (ws, {"userId": None})
+
+    def set_user(self, ws: WebSocket, user_id: str | None) -> None:
+        entry = self._clients.get(id(ws))
+        if entry:
+            entry[1]["userId"] = user_id
+
+    def user_for(self, ws: WebSocket) -> str | None:
+        entry = self._clients.get(id(ws))
+        return entry[1]["userId"] if entry else None
+
+    def remove(self, ws: WebSocket) -> str | None:
+        entry = self._clients.pop(id(ws), None)
+        return entry[1]["userId"] if entry else None
+
+    def online_user_ids(self) -> list[str]:
+        seen: list[str] = []
+        for _, meta in self._clients.values():
+            user_id = meta.get("userId")
+            if user_id and user_id not in seen:
+                seen.append(user_id)
+        return seen
+
+    async def broadcast(self, event: dict) -> None:
+        payload = None
+        for ws, _meta in list(self._clients.values()):
+            try:
+                if payload is None:
+                    payload = event
+                await ws.send_json(payload)
+            except Exception:
+                self._clients.pop(id(ws), None)
+
+    async def send_to(self, user_id: str, event: dict) -> None:
+        for ws, meta in list(self._clients.values()):
+            if meta.get("userId") != user_id:
+                continue
+            try:
+                await ws.send_json(event)
+            except Exception:
+                self._clients.pop(id(ws), None)
+
+
+async def _read_json(request: Request) -> dict:
+    try:
+        data = await request.json()
+    except Exception:
+        raise ApiError("Invalid JSON body.", 400) from None
+    if not isinstance(data, dict):
+        raise ApiError("Invalid JSON body.", 400)
+    return data
+
+
+def create_app(
+    *,
+    data_dir: pathlib.Path | None = None,
+    project_root: pathlib.Path | None = None,
+    seed: bool = True,
+    autodetect: bool | None = None,
+) -> FastAPI:
+    data_dir = pathlib.Path(data_dir or DATA_DIR)
+    project_root = pathlib.Path(project_root or PROJECT_ROOT)
+    if autodetect is None:
+        autodetect = not os.environ.get("ALLCHAT_DISABLE_AUTODETECT")
+
+    hub = Hub()
+    started_at = time.monotonic()
+    jobs: dict[str, dict] = {}
+    active_invocations: dict[str, dict] = {}
+    executed_tools: dict[str, int] = {}
+    manual_claims: dict[str, int] = {}
+    background: set[asyncio.Task] = set()
+
+    def spawn(coro) -> None:
+        task = asyncio.create_task(coro)
+        background.add(task)
+        task.add_done_callback(background.discard)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if autodetect:
+            detected = await detect_local_opencode()
+        else:
+            detected = {"url": "", "username": "opencode", "password": "", "source": "disabled"}
+        app.state.detected = detected
+        store = await Store(data_dir, project_root, opencode=detected if detected["url"] else None, seed=seed).init()
+        app.state.store = store
+
+        async def prune_loop() -> None:
+            while True:
+                await asyncio.sleep(30)
+                cutoff = now_ms() - JOB_TTL_MS
+                for job_id, job in list(jobs.items()):
+                    if job["createdAt"] < cutoff or job["done"]:
+                        jobs.pop(job_id, None)
+                for key, at in list(executed_tools.items()):
+                    if at < cutoff:
+                        executed_tools.pop(key, None)
+                for key, at in list(manual_claims.items()):
+                    if at < cutoff:
+                        manual_claims.pop(key, None)
+
+        pruner = asyncio.create_task(prune_loop())
+        try:
+            yield
+        finally:
+            pruner.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pruner
+            for task in list(background):
+                task.cancel()
+            await store.close()
+
+    app = FastAPI(title="AllChat relay", version=VERSION, lifespan=lifespan)
+
+    @app.exception_handler(ApiError)
+    async def api_error_handler(_request: Request, error: ApiError) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status,
+            content={"error": {"status": error.status, "message": error.message, "tag": error.tag, **error.extra}},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_handler(_request: Request, error: Exception) -> JSONResponse:
+        log.exception("unhandled error: %s", error)
+        return JSONResponse(
+            status_code=500,
+            content={"error": {"status": 500, "message": str(error) or "Internal error", "tag": None}},
+        )
+
+    def store_of(app_or_request) -> Store:
+        return app_or_request.app.state.store
+
+    # ------------------------------------------------------------------
+    # Job/agent plumbing
+    # ------------------------------------------------------------------
+    def make_message(*, room: dict, author: dict, kind: str, text: str, parent: dict | None = None, meta: dict | None = None, mentions: list[str] | None = None) -> dict:
+        chain_id = parent["chainId"] if parent else new_id("c")
+        responders = sorted({*parent.get("responders", []), parent["authorId"]}) if parent else []
+        return {
+            "id": new_id("m"),
+            "roomId": room["id"],
+            "authorId": author["id"],
+            "kind": kind,
+            "text": text,
+            "createdAt": now_ms(),
+            "mentions": mentions or [],
+            "parentId": parent["id"] if parent else None,
+            "depth": parent["depth"] + 1 if parent else 0,
+            "chainId": chain_id,
+            "responders": responders,
+            "meta": meta or {},
+        }
+
+    async def post_message(store: Store, message: dict) -> dict:
+        store.add_message(message)
+        await hub.broadcast({"type": "message", "message": message})
+        return message
+
+    async def enqueue_agent_job(*, user: dict, room: dict, message: dict, reason: str) -> dict:
+        job = {
+            "jobId": new_id("job"),
+            "userId": user["id"],
+            "roomId": room["id"],
+            "messageId": message["id"],
+            "reason": reason,
+            "depth": message["depth"],
+            "createdAt": now_ms(),
+            "claimed": False,
+            "done": False,
+        }
+        jobs[job["jobId"]] = job
+        await hub.broadcast(
+            {
+                "type": "agent:job",
+                "jobId": job["jobId"],
+                "userId": job["userId"],
+                "roomId": job["roomId"],
+                "messageId": job["messageId"],
+                "reason": job["reason"],
+                "depth": job["depth"],
+            }
+        )
+        return job
+
+    async def dispatch_message(store: Store, message: dict, room: dict, parent: dict | None) -> None:
+        plan = plan_dispatch(message=message, room=room, users=store.users, parent=parent, max_hops=MAX_HOPS)
+        if plan["blockedBy"] == "max-hops":
+            await hub.broadcast(
+                {
+                    "type": "toast",
+                    "level": "warn",
+                    "message": f"Chain stopped: reached the {MAX_HOPS}-message hop limit.",
+                }
+            )
+            return
+        for job in plan["agentJobs"]:
+            await enqueue_agent_job(user=job["user"], room=room, message=message, reason=job["reason"])
+        for job in plan["toolJobs"]:
+            spawn(execute_tool_job(store, tool=job["user"], room=room, message=message))
+
+    async def execute_tool_job(store: Store, *, tool: dict, room: dict, message: dict) -> None:
+        key = f"{message['id']}:{tool['id']}"
+        if key in executed_tools:
+            return
+        executed_tools[key] = now_ms()
+
+        author = store.user_by_id(message.get("authorId"))
+        command_text = strip_mentions(message.get("text"), store.users)
+        await hub.broadcast(
+            {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "start", "kind": "tool"}
+        )
+
+        result = await run_tool_script(
+            tool_user=tool,
+            command_text=command_text,
+            full_message=message.get("text") or "",
+            room=room,
+            from_user=author or {},
+            project_root=str(project_root),
+        )
+        await hub.broadcast(
+            {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "stop", "kind": "tool"}
+        )
+
+        output = format_tool_output(result)
+        reply = make_message(
+            room=room,
+            author=tool,
+            kind="tool",
+            text=truncate(output, MAX_TEXT)[0],
+            parent=message,
+            mentions=[],
+            meta={
+                "tool": {
+                    "command": command_text,
+                    "exitCode": result["exitCode"],
+                    "durationMs": result["durationMs"],
+                    "timedOut": result["timedOut"],
+                    "truncated": len(output) > MAX_TEXT,
+                }
+            },
+        )
+        await post_message(store, reply)
+        await dispatch_message(store, reply, room, message)
+
+    async def invoke_agent_for_user(store: Store, *, user_id: str, room_id: str, message_id: str) -> dict:
+        user = store.user_by_id(user_id)
+        if not user or user.get("kind") != "human":
+            raise ApiError("Unknown human participant.", 404)
+        agent = user.get("agent") or {}
+        if not agent.get("enabled"):
+            raise ApiError(f"{user['displayName']} has no enabled agent.", 400)
+        room = store.room_by_id(room_id)
+        if not room or user_id not in (room.get("memberIds") or []):
+            raise ApiError("User is not a member of this room.", 403)
+        message = next((m for m in store.messages_for(room_id) if m["id"] == message_id), None)
+        if not message:
+            raise ApiError("Message not found.", 404)
+        if not agent.get("url") or not is_safe_agent_url(agent["url"]):
+            raise ApiError("Configure a valid OpenCode URL for this profile first.", 400)
+        if user_id in active_invocations:
+            raise ApiError(f"{user['displayName']}'s agent is already working.", 409)
+
+        active_invocations[user_id] = {"startedAt": now_ms(), "messageId": message_id}
+        await hub.broadcast({"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "start", "kind": "agent"})
+        started_at = now_ms()
+
+        client = OpencodeClient(agent["url"], agent.get("username") or "opencode", agent.get("password") or "")
+        model = parse_model_ref(agent.get("model"))
+        directory = agent.get("directory") or str(project_root)
+        session_id = (agent.get("sessions") or {}).get(room_id)
+        retried = False
+
+        async def delta(payload: dict) -> None:
+            await hub.broadcast({"type": "agent:delta", **payload})
+
+        async def run() -> dict:
+            nonlocal session_id
+            if not session_id:
+                created = await client.create_session(
+                    title=f"AllChat · #{room['name']} · {user['displayName']}",
+                    model=model,
+                    agent_id=agent.get("agentID"),
+                    directory=directory,
+                )
+                session_id = (created or {}).get("id")
+                if not session_id:
+                    raise OpencodeError("OpenCode did not return a session id.")
+                agent.setdefault("sessions", {})[room_id] = session_id
+                store.save()
+
+            history = store.messages_for(room_id)
+            index = next((i for i, item in enumerate(history) if item["id"] == message["id"]), -1)
+            transcript = history[: index if index >= 0 else len(history)][-14:]
+
+            original_request = None
+            if message.get("kind") == "tool" and message.get("parentId"):
+                agent_message = next((m for m in history if m["id"] == message["parentId"]), None)
+                if agent_message and agent_message.get("parentId"):
+                    human_message = next((m for m in history if m["id"] == agent_message["parentId"]), None)
+                    if human_message:
+                        human_author = store.user_by_id(human_message["authorId"])
+                        original_request = (
+                            f"@{human_author['handle']}: {human_message['text']}" if human_author else f"someone: {human_message['text']}"
+                        )
+
+            prompt_text = build_agent_prompt(
+                owner=user,
+                room=room,
+                users=store.users,
+                transcript_messages=transcript,
+                message=message,
+                reason="tool-result" if message.get("kind") == "tool" else "mention",
+                original_request=original_request,
+            )
+            since = now_ms()
+            await client.prompt(session_id, prompt_text)
+
+            async def on_delta(text: str) -> None:
+                await delta({"roomId": room_id, "userId": user_id, "messageId": message_id, "text": text})
+
+            return await client.wait_for_reply(session_id, since=since, timeout_ms=180_000, on_delta=on_delta)
+
+        try:
+            try:
+                reply = await run()
+            except OpencodeError as error:
+                if error.status == 404 and not retried:
+                    retried = True
+                    (agent.get("sessions") or {}).pop(room_id, None)
+                    store.save()
+                    session_id = None
+                    reply = await run()
+                else:
+                    raise
+            model_info = None
+            if model:
+                model_info = {"providerID": model["providerID"], "modelID": model["id"]}
+            elif (reply.get("message") or {}).get("model"):
+                reply_model = reply["message"]["model"]
+                model_info = {"providerID": reply_model.get("providerID"), "modelID": reply_model.get("id")}
+            return {
+                "ok": True,
+                "text": reply["text"],
+                "partial": reply["partial"],
+                "sessionId": session_id,
+                "model": model_info,
+                "durationMs": now_ms() - started_at,
+                "usage": (reply.get("message") or {}).get("tokens"),
+            }
+        finally:
+            active_invocations.pop(user_id, None)
+            await hub.broadcast(
+                {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "stop", "kind": "agent"}
+            )
+
+    # ------------------------------------------------------------------
+    # REST API
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    async def health(request: Request) -> dict:
+        store = store_of(request)
+        return {
+            "ok": True,
+            "version": VERSION,
+            "uptime": int(time.monotonic() - started_at),
+            "users": len(store.users),
+            "rooms": len(store.rooms),
+            "maxHops": MAX_HOPS,
+        }
+
+    @app.get("/api/bootstrap")
+    async def bootstrap(request: Request) -> dict:
+        store = store_of(request)
+        detected = request.app.state.detected
+        requested = as_string(request.query_params.get("userId"), 80)
+        me = (store.user_by_id(requested) if requested else None) or next(
+            (user for user in store.users if user.get("kind") == "human"), None
+        )
+        return {
+            "me": sanitize_user(me),
+            "users": sanitize_users(store.users),
+            "rooms": [_room_payload(store, room) for room in store.rooms],
+            "online": hub.online_user_ids(),
+            "settings": {"maxHops": MAX_HOPS, "version": VERSION},
+            "defaults": {
+                "opencode": {
+                    "url": detected["url"],
+                    "username": detected["username"],
+                    "hasPassword": bool(detected["password"]),
+                    "source": detected["source"],
+                },
+                "projectRoot": str(project_root),
+            },
+        }
+
+    @app.get("/api/users")
+    async def list_users(request: Request) -> dict:
+        return {"users": sanitize_users(store_of(request).users)}
+
+    @app.post("/api/users", status_code=201)
+    async def create_user(request: Request) -> dict:
+        store = store_of(request)
+        detected = request.app.state.detected
+        body = await _read_json(request)
+        kind = "tool" if body.get("kind") == "tool" else "human"
+        handle = as_string(body.get("handle"), 40).strip().lower()
+        if not is_valid_handle(handle):
+            raise ApiError("Handle must be 2–32 chars: lowercase letters, digits, _ or -.")
+        if store.user_by_handle(handle):
+            raise ApiError("That handle is already taken.", 409)
+
+        avatar = body.get("avatar") or {}
+        user = {
+            "id": new_id("t" if kind == "tool" else "u"),
+            "handle": handle,
+            "displayName": as_string(body.get("displayName"), 80).strip() or handle,
+            "kind": kind,
+            "role": as_string(body.get("role"), 80) or ("Tool" if kind == "tool" else "Team member"),
+            "description": as_string(body.get("description"), 400),
+            "avatar": {
+                "emoji": as_string(avatar.get("emoji"), 8) or ("🧰" if kind == "tool" else "🙂"),
+                "color": as_string(avatar.get("color"), 16) or "#7c5cff",
+            },
+            "status": "offline",
+            "createdAt": now_ms(),
+        }
+
+        if kind == "tool":
+            tool = body.get("tool") or {}
+            command = as_string(tool.get("command"), 500).strip()
+            if not command:
+                raise ApiError("A tool needs a command template.")
+            user["tool"] = {
+                "command": command,
+                "cwd": as_string(tool.get("cwd"), 500).strip() or str(project_root),
+                "timeoutMs": min(max(int(tool.get("timeoutMs") or 20_000), 1_000), 120_000),
+                "description": as_string(tool.get("description"), 400),
+            }
+        else:
+            user["agent"] = {
+                "enabled": bool((body.get("agent") or {}).get("enabled")),
+                "url": detected["url"] or "",
+                "username": detected["username"] or "opencode",
+                "password": detected["password"] or "",
+                "model": None,
+                "agentID": None,
+                "directory": str(project_root),
+                "trigger": "mention",
+                "sessions": {},
+            }
+
+        store.add_user(user)
+        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
+        return {"user": sanitize_user(user)}
+
+    @app.patch("/api/users/{user_id}")
+    async def patch_user(user_id: str, request: Request) -> dict:
+        store = store_of(request)
+        user = store.user_by_id(user_id)
+        if not user:
+            raise ApiError("Unknown participant.", 404)
+        body = await _read_json(request)
+
+        if body.get("displayName") is not None:
+            user["displayName"] = as_string(body.get("displayName"), 80).strip() or user["displayName"]
+        if body.get("role") is not None:
+            user["role"] = as_string(body.get("role"), 80)
+        if body.get("description") is not None:
+            user["description"] = as_string(body.get("description"), 400)
+        if body.get("status") in ("online", "away", "offline"):
+            user["status"] = body["status"]
+        if body.get("avatar"):
+            avatar = body["avatar"]
+            user["avatar"] = {
+                "emoji": as_string(avatar.get("emoji"), 8) or (user.get("avatar") or {}).get("emoji") or "🙂",
+                "color": as_string(avatar.get("color"), 16) or (user.get("avatar") or {}).get("color") or "#7c5cff",
+            }
+
+        if user.get("kind") == "human" and body.get("agent"):
+            incoming = body["agent"]
+            agent = user.get("agent") or {
+                "enabled": False,
+                "url": "",
+                "username": "opencode",
+                "password": "",
+                "model": None,
+                "agentID": None,
+                "directory": str(project_root),
+                "trigger": "mention",
+                "sessions": {},
+            }
+            reset_sessions = False
+            credentials_changed = False
+
+            if incoming.get("enabled") is not None:
+                agent["enabled"] = bool(incoming["enabled"])
+            if incoming.get("url") is not None:
+                url = as_string(incoming["url"], 300).strip()
+                if url and not is_safe_agent_url(url):
+                    raise ApiError("Agent URL must be a safe http(s) URL.")
+                if url != agent.get("url"):
+                    reset_sessions = True
+                    if not incoming.get("password"):
+                        credentials_changed = True
+                agent["url"] = url
+            if incoming.get("username") is not None:
+                agent["username"] = as_string(incoming["username"], 120) or "opencode"
+            if incoming.get("password"):
+                agent["password"] = as_string(incoming["password"], 400)
+                credentials_changed = True
+            if incoming.get("clearPassword"):
+                agent["password"] = ""
+                credentials_changed = True
+            if incoming.get("trigger") is not None:
+                if incoming["trigger"] not in AGENT_TRIGGERS:
+                    raise ApiError("Trigger must be mention, all or off.")
+                agent["trigger"] = incoming["trigger"]
+            if incoming.get("model") is not None:
+                agent["model"] = parse_model_ref(incoming["model"]) if incoming["model"] else None
+            if incoming.get("agentID") is not None:
+                agent["agentID"] = as_string(incoming["agentID"], 80) or None
+            if incoming.get("directory") is not None:
+                agent["directory"] = as_string(incoming["directory"], 500) or None
+
+            if reset_sessions or credentials_changed or incoming.get("model") is not None or incoming.get("agentID") is not None:
+                agent["sessions"] = {}
+            if reset_sessions and not incoming.get("password"):
+                agent["password"] = ""
+            user["agent"] = agent
+
+        if user.get("kind") == "tool" and body.get("tool"):
+            incoming = body["tool"]
+            current = user.get("tool") or {}
+            user["tool"] = {
+                "command": as_string(incoming["command"], 500) if incoming.get("command") is not None else current.get("command"),
+                "cwd": as_string(incoming["cwd"], 500) if incoming.get("cwd") is not None else current.get("cwd"),
+                "timeoutMs": (
+                    min(max(int(incoming.get("timeoutMs") or 20_000), 1_000), 120_000)
+                    if incoming.get("timeoutMs") is not None
+                    else current.get("timeoutMs")
+                ),
+                "description": (
+                    as_string(incoming["description"], 400)
+                    if incoming.get("description") is not None
+                    else current.get("description")
+                ),
+            }
+
+        store.save()
+        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
+        return {"user": sanitize_user(user)}
+
+    @app.delete("/api/users/{user_id}")
+    async def delete_user(user_id: str, request: Request) -> dict:
+        store = store_of(request)
+        user = store.user_by_id(user_id)
+        if not user:
+            raise ApiError("Unknown participant.", 404)
+        humans = [u for u in store.users if u.get("kind") == "human"]
+        if user.get("kind") == "human" and len(humans) <= 1:
+            raise ApiError("Cannot remove the last human participant.")
+        store.remove_user(user_id)
+        await hub.broadcast({"type": "user:removed", "userId": user_id})
+        return {"ok": True}
+
+    @app.get("/api/rooms")
+    async def list_rooms(request: Request) -> dict:
+        store = store_of(request)
+        return {"rooms": [_room_payload(store, room) for room in store.rooms]}
+
+    @app.post("/api/rooms", status_code=201)
+    async def create_room(request: Request) -> dict:
+        store = store_of(request)
+        body = await _read_json(request)
+        room_type = "dm" if body.get("type") == "dm" else "group"
+        raw_members = body.get("memberIds") if isinstance(body.get("memberIds"), list) else []
+        member_ids: list[str] = []
+        for member in raw_members:
+            if store.user_by_id(member) and member not in member_ids:
+                member_ids.append(member)
+        created_by = as_string(body.get("createdBy"), 80)
+
+        if room_type == "dm":
+            if len(member_ids) != 2:
+                raise ApiError("A DM needs exactly two members.")
+            members = [store.user_by_id(member) for member in member_ids]
+            if any(not m or m.get("kind") != "human" for m in members):
+                raise ApiError("DMs are between two human participants.")
+            existing = store.find_dm(member_ids[0], member_ids[1])
+            if existing:
+                return {"room": _room_payload(store, existing), "existing": True}
+        elif len(member_ids) < 2:
+            raise ApiError("A group needs at least two members.")
+
+        member_users = [store.user_by_id(member) for member in member_ids]
+        name = (
+            as_string(body.get("name"), 60).strip()
+            or " & ".join(u["displayName"] for u in member_users if u and u.get("kind") == "human")
+            or "New room"
+        )
+        room = {
+            "id": new_id("r"),
+            "name": " & ".join(u["displayName"] for u in member_users if u) if room_type == "dm" else name,
+            "type": room_type,
+            "topic": as_string(body.get("topic"), 200) or ("Direct message" if room_type == "dm" else ""),
+            "memberIds": member_ids,
+            "createdBy": created_by if created_by and store.user_by_id(created_by) else member_ids[0],
+            "createdAt": now_ms(),
+            "updatedAt": now_ms(),
+        }
+        store.add_room(room)
+        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+        return {"room": _room_payload(store, room)}
+
+    @app.patch("/api/rooms/{room_id}")
+    async def patch_room(room_id: str, request: Request) -> dict:
+        store = store_of(request)
+        room = store.room_by_id(room_id)
+        if not room:
+            raise ApiError("Unknown room.", 404)
+        body = await _read_json(request)
+        if body.get("name") is not None and room.get("type") == "group":
+            room["name"] = as_string(body["name"], 60) or room["name"]
+        if body.get("topic") is not None:
+            room["topic"] = as_string(body["topic"], 200)
+        if isinstance(body.get("memberIds"), list):
+            members: list[str] = []
+            for member in body["memberIds"]:
+                if store.user_by_id(member) and member not in members:
+                    members.append(member)
+            if room.get("type") == "dm" and len(members) != 2:
+                raise ApiError("A DM keeps exactly two members.")
+            if room.get("type") == "group" and len(members) < 2:
+                raise ApiError("A group needs two members.")
+            room["memberIds"] = members
+        store.update_room(room_id, {})
+        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+        return {"room": _room_payload(store, room)}
+
+    @app.get("/api/rooms/{room_id}/messages")
+    async def list_messages(room_id: str, request: Request) -> dict:
+        store = store_of(request)
+        room = store.room_by_id(room_id)
+        if not room:
+            raise ApiError("Unknown room.", 404)
+        try:
+            limit = int(request.query_params.get("limit") or 80)
+        except ValueError:
+            limit = 80
+        limit = min(max(limit, 1), 300)
+        try:
+            before = float(request.query_params.get("before") or float("inf"))
+        except ValueError:
+            before = float("inf")
+        available = [m for m in store.messages_for(room_id) if m["createdAt"] < before]
+        slice_ = available[-limit:]
+        return {"messages": slice_, "hasMore": len(available) > len(slice_)}
+
+    @app.post("/api/rooms/{room_id}/messages", status_code=201)
+    async def post_to_room(room_id: str, request: Request) -> dict:
+        store = store_of(request)
+        room = store.room_by_id(room_id)
+        if not room:
+            raise ApiError("Unknown room.", 404)
+        body = await _read_json(request)
+        author = store.user_by_id(as_string(body.get("authorId"), 80))
+        if not author:
+            raise ApiError("Unknown author.", 404)
+        if author["id"] not in (room.get("memberIds") or []):
+            raise ApiError("Author is not in this room.", 403)
+        if author.get("kind") == "tool":
+            raise ApiError("Tools only speak through their executor.", 403)
+
+        text = as_string(body.get("text"), MAX_TEXT).strip()
+        if not text:
+            raise ApiError("Message text is required.")
+
+        client_id = as_string(body.get("clientId"), 80)
+        if client_id:
+            duplicate = next(
+                (
+                    m
+                    for m in list(reversed(store.messages_for(room_id)))[:40]
+                    if (m.get("meta") or {}).get("clientId") == client_id and m.get("authorId") == author["id"]
+                ),
+                None,
+            )
+            if duplicate:
+                return {"message": duplicate, "duplicate": True}
+
+        parent = None
+        if body.get("parentId"):
+            parent = store.find_message(room_id, as_string(body.get("parentId"), 80))
+            if not parent:
+                raise ApiError("Parent message not found.", 404)
+
+        meta_in = body.get("meta") or {}
+        via_agent = bool(meta_in.get("viaAgent"))
+        meta: dict[str, Any] = {}
+        if client_id:
+            meta["clientId"] = client_id
+        if via_agent:
+            meta["viaAgent"] = True
+        if meta_in.get("agentName"):
+            meta["agentName"] = as_string(meta_in.get("agentName"), 80)
+        if meta_in.get("model"):
+            meta["model"] = meta_in["model"]
+
+        message = make_message(
+            room=room,
+            author=author,
+            kind="agent" if via_agent else "human",
+            text=text,
+            parent=parent,
+            mentions=extract_mentions(text, store.users)["mentionedIds"],
+            meta=meta,
+        )
+        await post_message(store, message)
+        spawn(dispatch_message(store, message, room, parent))
+        return {"message": message}
+
+    @app.post("/api/agent/invoke")
+    async def agent_invoke(request: Request) -> dict:
+        store = store_of(request)
+        body = await _read_json(request)
+        user_id = as_string(body.get("userId"), 80)
+        room_id = as_string(body.get("roomId"), 80)
+        message_id = as_string(body.get("messageId"), 80)
+        job_id = as_string(body.get("jobId"), 80)
+        if not user_id or not room_id or not message_id:
+            raise ApiError("userId, roomId and messageId are required.")
+
+        job = None
+        manual_key = None
+        if job_id:
+            job = jobs.get(job_id)
+            if not job:
+                raise ApiError("Unknown or expired agent job.", 404)
+            if job["userId"] != user_id or job["messageId"] != message_id:
+                raise ApiError("Job does not match the requested user/message.", 403)
+            if job["claimed"]:
+                raise ApiError("This agent job was already claimed by another client.", 409)
+            job["claimed"] = True
+        else:
+            manual_key = f"{message_id}:{user_id}"
+            if manual_key in manual_claims:
+                raise ApiError("This agent turn is already running.", 409)
+            manual_claims[manual_key] = now_ms()
+
+        try:
+            result = await invoke_agent_for_user(store, user_id=user_id, room_id=room_id, message_id=message_id)
+            if job:
+                job["done"] = True
+            return result
+        finally:
+            if manual_key:
+                manual_claims.pop(manual_key, None)
+
+    @app.get("/api/opencode/capabilities")
+    async def opencode_capabilities(request: Request) -> dict:
+        store = store_of(request)
+        user = store.user_by_id(as_string(request.query_params.get("userId"), 80))
+        if not user or user.get("kind") != "human" or not user.get("agent"):
+            raise ApiError("Unknown agent profile.", 404)
+        agent = user["agent"]
+        if not agent.get("url"):
+            raise ApiError("No OpenCode URL configured.")
+        client = OpencodeClient(agent["url"], agent.get("username") or "opencode", agent.get("password") or "")
+        info, models, agents = await asyncio.gather(client.info(), client.models(), client.agents())
+        return {
+            "info": info,
+            "models": summarize_models(models),
+            "agents": [
+                {"id": item.get("id"), "name": item.get("name"), "mode": item.get("mode")}
+                for item in agents
+                if not item.get("hidden")
+            ],
+        }
+
+    @app.post("/api/opencode/detect")
+    async def opencode_detect() -> dict:
+        found = await detect_local_opencode()
+        reachable = None
+        info = None
+        if found["url"]:
+            try:
+                client = OpencodeClient(found["url"], found["username"], found["password"])
+                info = await client.info()
+                reachable = True
+            except OpencodeError as error:
+                reachable = False
+                info = {"error": error.message}
+        return {**found, "found": bool(found["url"]), "reachable": reachable, "info": info}
+
+    @app.post("/api/tools/{tool_id}/test")
+    async def tool_test(tool_id: str, request: Request) -> dict:
+        store = store_of(request)
+        tool = store.user_by_id(as_string(tool_id, 80))
+        if not tool or tool.get("kind") != "tool":
+            raise ApiError("Unknown tool.", 404)
+        body = await _read_json(request)
+        text = as_string(body.get("text"), 2000) or "help"
+        result = await run_tool_script(
+            tool_user=tool,
+            command_text=strip_mentions(text, store.users),
+            full_message=text,
+            room={"id": "test", "name": "tool-test"},
+            from_user={"id": "u_tester", "handle": "tester"},
+            project_root=str(project_root),
+        )
+        return {"result": result, "output": format_tool_output(result)}
+
+    @app.post("/api/typing")
+    async def typing(request: Request) -> dict:
+        store = store_of(request)
+        body = await _read_json(request)
+        user = store.user_by_id(as_string(body.get("userId"), 80))
+        if not user or not body.get("roomId"):
+            raise ApiError("userId and roomId are required.")
+        await hub.broadcast(
+            {
+                "type": "typing",
+                "roomId": body["roomId"],
+                "userId": user["id"],
+                "state": "stop" if body.get("state") == "stop" else "start",
+            }
+        )
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # WebSocket hub
+    # ------------------------------------------------------------------
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        store = ws.app.state.store
+        await ws.accept()
+        hub.add(ws)
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    event = __import__("json").loads(raw)
+                except ValueError:
+                    continue
+                if event.get("type") == "hello" and event.get("userId") and store.user_by_id(event["userId"]):
+                    hub.set_user(ws, event["userId"])
+                    await ws.send_json(
+                        {"type": "hello", "userId": event["userId"], "online": hub.online_user_ids()}
+                    )
+                    await hub.broadcast(
+                        {
+                            "type": "presence",
+                            "userId": event["userId"],
+                            "online": True,
+                            "users": hub.online_user_ids(),
+                        }
+                    )
+                elif event.get("type") == "ping":
+                    await ws.send_json({"type": "pong", "t": now_ms()})
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            user_id = hub.remove(ws)
+            if user_id:
+                with contextlib.suppress(Exception):
+                    await hub.broadcast(
+                        {"type": "presence", "userId": user_id, "online": False, "users": hub.online_user_ids()}
+                    )
+
+    # ------------------------------------------------------------------
+    # Static web UI + SPA fallback
+    # ------------------------------------------------------------------
+    @app.get("/{full_path:path}")
+    async def serve_web(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "status": 404,
+                        "message": f"Unknown API route: GET /{full_path}",
+                        "tag": None,
+                    }
+                },
+            )
+        candidate = (WEB_ROOT / full_path).resolve()
+        if full_path and str(candidate).startswith(str(WEB_ROOT.resolve())) and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(WEB_ROOT / "index.html")
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT") or 8899)
+    logging.basicConfig(level=logging.INFO, format="[allchat] %(message)s")
+    log.info("relay %s listening on %s:%s", VERSION, host, port)
+    for address in listen_hosts():
+        log.info("  http://%s:%s", address, port)
+    uvicorn.run(create_app(), host=host, port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
