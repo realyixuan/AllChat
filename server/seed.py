@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+from shared.util import hash_password
+
 HOUR = 3_600_000
 
 
@@ -249,6 +251,17 @@ def create_seed(project_root: str, opencode: dict | None = None, tool_python: st
             msg("r_dm_alice_bob", "u_alice", "Perfect, wiring the picker against it.", 190),
         ],
     }
+
+    demo_password = hash_password("allchat")
+    for user in users:
+        user["teamCode"] = "demo"
+        if user["kind"] == "human":
+            user["passwordHash"] = demo_password
+    for room in rooms:
+        room["teamCode"] = "demo"
+    for bucket in messages.values():
+        for item in bucket:
+            item["teamCode"] = "demo"
 
     return {
         "version": 1,

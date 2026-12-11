@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 import { copyText, toast } from './ui.js';
 
 const MENTION_TEXT_RE = /(^|[\s([{,;:])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g;
@@ -41,16 +42,16 @@ function addCopyButtons(root) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'copy-code';
-    button.textContent = 'Copy';
+    button.textContent = t('common.copy');
     button.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
       const code = pre.querySelector('code')?.innerText ?? pre.innerText;
       const ok = await copyText(code);
-      button.textContent = ok ? 'Copied' : 'Failed';
-      toast(ok ? 'Code copied' : 'Could not copy', ok ? 'success' : 'error', 1600);
+      button.textContent = ok ? t('common.copied') : t('common.failed');
+      toast(ok ? t('status.codeCopied') : t('status.copyFailed'), ok ? 'success' : 'error', 1600);
       setTimeout(() => {
-        button.textContent = 'Copy';
+        button.textContent = t('common.copy');
       }, 1400);
     });
     pre.append(button);

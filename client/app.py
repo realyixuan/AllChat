@@ -40,8 +40,11 @@ def ws_header_kwargs(headers: dict | None) -> dict:
         major = int(websockets.__version__.split(".")[0])
     except (AttributeError, ValueError):
         major = 0
-    return {"additional_headers": headers} if major >= 14 else {"extra_headers": headers}
+    pairs = list(headers.items())
+    return {"additional_headers": pairs} if major >= 14 else {"extra_headers": pairs}
 
+
+NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 
 HOP_BY_HOP = {
     "connection",
@@ -58,7 +61,30 @@ HOP_BY_HOP = {
 CLIENT_TOKEN_HEADER = "x-allchat-client"
 
 
-def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str = "") -> FastAPI:
+def create_redirect_app(tls_port: int) -> FastAPI:
+    """Plain HTTP side of a TLS deployment: send people to the HTTPS port.
+
+    Without this, an old `http://host:8900` bookmark hits a TLS socket and the
+    browser shows ERR_EMPTY_RESPONSE instead of anything useful.
+    """
+    from fastapi.responses import RedirectResponse
+
+    app = FastAPI(title="AllChat client node (redirect)")
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def redirect(request: Request):
+        host = request.url.hostname or request.headers.get("host", "").split(":")[0]
+        target = f"https://{host}:{tls_port}{request.url.path}"
+        if request.url.query:
+            target = f"{target}?{request.url.query}"
+        return RedirectResponse(target, status_code=308)
+
+    return app
+
+
+def create_app(
+    *, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str = "", scheme: str = "http"
+) -> FastAPI:
     relay_url = urllib.parse.urlsplit(relay)
     if relay_url.scheme not in ("http", "https"):
         raise SystemExit(f"relay URL must be http(s)://, got {relay_url.scheme}")
@@ -79,6 +105,7 @@ def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str
             "version": VERSION,
             "relay": relay_origin,
             "port": port,
+            "scheme": scheme,
             "uptime": round(time.monotonic() - started_at),
         }
 
@@ -121,7 +148,14 @@ def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str
     async def ws_bridge(ws: WebSocket) -> None:
         await ws.accept()
         try:
-            headers = {CLIENT_TOKEN_HEADER: client_token} if client_token else None
+            headers: dict[str, str] = {}
+            if client_token:
+                headers[CLIENT_TOKEN_HEADER] = client_token
+            # The session cookie is what the relay authenticates; without it the
+            # tunnel would be anonymous.
+            cookie = ws.headers.get("cookie")
+            if cookie:
+                headers["Cookie"] = cookie
             async with websockets.connect(
                 relay_ws, open_timeout=10, max_size=None, **ws_header_kwargs(headers)
             ) as upstream:
@@ -162,8 +196,8 @@ def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str
             )
         candidate = (WEB_ROOT / full_path).resolve()
         if full_path and str(candidate).startswith(str(WEB_ROOT.resolve())) and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(WEB_ROOT / "index.html")
+            return FileResponse(candidate, headers=NO_CACHE)
+        return FileResponse(WEB_ROOT / "index.html", headers=NO_CACHE)
 
     return app
 
@@ -178,19 +212,78 @@ def main() -> None:
         default=os.environ.get("ALLCHAT_CLIENT_TOKEN") or "",
         help="shared token presented to the relay (ALLCHAT_CLIENT_TOKEN)",
     )
+    parser.add_argument(
+        "--tls-cert",
+        default=os.environ.get("ALLCHAT_TLS_CERT") or "",
+        help="PEM certificate; enables HTTPS (browsers need HTTPS for notifications)",
+    )
+    parser.add_argument("--tls-key", default=os.environ.get("ALLCHAT_TLS_KEY") or "", help="PEM private key")
+    parser.add_argument(
+        "--tls-port",
+        type=int,
+        default=int(os.environ.get("ALLCHAT_TLS_PORT") or 0),
+        help="Serve HTTPS on this port and redirect plain HTTP on --port to it",
+    )
     args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be provided together")
 
     logging.basicConfig(level=logging.INFO, format="[allchat-client] %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    log.info("client node %s listening on %s:%s", VERSION, args.host, args.port)
+    scheme = "https" if args.tls_cert else "http"
+    log.info("client node %s listening on %s:%s (%s)", VERSION, args.host, args.port, scheme)
     log.info("  relay %s%s", args.relay, "  (token set)" if args.token else "")
     for address in listen_hosts():
-        log.info("  http://%s:%s", address, args.port)
+        log.info("  %s://%s:%s", scheme, address, args.port)
+    if scheme == "http":
+        log.warning("  plain HTTP: browsers only allow notifications on HTTPS or localhost")
+    app = create_app(relay=args.relay, port=args.port, client_token=args.token, scheme=scheme)
+
+    if args.tls_port and scheme == "https":
+        # Two listeners: HTTPS where the app lives, plain HTTP only to redirect.
+        import asyncio
+
+        from uvicorn import Config, Server
+
+        log.info("  serving HTTPS on %s, plain HTTP on %s redirects", args.tls_port, args.port)
+        for address in listen_hosts():
+            log.info("  https://%s:%s", address, args.tls_port)
+
+        async def serve_both() -> None:
+            https = Server(
+                Config(
+                    app,
+                    host=args.host,
+                    port=args.tls_port,
+                    log_level="warning",
+                    ssl_certfile=args.tls_cert,
+                    ssl_keyfile=args.tls_key,
+                )
+            )
+            redirects = Server(
+                Config(create_redirect_app(args.tls_port), host=args.host, port=args.port, log_level="warning")
+            )
+            try:
+                await asyncio.gather(https.serve(), redirects.serve())
+            except SystemExit:
+                # uvicorn exits the process when a bind fails; explain which port.
+                log.error(
+                    "could not bind: check that %s (HTTP) and %s (HTTPS) are free",
+                    args.port,
+                    args.tls_port,
+                )
+                raise SystemExit(1) from None
+
+        asyncio.run(serve_both())
+        return
+
     uvicorn.run(
-        create_app(relay=args.relay, port=args.port, client_token=args.token),
+        app,
         host=args.host,
         port=args.port,
         log_level="warning",
+        ssl_certfile=args.tls_cert or None,
+        ssl_keyfile=args.tls_key or None,
     )
 
 

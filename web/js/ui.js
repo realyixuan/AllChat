@@ -1,4 +1,5 @@
 /* Small DOM + formatting helpers shared by the AllChat UI. */
+import { t, fmtTime as localeTime } from './i18n.js';
 
 const ICON_PATHS = {
   plus: '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
@@ -101,8 +102,7 @@ export function pad(n) {
 }
 
 export function fmtTime(ts) {
-  const d = new Date(ts);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return localeTime(ts);
 }
 
 const DAY = 86_400_000;
@@ -116,8 +116,8 @@ export function startOfDay(ts) {
 export function fmtDay(ts) {
   const today = startOfDay(Date.now());
   const day = startOfDay(ts);
-  if (day === today) return 'Today';
-  if (day === today - DAY) return 'Yesterday';
+  if (day === today) return t('common.today');
+  if (day === today - DAY) return t('common.yesterday');
   const d = new Date(ts);
   const opts = { month: 'short', day: 'numeric' };
   if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
@@ -129,7 +129,7 @@ export function fmtRelative(ts) {
   const today = startOfDay(Date.now());
   const day = startOfDay(ts);
   if (day === today) return fmtTime(ts);
-  if (day === today - DAY) return 'Yesterday';
+  if (day === today - DAY) return t('common.yesterday');
   if (today - day < 7 * DAY) return new Date(ts).toLocaleDateString(undefined, { weekday: 'short' });
   return new Date(ts).toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' });
 }

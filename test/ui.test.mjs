@@ -123,9 +123,22 @@ async function main() {
       if (message.type() === 'error') pageErrors.push(message.text());
     });
 
+    // Notifications need an explicit grant; headless denies prompts by default.
+    await browser.defaultBrowserContext().overridePermissions(base, ['notifications']);
     await page.goto(base, { waitUntil: 'networkidle0', timeout: 30_000 });
+    await page.waitForSelector('#login-handle', { timeout: 10_000 });
+    check(true, 'unauthenticated visit lands on the sign-in page');
+
+    // Sign in with a seeded demo account (the relay seeds alice/allchat).
+    await page.type('#login-handle', 'alice');
+    await page.type('#login-password', 'allchat');
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'networkidle0', timeout: 30_000 }),
+      page.click('#login-form button[type="submit"]'),
+    ]);
     await page.waitForSelector('.room-item', { timeout: 10_000 });
     await page.waitForFunction(() => document.querySelectorAll('.msg-row').length > 5, { timeout: 10_000 });
+    check(true, 'signing in opens the workspace');
 
     console.log('UI checks:');
     check((await page.$$('.room-item')).length >= 3, 'seeded conversations are listed');
@@ -174,33 +187,29 @@ async function main() {
     );
     check(await page.evaluate(() => window.__xss === undefined), 'injected JavaScript did not execute');
 
-    // Identity switch + tools in the participant list.
+    // The account menu replaced identity switching.
+    check(
+      (await page.$eval('.me-name', (n) => n.textContent)) === 'Alice Chen',
+      'signed-in identity is the session user',
+    );
     await page.click('#me-bar');
-    await page.waitForSelector('.modal .list-row', { timeout: 5_000 });
+    await page.waitForSelector('.modal', { timeout: 5_000 });
+    const accountText = await page.$eval('.modal', (n) => n.innerText);
+    check(/Team demo/i.test(accountText), 'account menu shows the team code');
+    check(/Sign out/i.test(accountText), 'account menu offers sign out');
     check(
-      await page.evaluate(() => /tools/i.test(document.querySelector('.modal').innerText)),
-      'identity panel lists tools alongside people',
+      !/Bob Li/.test(accountText),
+      'account menu cannot switch to another person',
     );
-    check(
-      await page.evaluate(() => /Redis/.test(document.querySelector('.modal').innerText)),
-      'Redis is visible as a user in the identity panel',
-    );
-    const switched = await page.evaluate(() => {
-      const rows = [...document.querySelectorAll('.modal .list-row')];
-      const row = rows.find((node) => node.innerText.includes('Bob Li'));
-      if (!row) return false;
-      row.click();
-      return true;
-    });
-    await sleep(600);
-    check(switched && (await page.$eval('.me-name', (n) => n.textContent)) === 'Bob Li', 'identity switches to Bob');
+    await page.evaluate(() => document.querySelector('.modal-head .icon-btn').click());
+    await sleep(250);
 
-    // Profile editor.
+    // Profile editor for the signed-in user.
     await page.click('.me-gear');
     await page.waitForSelector('.modal', { timeout: 5_000 });
     check(
-      (await page.$eval('.modal-title', (n) => n.textContent)).includes('@bob'),
-      'profile editor opens for the current identity',
+      (await page.$eval('.modal-title', (n) => n.textContent)).includes('@alice'),
+      'profile editor opens for the signed-in user',
     );
     check(
       await page.evaluate(() => Boolean(document.querySelector('.modal input[type="password"]'))),
@@ -280,6 +289,207 @@ async function main() {
       const scroller = document.querySelector('#message-scroll');
       scroller.scrollTop = scroller.scrollHeight;
     });
+    // --- desktop notifications for other rooms --------------------------
+    await page.click('#me-bar');
+    await page.waitForSelector('.account-row', { timeout: 5_000 });
+    // The context grants permission up front, so notifications may already be on;
+    // only click when the menu is offering to enable them.
+    const needsEnable = await page.evaluate(() =>
+      /^Enable$/.test(document.querySelector('.account-row button').textContent.trim()),
+    );
+    if (needsEnable) {
+      await page.evaluate(() => document.querySelector('.account-row button').click());
+      await sleep(400);
+    }
+    const granted = await page.evaluate(() => (window.Notification ? Notification.permission : 'unsupported'));
+    check(granted === 'granted', `notification permission granted (${granted})`);
+    await page.evaluate(() => {
+      const close = document.querySelector('.modal-head .icon-btn');
+      if (close) close.click();
+    });
+    await sleep(200);
+
+    // The account menu can fire a notification on demand (OS path check).
+    await page.evaluate(() => document.getElementById('me-bar').click());
+    await page.waitForSelector('.account-row', { timeout: 5_000 });
+    const beforeTest = await page.evaluate(() => window.__allchatNotified || 0);
+    await page.evaluate(() => {
+      const buttons = [...document.querySelectorAll('.account-row button')];
+      buttons.find((button) => /test/i.test(button.textContent))?.click();
+    });
+    await sleep(300);
+    check(
+      (await page.evaluate(() => window.__allchatNotified || 0)) > beforeTest,
+      'account menu can send a test notification',
+    );
+    await page.evaluate(() => document.querySelector('.modal-head .icon-btn')?.click());
+    await sleep(200);
+
+    // A teammate in an isolated browser context posts into their room; this tab
+    // must raise a notification because it is looking at a different room.
+    const peerContext = await browser.createBrowserContext();
+    try {
+      const peer = await peerContext.newPage();
+      await peer.goto(`${base}/login.html`, { waitUntil: 'networkidle0' });
+      const peerInfo = await peer.evaluate(async () => {
+        const handle = `notify${Date.now().toString(36)}`;
+        const response = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            teamCode: 'demo',
+            handle,
+            password: 'secret123',
+            displayName: 'Notify Bot',
+          }),
+        });
+        const data = await response.json();
+        const rooms = await (await fetch('/api/rooms')).json();
+        const mine = rooms.rooms.filter((room) => room.memberIds.includes(data.user.id));
+        return { handle, rooms: mine.map((room) => ({ id: room.id, name: room.name })) };
+      });
+      const activeName = await page.$eval('.chat-title', (node) => node.textContent.trim());
+      // Notify only for rooms the user is not looking at.
+      const target = peerInfo.rooms.find((room) => room.name !== activeName.replace(/^#/, ''));
+      check(Boolean(target), 'peer shares a room other than the active one');
+      const before = await page.evaluate(() => window.__allchatNotified || 0);
+      await peer.evaluate(async (roomId) => {
+        await fetch(`/api/rooms/${roomId}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'ping from a teammate' }),
+        });
+      }, target.id);
+      await page.waitForFunction((n) => (window.__allchatNotified || 0) > n, { timeout: 8_000 }, before);
+      check(
+        (await page.evaluate(() => window.__allchatNotified || 0)) > before,
+        'a message in another room raises a notification',
+      );
+    } catch (error) {
+      check(false, `notification fired for another room (${error.message})`);
+    } finally {
+      await peerContext.close();
+    }
+
+    // --- agent failure is surfaced inline, with a retry action ----------
+    check(
+      (await page.$$('.team-chip')).length === 1 && (await page.$$('.conn-pill')).length === 1,
+      'header shows the team chip and connection state',
+    );
+    const sparkle = await page.evaluate(() => {
+      const button = document.querySelector('[title="Run my agent on this message"]');
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (sparkle) {
+      try {
+        await page.waitForSelector('.agent-failure', { timeout: 8_000 });
+        const failureText = await page.$eval('.agent-failure', (node) => node.innerText);
+        check(/could not answer/i.test(failureText), 'agent failure renders inline');
+        check(
+          await page.evaluate(() => Boolean(document.querySelector('.agent-failure .btn.primary'))),
+          'inline failure offers retry',
+        );
+        await page.screenshot({ path: path.join(ARTIFACTS, 'allchat-ui-failure.png') });
+        await page.evaluate(() => document.querySelector('.agent-failure .icon-btn').click());
+        // The invoke really did fail (no agent URL configured): that 400 is the
+        // behaviour under test, so drop it from the console-error assertions.
+        const index = pageErrors.findIndex((message) => /status of 400/.test(message));
+        if (index >= 0) pageErrors.splice(index, 1);
+      } catch {
+        check(false, 'agent failure renders inline');
+      }
+    } else {
+      check(false, 'manual agent action is available on own messages');
+    }
+
+    // --- a successful agent turn must post without a false failure ------
+    const intercept = (request) => {
+      if (request.url().includes('/api/agent/invoke')) {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, text: 'Reply from the test agent', partial: false, model: null }),
+        });
+      } else {
+        request.continue();
+      }
+    };
+    await page.setRequestInterception(true);
+    page.on('request', intercept);
+    try {
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[title="Run my agent on this message"]')];
+        (buttons[buttons.length - 1] || buttons[0])?.click();
+      });
+      await page.waitForFunction(
+        () => document.body.innerText.includes('Reply from the test agent'),
+        { timeout: 10_000 },
+      );
+      check(true, 'agent reply is posted into the room');
+      check(
+        !(await page.evaluate(() => document.body.innerText.includes('Could not post agent reply'))),
+        'a posted reply does not raise a false failure toast',
+      );
+      check(
+        (await page.$$('.agent-failure')).length === 0,
+        'successful turn clears the inline failure card',
+      );
+    } catch (error) {
+      check(false, `agent reply posts without error (${error.message})`);
+    } finally {
+      page.off('request', intercept);
+      await page.setRequestInterception(false);
+    }
+
+    // --- i18n ---------------------------------------------------------
+    const dictParity = await page.evaluate(async () => {
+      const mod = await import('/js/i18n.js');
+      const en = mod.keysFor('en');
+      const zh = mod.keysFor('zh');
+      return {
+        en: en.length,
+        zh: zh.length,
+        missing: en.filter((key) => !zh.includes(key)),
+        extra: zh.filter((key) => !en.includes(key)),
+      };
+    });
+    check(
+      dictParity.en === dictParity.zh && dictParity.missing.length === 0 && dictParity.extra.length === 0,
+      `i18n dictionaries match (${dictParity.en} keys, ${dictParity.missing.length} missing)`,
+    );
+
+    await page.click('#lang-btn');
+    await sleep(250);
+    const zhSnapshot = await page.evaluate(() => ({
+      lang: document.documentElement.lang,
+      composer: document.querySelector('#composer')?.placeholder,
+      contacts: document.querySelector('.contacts-heading')?.textContent,
+      send: document.querySelector('#send-btn')?.textContent,
+    }));
+    check(zhSnapshot.lang === 'zh', 'language switch updates <html lang>');
+    check(
+      zhSnapshot.composer === '输入消息…' && zhSnapshot.send === '发送',
+      `language switch translates the chrome (${JSON.stringify(zhSnapshot)})`,
+    );
+
+    const zhShot = path.join(ARTIFACTS, 'allchat-ui-zh.png');
+    await page.screenshot({ path: zhShot });
+    console.log(`  · screenshot (zh): ${zhShot}`);
+
+    await page.click('#lang-btn');
+    await sleep(250);
+    const enSnapshot = await page.evaluate(() => ({
+      lang: document.documentElement.lang,
+      composer: document.querySelector('#composer')?.placeholder,
+      send: document.querySelector('#send-btn')?.textContent,
+    }));
+    check(
+      enSnapshot.lang === 'en' && enSnapshot.composer === 'Message…' && enSnapshot.send === 'Send',
+      'language switch returns to English',
+    );
+
     await sleep(400);
     const shot = path.join(ARTIFACTS, 'allchat-ui.png');
     await page.screenshot({ path: shot });

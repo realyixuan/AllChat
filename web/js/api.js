@@ -28,6 +28,10 @@ export async function api(path, { method = 'GET', body } = {}) {
     }
   }
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      // The session expired or was never created: send the user to sign in.
+      location.replace('/login.html');
+    }
     const message = data?.error?.message || data?.message || `Request failed (${res.status})`;
     throw new ApiError(message, res.status, data);
   }

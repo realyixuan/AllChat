@@ -16,7 +16,7 @@ from typing import Any
 
 from shared.config import MAX_MESSAGES_PER_ROOM
 from server.seed import create_seed
-from shared.util import now_ms
+from shared.util import hash_password, new_session_token, now_ms
 
 
 class Store:
@@ -42,16 +42,22 @@ class Store:
         try:
             raw = self.path.read_text(encoding="utf-8")
             self.data = json.loads(raw)
-            self.data.setdefault("users", [])
-            self.data.setdefault("rooms", [])
-            self.data.setdefault("messages", {})
-            self.data.setdefault("meta", {})
-            if self._migrate_tool_commands():
-                await self.flush()
         except FileNotFoundError:
             if not self.should_seed:
                 raise RuntimeError("Store file missing and seeding disabled")
             self.data = create_seed(str(self.project_root), self.opencode)
+            seeded = True
+        else:
+            seeded = False
+
+        self.data.setdefault("users", [])
+        self.data.setdefault("rooms", [])
+        self.data.setdefault("messages", {})
+        self.data.setdefault("meta", {})
+        self.data.setdefault("sessions", {})
+        changed = self._migrate_tool_commands()
+        changed = self._migrate_tenancy() or changed
+        if changed or seeded:
             await self.flush()
         return self
 
@@ -71,6 +77,30 @@ class Store:
                 tool["command"] = f"python3 tools/{match.group(1)}_tool.py"
                 user["tool"] = tool
                 changed = True
+        return changed
+
+    def _migrate_tenancy(self) -> bool:
+        """Give pre-login stores a team code and demo credentials.
+
+        Older data had no authentication, so it is folded into the demo team and
+        every seeded human gets the documented demo password.
+        """
+        changed = False
+        for user in self.data.get("users", []):
+            if "teamCode" not in user:
+                user["teamCode"] = "demo"
+                changed = True
+            if user.get("kind") == "human" and "passwordHash" not in user:
+                user["passwordHash"] = hash_password("allchat")
+                changed = True
+        for room in self.data.get("rooms", []):
+            if "teamCode" not in room:
+                room["teamCode"] = "demo"
+                changed = True
+        for message in self.data.get("messages", {}).values():
+            if isinstance(message, list):
+                for item in message:
+                    item.setdefault("teamCode", "demo")
         return changed
 
     async def reset(self) -> None:
@@ -176,6 +206,44 @@ class Store:
             room["lastMessageAt"] = message["createdAt"]
         self.save()
         return message
+
+    # -- sessions ---------------------------------------------------------
+    def create_session(self, user_id: str, ttl_ms: int = 7 * 24 * 3600 * 1000) -> str:
+        token = new_session_token()
+        self.data["sessions"][token] = {"userId": user_id, "expiresAt": now_ms() + ttl_ms}
+        self.save()
+        return token
+
+    def session_user(self, token: str | None) -> dict | None:
+        if not token:
+            return None
+        entry = self.data.get("sessions", {}).get(token)
+        if not entry:
+            return None
+        if entry.get("expiresAt", 0) < now_ms():
+            self.data["sessions"].pop(token, None)
+            self.save()
+            return None
+        return self.user_by_id(entry.get("userId"))
+
+    def delete_session(self, token: str | None) -> None:
+        if token and token in self.data.get("sessions", {}):
+            self.data["sessions"].pop(token, None)
+            self.save()
+
+    def prune_sessions(self) -> int:
+        now = now_ms()
+        stale = [token for token, entry in self.data.get("sessions", {}).items() if entry.get("expiresAt", 0) < now]
+        for token in stale:
+            self.data["sessions"].pop(token, None)
+        return len(stale)
+
+    # -- team helpers -----------------------------------------------------
+    def team_users(self, team_code: str) -> list[dict]:
+        return [user for user in self.users if user.get("teamCode") == team_code]
+
+    def team_rooms(self, team_code: str) -> list[dict]:
+        return [room for room in self.rooms if room.get("teamCode") == team_code]
 
     # -- persistence ------------------------------------------------------
     def save(self) -> None:

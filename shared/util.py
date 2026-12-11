@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import re
 import secrets
 import time
@@ -87,7 +90,11 @@ def sanitize_user(user: dict | None) -> dict | None:
     """Strip credentials and per-room session ids before sending to a client."""
     if not user:
         return None
-    out = {key: value for key, value in user.items() if key not in ("agent", "tool")}
+    out = {
+        key: value
+        for key, value in user.items()
+        if key not in ("agent", "tool", "passwordHash")
+    }
     agent = user.get("agent")
     if agent:
         safe_agent = {key: value for key, value in agent.items() if key not in ("password", "sessions")}
@@ -105,3 +112,72 @@ def sanitize_users(users: list[dict]) -> list[dict]:
 
 def clamp(value: float, low: float, high: float) -> float:
     return min(high, max(low, value))
+
+
+# ---------------------------------------------------------------------------
+# Credentials and sessions
+# ---------------------------------------------------------------------------
+
+PASSWORD_MIN_LENGTH = 8
+_SCRYPT_N = 2**14
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def hash_password(password: str) -> str:
+    """scrypt with a per-password salt, encoded so the parameters travel with it."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        str(password).encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${_b64(salt)}${_b64(digest)}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    if not stored:
+        return False
+    try:
+        scheme, n, r, p, salt, digest = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        expected = _unb64(digest)
+        actual = hashlib.scrypt(
+            str(password).encode(),
+            salt=_unb64(salt),
+            n=int(n),
+            r=int(r),
+            p=int(p),
+            dklen=len(expected),
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def new_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def normalize_team_code(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def is_valid_team_code(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", value))
+
+
+def validate_password(password: Any) -> str | None:
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
+        return f"Password must be at least {PASSWORD_MIN_LENGTH} characters."
+    if len(password) > 200:
+        return "Password is too long."
+    return None

@@ -159,6 +159,60 @@ never depends on a user's shell `PATH`.
 
 ---
 
+## 4a. Accounts, teams and TLS
+
+- Registration is open by default; anyone who can reach the client node can create
+  an account. Restrict the network if that is not what you want.
+- A **team code** partitions the workspace: same code, same rooms. Codes are chosen
+  by whoever registers first, so keep them unguessable if the service is exposed.
+- Sessions are `HttpOnly`, `SameSite=Lax` cookies, `Secure` only over HTTPS.
+  **Terminate TLS in front of the client node** (Caddy/nginx) for anything beyond a
+  trusted LAN, otherwise cookies travel in clear text.
+- **Desktop notifications need HTTPS.** Chrome only exposes the Notification API in a
+  secure context; `http://localhost` counts, but `http://192.168.x.x` does not, and
+  the account menu will say "Needs HTTPS (or localhost)".
+  The client node can serve TLS itself:
+
+  ```bash
+  sudo mkdir -p /etc/allchat/tls
+  sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+    -keyout /etc/allchat/tls/key.pem -out /etc/allchat/tls/cert.pem \
+    -subj "/CN=AllChat" \
+    -addext "subjectAltName=IP:<this-host-ip>,DNS:localhost"
+
+  # /etc/default/allchat-client
+  ALLCHAT_TLS_CERT=/etc/allchat/tls/cert.pem
+  ALLCHAT_TLS_KEY=/etc/allchat/tls/key.pem
+  ALLCHAT_TLS_PORT=9443
+  systemctl restart allchat-client
+  ```
+
+  With `ALLCHAT_TLS_PORT` set, the node serves HTTPS there and keeps the plain
+  `PORT` (8900) alive only to redirect, so old `http://` bookmarks do not fail with
+  `ERR_EMPTY_RESPONSE` — they get a `308` to the HTTPS port. Users then accept the
+  certificate once and use `https://<host>:9443`.
+
+  A self-signed certificate makes Chrome show **“your connection is not private”**
+  (the issuer is unknown). Either click *Advanced → Proceed* once, or generate a
+  locally trusted CA so the warning disappears for good:
+
+  ```bash
+  sudo ./deploy/tls.sh --ip <this-host-ip> --port 9443
+  ```
+
+  The script creates `data/tls/ca.pem` plus a server certificate signed by it, then
+  installs the CA into the system store and the Chromium/Chrome NSS databases.
+  **Restart the browser completely** afterwards — NSS entries are read at startup.
+  Re-running keeps the existing CA, so already-trusted clients stay valid.
+  Firefox keeps its own store; import `data/tls/ca.pem` there once.
+
+  For a publicly trusted certificate, put Caddy/nginx with a real domain in front
+  and leave the node on HTTP instead.
+- Passwords are scrypt-hashed in `/var/lib/allchat/store.json` (mode 0600). Back it
+  up accordingly; there is no password-reset flow yet.
+- The relay port should stay reachable only by client nodes, and a
+  `ALLCHAT_CLIENT_TOKEN` should be set (see §3).
+
 ## 5. Operations
 
 ```bash
@@ -284,6 +338,11 @@ A manual **release → Run workflow** builds the artifacts without publishing a 
 |---------|-------|-----|
 | Opening the relay port shows `404 relay-only` | expected: the relay has no UI | open the client node port instead |
 | `401 client-token` in the UI | relay requires a token, node has none or wrong | reinstall the client with the matching `--token` |
+| `ERR_EMPTY_RESPONSE` on the client port | plain HTTP aimed at a TLS-only port | set `ALLCHAT_TLS_PORT` so 8900 redirects, or open `https://…` explicitly |
+| No desktop notification appears | permission off, or the message was in the room you are reading | open **Account → Desktop notifications**: it must say *On*; press *Send test*. Notifications never fire for your own messages or the room you are looking at |
+| Notification menu says *Not enabled yet* | permission was never granted for **this origin** | click *Enable* and allow the prompt |
+| Notification menu says *Blocked* | denied earlier in Chrome | `chrome://settings/content/notifications` → allow the origin |
+| *Send test* works but real messages do not | the tab was focused on that same room | switch rooms or focus another app |
 | Browser shows the UI but messages never load | client node cannot reach the relay | `curl http://<relay>:8899/api/health` from the client host; check `ALLCHAT_RELAY` in the unit |
 | API returns `502 {"error": ... "relay unreachable"}` | relay down or URL wrong | `journalctl -u allchat-client`, then fix `ALLCHAT_RELAY` |
 | `systemctl status` shows `EADDRINUSE` | port taken | reinstall with another `--port`, or stop the other process |

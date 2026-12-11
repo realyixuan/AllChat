@@ -1,6 +1,17 @@
 import { api, ApiError, openSocket } from './api.js';
 import { AgentRuntime } from './agent.js';
 import { renderMarkdown } from './markdown.js';
+import * as notify from './notify.js';
+import {
+  applyStatic,
+  initLocale,
+  locale,
+  localeInfo,
+  nextLocale,
+  onLocaleChange,
+  setLocale,
+  t,
+} from './i18n.js';
 import {
   avatarEl,
   confirmDialog,
@@ -23,11 +34,10 @@ import {
 // State
 // ---------------------------------------------------------------------------
 
-const LS_ME = 'allchat.me';
 const LS_ROOM = 'allchat.room';
 
 const state = {
-  meId: localStorage.getItem(LS_ME) || null,
+  meId: null,
   activeRoomId: localStorage.getItem(LS_ROOM) || null,
   sidebarTab: localStorage.getItem('allchat.sidebarTab') === 'contacts' ? 'contacts' : 'chats',
   users: new Map(),
@@ -38,6 +48,7 @@ const state = {
   online: new Set(),
   typing: new Map(), // roomId -> Map(userId -> { kind, at })
   deltas: new Map(), // `${userId}:${roomId}` -> { userId, roomId, messageId, text, at }
+  agentFailure: new Map(), // roomId -> { messageId, text, at }
   search: '',
   replyTo: null,
   drawerRoomId: null,
@@ -169,10 +180,10 @@ function roomAvatar(room, size = 42) {
 }
 
 function typingLabel(user, kind) {
-  if (!user) return 'Someone';
-  if (kind === 'tool') return `${user.displayName} is running`;
-  if (kind === 'agent') return `${user.displayName}’s agent is working`;
-  return `${user.displayName} is typing`;
+  if (!user) return t('common.someone');
+  if (kind === 'tool') return t('typing.tool', { name: user.displayName });
+  if (kind === 'agent') return t('typing.agent', { name: user.displayName });
+  return t('typing.human', { name: user.displayName });
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +202,7 @@ function bindDom() {
   dom.addToolBtn = document.getElementById('add-tool-btn');
   dom.meBar = document.getElementById('me-bar');
   dom.chatHeader = document.getElementById('chat-header');
+  dom.chat = document.getElementById('chat');
   dom.messageScroll = document.getElementById('message-scroll');
   dom.messageList = document.getElementById('message-list');
   dom.composer = document.getElementById('composer');
@@ -211,6 +223,26 @@ function bindDom() {
     else renderRoomList();
   });
 
+  const langBtn = document.getElementById('lang-btn');
+  if (langBtn) {
+    const syncLang = () => {
+      langBtn.textContent = localeInfo().short;
+      langBtn.title = `${t('lang.label')}: ${localeInfo().label}`;
+    };
+    syncLang();
+    langBtn.addEventListener('click', () => {
+      setLocale(nextLocale());
+    });
+    onLocaleChange(() => {
+      syncLang();
+      applyStatic();
+      renderAll();
+      updateTitle();
+      hideNotifyBanner();
+      maybeShowNotifyBanner();
+    });
+  }
+
   dom.newRoomBtn.addEventListener('click', openNewRoom);
   dom.addPersonBtn?.addEventListener('click', () =>
     openCreateParticipant('human', { onCreated: () => { setSidebarTab('contacts'); renderContacts(); } }),
@@ -225,9 +257,9 @@ function bindDom() {
     dom.composer.focus();
   });
   dom.agentModeChip.addEventListener('click', openAgentMode);
-  dom.meBar.addEventListener('click', openIdentitySwitcher);
+  dom.meBar.addEventListener('click', openAccountMenu);
   dom.meBar.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') openIdentitySwitcher();
+    if (event.key === 'Enter') openAccountMenu();
   });
 
   dom.composer.addEventListener('input', onComposerInput);
@@ -264,15 +296,21 @@ function bindDom() {
 }
 
 async function boot() {
+  initLocale();
+  applyStatic();
   bindDom();
   try {
-    const query = state.meId ? `?userId=${encodeURIComponent(state.meId)}` : '';
-    const data = await api(`/api/bootstrap${query}`);
+    const session = await api('/api/auth/session');
+    if (!session.authenticated) {
+      location.replace('/login.html');
+      return;
+    }
+    const data = await api('/api/bootstrap');
     for (const user of data.users) state.users.set(user.id, user);
     for (const room of data.rooms) state.rooms.set(room.id, room);
     state.online = new Set(data.online || []);
-    state.meId = data.me?.id || data.users.find((u) => u.kind === 'human')?.id || null;
-    if (state.meId) localStorage.setItem(LS_ME, state.meId);
+    state.meId = data.me?.id || null;
+    state.team = data.team || '';
 
     if (!state.activeRoomId || !state.rooms.has(state.activeRoomId)) {
       state.activeRoomId = sortedRooms()[0]?.id || null;
@@ -282,9 +320,12 @@ async function boot() {
       getMe: me,
       onResult: (payload) => void postAgentResult(payload),
       onError: (error, job) => {
-        const user = getUser(job?.userId);
         if (job) clearAgentPreview(job.userId, job.roomId);
-        toast(`${user ? `${user.displayName}’s agent` : 'Agent'} failed: ${error.message}`, 'error', 7000);
+        if (job?.roomId && job.userId === state.meId) {
+          recordAgentFailure(job.roomId, job.messageId, error);
+        } else {
+          toast(t('agents.failedShort'), 'error', 6000);
+        }
         console.error('Agent error', error);
       },
       onStateChange: () => {
@@ -312,6 +353,7 @@ async function boot() {
 
     state.booted = true;
     renderAll();
+    maybeShowNotifyBanner();
     setSidebarTab(state.sidebarTab);
     if (state.activeRoomId) {
       await openRoom(state.activeRoomId, { load: true, forceScroll: true });
@@ -319,13 +361,17 @@ async function boot() {
     autoGrowComposer();
     setInterval(tickEphemeral, 1500);
   } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      location.replace('/login.html');
+      return;
+    }
     console.error(error);
     document.body.innerHTML = '';
     const box = el('div', { class: 'chat-empty', style: { height: '100dvh' } }, [
       el('div', { class: 'big', text: '🛠️' }),
-      el('h3', { text: 'AllChat could not start' }),
+      el('h3', { text: t('error.bootTitle') }),
       el('p', { text: error.message || 'Unknown error' }),
-      el('button', { class: 'btn primary', text: 'Retry', onclick: () => location.reload() }),
+      el('button', { class: 'btn primary', text: t('common.retry'), onclick: () => location.reload() }),
     ]);
     document.body.append(box);
   }
@@ -334,6 +380,76 @@ async function boot() {
 // ---------------------------------------------------------------------------
 // Socket events
 // ---------------------------------------------------------------------------
+
+const NOTIFY_BANNER_KEY = 'allchat.notifyBannerDismissed';
+
+function hideNotifyBanner() {
+  document.getElementById('notify-banner')?.remove();
+}
+
+/**
+ * A one-off, dismissible strip that explains how to get OS notifications.
+ * The account menu keeps the switch; this just makes it discoverable, since a
+ * `default` permission means Chrome will never show anything.
+ */
+function maybeShowNotifyBanner() {
+  if (document.getElementById('notify-banner')) return;
+  if (!notify.usable() || !notify.enabled()) return;
+  if (notify.permission() !== 'default') return;
+  if (localStorage.getItem(NOTIFY_BANNER_KEY) === '1') return;
+  if (!dom.chat) return;
+
+  const banner = el('div', { class: 'notify-banner', id: 'notify-banner' }, [
+    el('span', { class: 'notify-banner-text', text: t('notify.banner') }),
+    el('button', {
+      class: 'btn small primary',
+      text: t('notify.enable'),
+      onclick: async () => {
+        const result = await notify.requestPermission();
+        hideNotifyBanner();
+        if (result === 'granted') {
+          notify.setEnabled(true);
+          toast(t('notify.enabledToast'), 'success', 3000);
+        } else {
+          toast(t('notify.blocked'), 'warn', 4000);
+        }
+      },
+    }),
+    el('button', {
+      class: 'icon-btn',
+      title: t('common.close'),
+      onclick: () => {
+        localStorage.setItem(NOTIFY_BANNER_KEY, '1');
+        hideNotifyBanner();
+      },
+    }, [icon('close', 16)]),
+  ]);
+  dom.chat.insertBefore(banner, dom.messageScroll);
+}
+
+function announceIncoming(message) {
+  const room = state.rooms.get(message.roomId);
+  if (!room) return;
+  if (
+    !notify.shouldNotify({
+      message,
+      meId: state.meId,
+      roomId: message.roomId,
+      activeRoomId: state.activeRoomId,
+      hidden: document.hidden,
+    })
+  ) {
+    return;
+  }
+  notify.notifyMessage({
+    room,
+    author: state.users.get(message.authorId),
+    message,
+    onClick: (roomId) => {
+      void openRoom(roomId, { load: true, forceScroll: true });
+    },
+  });
+}
 
 function handleSocketEvent(event) {
   switch (event.type) {
@@ -348,6 +464,7 @@ function handleSocketEvent(event) {
       renderDrawer();
       break;
     case 'message':
+      announceIncoming(event.message);
       onIncomingMessage(event.message);
       break;
     case 'room':
@@ -395,7 +512,7 @@ function handleSocketEvent(event) {
       setTyping(event.roomId, event.userId, 'human', event.state === 'start');
       break;
     case 'toast':
-      toast(event.message, event.level || 'info');
+      toast(event.code ? t(event.code, event.params || {}) : event.message, event.level || 'info');
       break;
     default:
       break;
@@ -501,17 +618,20 @@ function announce(message) {
   if (!dom.live) return;
   const author = getUser(message.authorId);
   const text = previewText(message.text, 120);
-  dom.live.textContent = `${author?.displayName || 'Someone'}${message.kind === 'agent' ? ' (agent)' : ''}: ${text}`;
+  dom.live.textContent = `${author ? author.displayName : t('common.someone')}: ${text}`;
 }
 
 async function postAgentResult({ job, result }) {
   const user = getUser(job.userId);
   if (!user || !getRoom(job.roomId)) return;
+
+  // Only the POST belongs in this try/catch: a rendering slip afterwards must
+  // never be reported as "could not post the reply" when it really was posted.
+  let data;
   try {
-    const data = await api(`/api/rooms/${encodeURIComponent(job.roomId)}/messages`, {
+    data = await api(`/api/rooms/${encodeURIComponent(job.roomId)}/messages`, {
       method: 'POST',
       body: {
-        authorId: job.userId,
         text: result.text,
         parentId: job.messageId,
         clientId: `agent_${job.jobId || newClientId()}`,
@@ -522,15 +642,18 @@ async function postAgentResult({ job, result }) {
         },
       },
     });
-    onIncomingMessage(data.message);
-    if (job.roomId === state.activeRoomId) {
-      pendingForceScroll = true;
-      scheduleRender({ messages: true });
-    }
-    if (result.partial) toast('Agent timed out — posted a partial answer.', 'warn');
   } catch (error) {
-    toast(`Could not post agent reply: ${error.message}`, 'error');
+    toast(t('agents.postFailed', { error: error.message }), 'error');
+    return;
   }
+
+  state.agentFailure.delete(job.roomId);
+  onIncomingMessage(data.message);
+  if (job.roomId === state.activeRoomId) {
+    pendingForceScroll = true;
+    scheduleRender({ messages: true });
+  }
+  if (result.partial) toast(t('agents.timeout'), 'warn');
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +718,7 @@ function renderRoomList() {
     item.append(roomAvatar(room, 42));
 
     const badges = el('div', { class: 'room-badges' });
-    if (hasWorking(room.id)) badges.append(el('span', { class: 'working-dot', title: 'An agent is working' }));
+    if (hasWorking(room.id)) badges.append(el('span', { class: 'working-dot', title: t('agents.working') }));
     if (unread > 0) badges.append(el('span', { class: 'unread-pill', text: unread > 99 ? '99+' : String(unread) }));
 
     let who = '';
@@ -604,7 +727,7 @@ function renderRoomList() {
       if (author) {
         if (last.kind === 'tool') who = author.displayName;
         else if (last.kind === 'agent') who = `${author.displayName}’s agent`;
-        else if (author.id === state.meId) who = 'You';
+        else if (author.id === state.meId) who = t('chat.selfLabel');
         else who = author.displayName;
       }
     }
@@ -650,8 +773,8 @@ function renderSidebarTabs() {
     return button;
   };
   dom.sidebarTabs.replaceChildren(
-    makeTab('chats', 'message', 'Chats', unread),
-    makeTab('contacts', 'users', 'Contacts', 0),
+    makeTab('chats', 'message', t('sidebar.chats'), unread),
+    makeTab('contacts', 'users', t('sidebar.contacts'), 0),
   );
 }
 
@@ -671,8 +794,8 @@ function syncSidebarView() {
   if (dom.roomList) dom.roomList.hidden = contacts;
   if (dom.contactsPane) dom.contactsPane.hidden = !contacts;
   if (dom.roomSearch) {
-    dom.roomSearch.placeholder = contacts ? 'Search contacts' : 'Search conversations';
-    dom.roomSearch.setAttribute('aria-label', contacts ? 'Search contacts' : 'Search conversations');
+    dom.roomSearch.placeholder = contacts ? t('sidebar.searchContacts') : t('sidebar.searchConversations');
+    dom.roomSearch.setAttribute('aria-label', contacts ? t('sidebar.searchContacts') : t('sidebar.searchConversations'));
   }
   renderSidebarTabs();
   if (contacts) renderContacts();
@@ -739,9 +862,9 @@ function contactRow(user) {
         el('div', { class: 'contact-name' }, [
           el('span', { text: user.displayName }),
           isTool
-            ? el('span', { class: 'badge tool', text: 'tool' })
+            ? el('span', { class: 'badge tool', text: t('common.tool') })
             : user.agent?.enabled
-              ? el('span', { class: 'badge agent', text: 'agent' })
+              ? el('span', { class: 'badge agent', text: t('common.agent') })
               : null,
         ]),
         el('div', {
@@ -780,7 +903,7 @@ function renderHeader() {
   if (!room) {
     dom.chatHeader.replaceChildren(
       el('div', { class: 'chat-title-wrap' }, [
-        el('button', { class: 'icon-btn mobile-menu', title: 'Menu', onclick: openSidebar }, [icon('menu', 20)]),
+        el('button', { class: 'icon-btn mobile-menu', title: t('common.menu'), onclick: openSidebar }, [icon('menu', 20)]),
         el('div', { class: 'chat-title', text: 'AllChat' }),
       ]),
     );
@@ -817,13 +940,16 @@ function renderHeader() {
             : null,
         ])
       : el('span', {
-          text: `${room.topic || (room.type === 'dm' ? 'Direct message' : 'Group chat')} · ${humans.length} humans · ${tools.length} tools`,
+          text: `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${t('sidebar.summary', { humans: humans.length, tools: tools.length })}`,
         }),
-    state.connected ? null : el('span', { style: { color: '#c98a00' }, text: '· reconnecting…' }),
+    el('span', { class: 'team-chip', title: t('account.teamHint'), text: t('account.teamChip', { team: state.team || '—' }) }),
+    state.connected
+      ? el('span', { class: 'conn-pill ok', text: t('status.live') })
+      : el('span', { class: 'conn-pill warn', text: t('status.reconnectingShort') }),
   ]);
 
   dom.chatHeader.replaceChildren(
-    el('button', { class: 'icon-btn mobile-menu', title: 'Menu', onclick: openSidebar }, [icon('menu', 20)]),
+    el('button', { class: 'icon-btn mobile-menu', title: t('common.menu'), onclick: openSidebar }, [icon('menu', 20)]),
     roomAvatar(room, 38),
     el('div', { class: 'chat-title-wrap' }, [
       el('div', { style: { minWidth: '0' } }, [
@@ -832,8 +958,8 @@ function renderHeader() {
       ]),
     ]),
     el('div', { class: 'chat-actions' }, [
-      iconBtn('users', { title: 'Members', onClick: () => openDrawer(room.id) }),
-      iconBtn('info', { title: 'Room info', onClick: () => openDrawer(room.id) }),
+      iconBtn('users', { title: t('common.members'), onClick: () => openDrawer(room.id) }),
+      iconBtn('info', { title: t('room.info'), onClick: () => openDrawer(room.id) }),
     ]),
   );
 }
@@ -845,10 +971,10 @@ function renderMeBar() {
   const avatar = avatarEl(user, { size: 34, showStatus: true, online: isOnline(user) });
   const copy = el('div', { class: 'me-copy' }, [
     el('div', { class: 'me-name', text: user.displayName }),
-    el('div', { class: 'me-role', text: user.agent?.enabled ? `${user.role || 'Member'} · agent on` : user.role || 'Member' }),
+    el('div', { class: 'me-role', text: user.agent?.enabled ? `${user.role || t('common.memberFallback')} · ${t('common.agentOn')}` : user.role || t('common.memberFallback') }),
   ]);
   const gear = iconBtn('settings', {
-    title: 'Profile & agent settings',
+    title: t('profile.settings'),
     onClick: (event) => {
       event.stopPropagation();
       openUserEditor(user.id);
@@ -871,11 +997,11 @@ function renderComposer() {
       const author = getUser(target.authorId);
       dom.replyBar.hidden = false;
       dom.replyBar.replaceChildren(
-        el('span', { text: 'Replying to' }),
+        el('span', { text: t('chat.replyingTo') }),
         el('b', { text: author?.displayName || 'message' }),
         el('span', { class: 'reply-text', text: previewText(target.text, 80) }),
         iconBtn('close', {
-          title: 'Cancel reply',
+          title: t('chat.cancelReply'),
           size: 14,
           onClick: () => {
             state.replyTo = null;
@@ -895,17 +1021,19 @@ function renderComposer() {
       dom.toHint.textContent = '';
     } else {
       const targets = draftMentions();
+      const names = targets.map((u) => `@${u.handle}`).join(', ');
       dom.toHint.textContent = targets.length
-        ? `To: ${targets.map((u) => `@${u.handle}`).join(', ')}`
-        : 'To: everyone';
+        ? targets.length === 1
+          ? t('chat.toOne', { name: names })
+          : t('chat.toMany', { count: targets.length })
+        : t('chat.toEveryone');
     }
   }
 
   if (dom.agentModeChip && runtime) {
-    dom.agentModeChip.textContent =
-      runtime.mode === 'all' ? 'Agents: all' : runtime.mode === 'mine' ? 'Agents: mine' : 'Agents: off';
+    dom.agentModeChip.textContent = t(`agents.${runtime.mode}`);
     dom.agentModeChip.classList.toggle('off', runtime.mode === 'off');
-    dom.agentModeChip.title = `Agent runtime: ${runtime.mode} (click to change)`;
+    dom.agentModeChip.title = t('sidebar.agentMode');
   }
 }
 
@@ -945,8 +1073,8 @@ function renderDrawer() {
       el('div', { class: 'member-copy' }, [
         el('div', { class: 'member-name' }, [
           el('span', { text: user.displayName }),
-          user.kind === 'tool' ? el('span', { class: 'badge tool', text: 'tool' }) : null,
-          user.id === state.meId ? el('span', { class: 'badge me', style: { background: '#e8e8e8', color: '#777' }, text: 'you' }) : null,
+          user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
+          user.id === state.meId ? el('span', { class: 'badge me', style: { background: '#e8e8e8', color: '#777' }, text: t('common.you') }) : null,
         ]),
         el('div', { class: 'member-role', text: user.role || user.description || '' }),
         agentLine,
@@ -960,8 +1088,8 @@ function renderDrawer() {
   dom.drawer.hidden = false;
   dom.drawer.replaceChildren(
     el('div', { class: 'drawer-head' }, [
-      el('div', { class: 'drawer-title', text: 'Room info' }),
-      iconBtn('close', { title: 'Close', onClick: closeDrawer }),
+      el('div', { class: 'drawer-title', text: t('room.info') }),
+      iconBtn('close', { title: t('common.close'), onClick: closeDrawer }),
     ]),
     el('div', { class: 'drawer-body' }, [
       el('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '12px' } }, [
@@ -971,7 +1099,7 @@ function renderDrawer() {
           el('div', { style: { fontSize: '11.5px', color: '#999' }, text: room.type === 'dm' ? 'Direct message' : 'Group conversation' }),
         ]),
       ]),
-      el('div', { class: 'drawer-label', text: 'Topic' }),
+      el('div', { class: 'drawer-label', text: t('room.topic') }),
       el('div', { class: 'topic-box', text: room.topic || 'No topic set.' }),
       el('div', { class: 'drawer-label', text: `Participants · ${members.length}` }),
       ...humans.map(memberNode),
@@ -980,12 +1108,65 @@ function renderDrawer() {
         ? el('button', {
             class: 'btn',
             style: { marginTop: '16px' },
-            text: 'Add members',
+            text: t('room.addMembers'),
             onclick: () => openAddMembers(room.id),
           })
         : null,
     ]),
   );
+}
+
+function recordAgentFailure(roomId, messageId, error) {
+  state.agentFailure.set(roomId, {
+    messageId,
+    text: (error && error.message) || t('common.unknown'),
+    at: Date.now(),
+  });
+  renderMessageList();
+  renderHeader();
+  if (roomId !== state.activeRoomId) toast(t('agents.failedShort'), 'error', 6000);
+}
+
+function clearAgentFailure(roomId) {
+  state.agentFailure.delete(roomId);
+  renderMessageList();
+  renderHeader();
+}
+
+async function retryAgentFailure(roomId) {
+  const failure = state.agentFailure.get(roomId);
+  if (!failure) return;
+  state.agentFailure.delete(roomId);
+  renderMessageList();
+  renderHeader();
+  try {
+    await runtime.runManual({ userId: state.meId, roomId, messageId: failure.messageId });
+  } catch (error) {
+    state.agentFailure.set(roomId, { ...failure, text: error.message || failure.text, at: Date.now() });
+    renderMessageList();
+  }
+}
+
+function buildAgentFailureRow(room, failure) {
+  return el('div', { class: 'agent-failure' }, [
+    el('div', { class: 'agent-failure-icon', text: '!' }),
+    el('div', { class: 'agent-failure-body' }, [
+      el('div', { class: 'agent-failure-title', text: t('agents.failureTitle') }),
+      el('div', { class: 'agent-failure-text', text: failure.text }),
+    ]),
+    el('div', { class: 'agent-failure-actions' }, [
+      el('button', {
+        class: 'btn small primary',
+        text: t('agents.retry'),
+        onclick: () => void retryAgentFailure(room.id),
+      }),
+      el('button', {
+        class: 'icon-btn',
+        title: t('common.close'),
+        onclick: () => clearAgentFailure(room.id),
+      }, [icon('close', 16)]),
+    ]),
+  ]);
 }
 
 function renderMessageList({ forceScroll = false } = {}) {
@@ -995,8 +1176,8 @@ function renderMessageList({ forceScroll = false } = {}) {
     dom.messageList.replaceChildren(
       el('div', { class: 'chat-empty', style: { minHeight: '55vh' } }, [
         el('div', { class: 'big', text: '💬' }),
-        el('h3', { text: 'Pick a conversation' }),
-        el('p', { text: 'Humans, their OpenCode agents and tool bots share every room. Use @name to address someone specific.' }),
+        el('h3', { text: t('chat.pickConversation') }),
+        el('p', { text: t('chat.pickHint') }),
       ]),
     );
     return;
@@ -1011,7 +1192,7 @@ function renderMessageList({ forceScroll = false } = {}) {
     dom.messageList.replaceChildren(
       el('div', { class: 'empty-room' }, [
         el('div', { class: 'typing-dots' }, [el('i'), el('i'), el('i')]),
-        el('p', { text: 'Loading messages…' }),
+        el('p', { text: t('chat.loading') }),
       ]),
     );
     return;
@@ -1042,16 +1223,15 @@ function renderMessageList({ forceScroll = false } = {}) {
     fragment.append(buildLiveRow(user, entry, delta));
   }
 
+  const failure = state.agentFailure.get(room.id);
+  if (failure) fragment.append(buildAgentFailureRow(room, failure));
+
   if (!messages.length && !typing.size) {
     fragment.append(
       el('div', { class: 'empty-room' }, [
         el('div', { class: 'big', text: '👋' }),
-        el('h3', { text: `Welcome to ${room.type === 'dm' ? room.name : `#${room.name}`}` }),
-        el('p', {
-          text: room.type === 'dm'
-            ? 'Say hello. If the other person has an agent, @mentioning them will wake it up.'
-            : 'Mention a tool like @redis GET deploy:version, ask a teammate, or just say hello.',
-        }),
+        el('h3', { text: t('room.welcome', { name: room.type === 'dm' ? room.name : `#${room.name}` }) }),
+        el('p', { text: t(room.type === 'dm' ? 'room.emptyDm' : 'room.emptyGroup') }),
       ]),
     );
   }
@@ -1096,15 +1276,15 @@ function buildMessageRow(message) {
   avatar.style.cursor = 'pointer';
   avatar.title = `${author.displayName}${author.role ? ` · ${author.role}` : ''}`;
   avatar.addEventListener('click', () => {
-    if (author.id !== state.meId) openUserEditor(author.id);
+    if (author.id !== state.meId) toast(t('profile.onlySelf'), 'info');
   });
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
 
   const meta = el('div', { class: 'msg-meta' }, [
-    el('span', { class: 'who', text: self ? 'You' : author.displayName }),
+    el('span', { class: 'who', text: self ? t('chat.selfLabel') : author.displayName }),
     !self && author.role ? roleChip(author.role) : null,
-    isAgent ? el('span', { class: 'badge agent', title: message.meta?.agentName || 'Reply generated by an agent', text: 'via agent' }) : null,
-    isTool ? el('span', { class: 'badge tool', text: 'tool' }) : null,
+    isAgent ? el('span', { class: 'badge agent', title: message.meta?.agentName || t('chat.replyByAgent'), text: t('chat.viaAgent') }) : null,
+    isTool ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
     el('span', { class: 'time', text: fmtTime(message.createdAt) }),
   ]);
 
@@ -1129,7 +1309,7 @@ function buildToolBubble(message) {
     el('span', { class: `exit${failed ? ' fail' : ''}` }, [
       el('span', { text: `exit ${tool.exitCode ?? 0}` }),
       tool.durationMs !== undefined ? el('span', { text: `${tool.durationMs} ms` }) : null,
-      tool.timedOut ? el('span', { text: 'timeout' }) : null,
+      tool.timedOut ? el('span', { text: t('tool.timeoutBadge') }) : null,
     ]),
   ]);
   const body = el('div', { class: 'tool-body' }, [
@@ -1142,7 +1322,7 @@ function buildMessageActions(message, author) {
   const actions = el('div', { class: 'msg-actions' });
   actions.append(
     iconBtn('reply', {
-      title: 'Reply',
+      title: t('chat.reply'),
       size: 15,
       className: 'reply-action',
       onClick: () => {
@@ -1154,20 +1334,22 @@ function buildMessageActions(message, author) {
   );
   actions.append(
     iconBtn('copy', {
-      title: 'Copy text',
+      title: t('chat.copyText'),
       size: 15,
       onClick: async () => {
         const ok = await copyText(message.text);
-        toast(ok ? 'Copied' : 'Could not copy', ok ? 'success' : 'error', 1500);
+        toast(ok ? t('common.copied') : t('status.copyFailed'), ok ? 'success' : 'error', 1500);
       },
     }),
   );
-  if (author.kind === 'human' && author.agent?.enabled) {
+  // Only your own agent can be started: the relay derives the actor from the
+  // session, so offering it on a teammate's message would be a lie.
+  if (author.id === state.meId && author.kind === 'human' && author.agent?.enabled) {
     actions.append(
       iconBtn('sparkles', {
-        title: `Run ${author.displayName}’s agent on this message`,
+        title: t('chat.runMyAgent'),
         size: 15,
-        onClick: () => runAgentForMessage(author.id, message),
+        onClick: () => runAgentForMessage(state.meId, message),
       }),
     );
   }
@@ -1191,18 +1373,13 @@ function buildLiveRow(user, entry, delta) {
   const avatar = avatarEl(user, { size: 36 });
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
 
-  const label =
-    entry.kind === 'agent'
-      ? `${user.displayName}’s agent`
-      : entry.kind === 'tool'
-        ? user.displayName
-        : user.displayName;
+  const label = entry.kind === 'agent' ? t('common.agentOf', { name: user.displayName }) : user.displayName;
 
   const meta = el('div', { class: 'msg-meta' }, [
     el('span', { class: 'who', text: label }),
-    entry.kind === 'agent' ? el('span', { class: 'badge agent', text: 'working' }) : null,
-    entry.kind === 'tool' ? el('span', { class: 'badge tool', text: 'running' }) : null,
-    el('span', { class: 'time', text: 'now' }),
+    entry.kind === 'agent' ? el('span', { class: 'badge agent', text: t('status.working') }) : null,
+    entry.kind === 'tool' ? el('span', { class: 'badge tool', text: t('status.runningShort') }) : null,
+    el('span', { class: 'time', text: t('status.now') }),
   ]);
 
   let bubble;
@@ -1226,7 +1403,7 @@ function buildLiveRow(user, entry, delta) {
 
 function updateTitle() {
   const total = [...state.unread.values()].reduce((sum, n) => sum + n, 0);
-  document.title = `${total > 0 ? `(${total}) ` : ''}AllChat · humans, agents & tools`;
+  document.title = `${total > 0 ? `(${total}) ` : ''}${t('app.title')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,7 +1429,7 @@ async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
       state.messages.set(roomId, data.messages || []);
       state.hasMore.set(roomId, Boolean(data.hasMore));
     } catch (error) {
-      toast(`Could not load messages: ${error.message}`, 'error');
+      toast(t('status.couldNotLoad', { error: error.message }), 'error');
       state.messages.set(roomId, []);
     }
   }
@@ -1282,7 +1459,7 @@ async function loadOlder() {
       scrollEl.scrollTop = scrollEl.scrollHeight - heightBefore + 40;
     });
   } catch (error) {
-    toast(`Could not load older messages: ${error.message}`, 'error');
+    toast(t('status.couldNotLoadOlder', { error: error.message }), 'error');
   }
 }
 
@@ -1291,6 +1468,11 @@ async function sendMessage() {
   const user = me();
   const text = dom.composer.value.trim();
   if (!room || !user || !text) return;
+
+  // Sending is a user gesture: a good moment to offer desktop notifications once.
+  if (notify.usable() && notify.permission() === 'default') {
+    void notify.maybeAskOnGesture();
+  }
 
   dom.sendBtn.disabled = true;
   try {
@@ -1312,7 +1494,7 @@ async function sendMessage() {
     scheduleRender({ messages: true, forceScroll: true });
     notifyTypingStop();
   } catch (error) {
-    toast(`Message failed: ${error.message}`, 'error');
+    toast(t('status.messageFailed', { error: error.message }), 'error');
   } finally {
     dom.sendBtn.disabled = !dom.composer.value.trim();
   }
@@ -1516,9 +1698,8 @@ function notifyTypingStop() {
 
 function openAgentMode() {
   const options = [
-    { id: 'all', title: 'Run every teammate’s agent', desc: 'Demo mode. This tab answers agent jobs for all humans in the browser.' },
-    { id: 'mine', title: 'Run only my agent', desc: 'Only jobs addressed to your current profile are handled here.' },
-    { id: 'off', title: 'Turn the runtime off', desc: 'Agents stay quiet; tools still execute on the server.' },
+    { id: 'mine', title: t('agents.modeMine'), desc: t('agents.mineDesc') },
+    { id: 'off', title: t('agents.modeOff'), desc: t('agents.offHint') },
   ];
   const list = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
   let selected = runtime.mode;
@@ -1553,18 +1734,18 @@ function openAgentMode() {
   };
   render();
   const modal = openModal({
-    title: 'Agent runtime',
-    subtitle: 'The browser drives agents through the relay. Claims prevent duplicate replies from multiple tabs.',
+    title: t('sidebar.agentMode'),
+    subtitle: t('agents.driven'),
     body: list,
     footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
       el('button', {
         class: 'btn primary',
-        text: 'Apply',
+        text: t('common.apply'),
         onclick: () => {
           runtime.setMode(selected);
           renderComposer();
           renderHeader();
-          toast(`Agent runtime: ${selected}`, 'success', 1800);
+          toast(t('agents.modeChanged', { mode: t(`agents.${selected}`) }), 'success', 1800);
           modal.close();
         },
       }),
@@ -1572,89 +1753,72 @@ function openAgentMode() {
   });
 }
 
-function openIdentitySwitcher() {
-  const all = [...state.users.values()];
-  const humans = all.filter((u) => u.kind === 'human');
-  const tools = all.filter((u) => u.kind === 'tool');
-  const list = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } });
-  for (const user of humans) {
-    list.append(
-      el(
-        'div',
-        {
-          class: 'list-row',
-          style: {
-            cursor: 'pointer',
-            background: user.id === state.meId ? '#f4fdf7' : '',
-            borderRadius: '7px',
-            padding: '8px',
-            border: '0',
-          },
-          onclick: () => {
-            setIdentity(user.id);
-            modal.close();
-          },
-        },
-        [
-          avatarEl(user, { size: 36, showStatus: true, online: isOnline(user) }),
-          el('div', { class: 'list-main' }, [
-            el('div', { class: 'list-name' }, [
-              el('span', { text: user.displayName }),
-              el('span', { class: 'badge', style: { background: '#eef0f3', color: '#6b7280' }, text: 'human' }),
-              user.id === state.meId ? el('span', { class: 'badge', style: { background: '#dff7e8', color: '#0b7a42' }, text: 'you' }) : null,
-            ]),
-            el('div', { class: 'list-sub', text: `${user.role || 'Member'} · @${user.handle}${user.agent?.enabled ? ' · agent on' : ''}` }),
-          ]),
-          user.id === state.meId ? icon('check', 18) : null,
-        ],
-      ),
-    );
-  }
-
-  const toolList = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } });
-  for (const user of tools) {
-    toolList.append(
-      el('div', { class: 'list-row', style: { borderRadius: '7px', padding: '8px', border: '0' } }, [
-        avatarEl(user, { size: 36, showStatus: true, online: isOnline(user) }),
-        el('div', { class: 'list-main' }, [
-          el('div', { class: 'list-name' }, [
-            el('span', { text: user.displayName }),
-            el('span', { class: 'badge tool', text: 'tool' }),
-          ]),
-          el('div', {
-            class: 'list-sub',
-            text: `${user.role || 'Tool'} · @${user.handle} · speaks when mentioned`,
-          }),
-        ]),
-        el('button', {
-          class: 'btn small',
-          text: 'Profile',
-          onclick: () => {
-            modal.close();
-            openUserEditor(user.id, { onSaved: () => { setSidebarTab('contacts'); renderContacts(); } });
-          },
-        }),
-      ]),
-    );
-  }
-
+function openAccountMenu() {
+  const me = getUser(state.meId);
+  if (!me) return;
   const modal = openModal({
-    title: 'Participants',
-    subtitle: 'Every component is a user. Click a person to switch the browser identity; tools are scripted users executed by the relay.',
+    title: t('account.title'),
+    subtitle: t('account.subtitle', { team: state.team || '—' }),
     body: el('div', {}, [
-      el('div', { class: 'section-title', text: `People · ${humans.length}` }),
-      list,
-      el('div', { class: 'section-title', text: `Tools · ${tools.length}` }),
-      toolList,
-      el('div', {
-        class: 'hint',
-        style: { marginTop: '6px', lineHeight: '1.5' },
-        text: 'A tool cannot be selected as a browser identity: it has no human to act for. Mention it (e.g. @redis GET deploy:version) and it replies in the room.',
-      }),
-      el('div', { class: 'inline-actions' }, [
+      el('div', { class: 'list-row', style: { borderRadius: '7px', padding: '8px', border: '0' } }, [
+        avatarEl(me, { size: 44, showStatus: true, online: true }),
+        el('div', { class: 'list-main' }, [
+          el('div', { class: 'list-name', text: me.displayName }),
+          el('div', { class: 'list-sub', text: `${me.role || t('common.memberFallback')} · @${me.handle}` }),
+        ]),
+      ]),
+      el('div', { class: 'hint', style: { margin: '10px 2px 0', lineHeight: '1.5' }, text: t('account.teamHint') }),
+      el('div', { class: 'account-row' }, [
+        el('div', {}, [
+          el('div', { class: 'account-row-title', text: t('notify.title') }),
+          el('div', { class: 'account-row-state', text: notify.stateLabel() }),
+          el('div', { class: 'account-row-diag', text: (() => {
+            const d = notify.diagnostics();
+            const bits = [
+              `${t('notify.diagPermission')}: ${d.permission}`,
+              `${t('notify.diagSecure')}: ${d.secure ? t('common.yes') : t('common.no')}`,
+            ];
+            if (d.lastShownAt) bits.push(`${t('notify.diagLast')}: ${fmtTime(d.lastShownAt)}`);
+            else if (d.lastSkip) bits.push(`${t('notify.diagSkip')}: ${d.lastSkip}`);
+            return bits.join(' · ');
+          })() }),
+        ]),
+        el('div', { class: 'account-row-actions' }, [
+          notify.usable()
+            ? el('button', {
+                class: 'btn small',
+                text: notify.active() ? t('notify.disable') : t('notify.enable'),
+                onclick: async (event) => {
+                  event.stopPropagation();
+                  if (notify.active()) {
+                    notify.setEnabled(false);
+                  } else {
+                    const result = await notify.requestPermission();
+                    notify.setEnabled(result === 'granted');
+                  }
+                  modal.close();
+                  openAccountMenu();
+                },
+              })
+            : el('span', { class: 'account-row-hint', text: t('notify.needHttps') }),
+          // Isolates "app did not fire" from "the OS did not show it".
+          notify.active()
+            ? el('button', {
+                class: 'btn small',
+                text: t('notify.test'),
+                onclick: (event) => {
+                  event.stopPropagation();
+                  const level = notify.test();
+                  toast(level === 'shown' ? t('notify.testSent') : t('notify.testFailed'), level === 'shown' ? 'success' : 'error', 3000);
+                },
+              })
+            : null,
+        ]),
+      ]),
+      el('div', { class: 'inline-actions', style: { marginTop: '14px' } }, [
         el('button', {
-          class: 'btn',
-          text: 'Edit my profile',
+          class: 'btn primary',
+          text: t('profile.editMine'),
           onclick: () => {
             modal.close();
             openUserEditor(state.meId);
@@ -1662,11 +1826,8 @@ function openIdentitySwitcher() {
         }),
         el('button', {
           class: 'btn',
-          text: 'Open contacts',
-          onclick: () => {
-            modal.close();
-            showContacts();
-          },
+          text: t('account.signOut'),
+          onclick: () => void signOut(),
         }),
       ]),
     ]),
@@ -1674,24 +1835,13 @@ function openIdentitySwitcher() {
   });
 }
 
-function setIdentity(userId) {
-  const user = getUser(userId);
-  if (!user) return;
-  state.meId = userId;
-  localStorage.setItem(LS_ME, userId);
-  state.replyTo = null;
-  socket?.setUser(userId);
-  const room = activeRoom();
-  if (!room || !room.memberIds.includes(userId)) {
-    const next = sortedRooms().find((r) => r.memberIds.includes(userId)) || sortedRooms()[0];
-    if (next) {
-      state.activeRoomId = next.id;
-      localStorage.setItem(LS_ROOM, next.id);
-    }
+async function signOut() {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch {
+    /* the cookie may already be gone */
   }
-  renderAll();
-  if (state.activeRoomId) void openRoom(state.activeRoomId, { load: !state.messages.has(state.activeRoomId), forceScroll: true });
-  toast(`You are now ${user.displayName}`, 'success', 1800);
+  location.replace('/login.html');
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,16 +1852,18 @@ async function runAgentForMessage(userId, message) {
   const user = getUser(userId);
   if (!user?.agent?.enabled) return;
   if (runtime.isBusy(userId)) {
-    toast(`${user.displayName}’s agent is already working.`, 'warn');
+    toast(t('agents.alreadyWorking'), 'warn');
     return;
   }
-  toast(`Running ${user.displayName}’s agent…`, 'info', 2200);
   try {
     await runtime.runManual({ userId, roomId: message.roomId, messageId: message.id });
   } catch (error) {
     clearAgentPreview(userId, message.roomId);
-    if (error instanceof ApiError && error.status === 409) toast('That agent is already working.', 'warn');
-    else toast(`${user.displayName}’s agent failed: ${error.message}`, 'error', 6500);
+    if (error instanceof ApiError && error.status === 409) {
+      toast(t('agents.alreadyWorking'), 'warn');
+    } else {
+      recordAgentFailure(message.roomId, message.id, error);
+    }
   }
 }
 
@@ -1757,7 +1909,7 @@ function closeSidebar() {
 function memberChecklist(users, selectedIds, { include } = {}) {
   const box = el('div', { class: 'member-checks' });
   const candidates = users.filter((u) => (include ? include(u) : true));
-  if (!candidates.length) box.append(el('div', { class: 'empty-state', text: 'Nobody left to add.' }));
+  if (!candidates.length) box.append(el('div', { class: 'empty-state', text: t('room.nobodyLeft') }));
   for (const user of candidates) {
     const checkbox = el('input', { type: 'checkbox', value: user.id, checked: selectedIds.includes(user.id) });
     box.append(
@@ -1771,7 +1923,7 @@ function memberChecklist(users, selectedIds, { include } = {}) {
             text: `${user.kind === 'tool' ? 'Tool · ' : ''}${user.role || ''} @${user.handle}`,
           }),
         ]),
-        user.kind === 'tool' ? el('span', { class: 'badge tool', text: 'tool' }) : null,
+        user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
       ]),
     );
   }
@@ -1785,17 +1937,17 @@ function openNewRoom() {
   const users = [...state.users.values()];
   const selected = state.meId ? [state.meId] : [];
   const checklist = memberChecklist(users, selected);
-  const nameInput = el('input', { type: 'text', placeholder: 'e.g. release-room', maxlength: '60' });
-  const topicInput = el('input', { type: 'text', placeholder: 'What is this room for?', maxlength: '200' });
+  const nameInput = el('input', { type: 'text', placeholder: t('room.namePlaceholder'), maxlength: '60' });
+  const topicInput = el('input', { type: 'text', placeholder: t('room.topicPlaceholder'), maxlength: '200' });
 
   const footer = el('div', { style: { display: 'flex', gap: '8px' } }, [
-    el('button', { class: 'btn', text: 'Cancel', onclick: () => modal.close() }),
+    el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
     el('button', {
       class: 'btn primary',
-      text: 'Create room',
+      text: t('room.create'),
       onclick: async () => {
         const memberIds = checklist.values();
-        if (memberIds.length < 2) return toast('Pick at least two members.', 'warn');
+        if (memberIds.length < 2) return toast(t('room.pickTwo'), 'warn');
         try {
           const data = await api('/api/rooms', {
             method: 'POST',
@@ -1810,7 +1962,7 @@ function openNewRoom() {
           state.rooms.set(data.room.id, data.room);
           modal.close();
           await openRoom(data.room.id, { load: true, forceScroll: true });
-          toast(`Room #${data.room.name} created`, 'success');
+          toast(t('room.created', { name: data.room.name }), 'success');
         } catch (error) {
           toast(error.message, 'error');
         }
@@ -1819,15 +1971,15 @@ function openNewRoom() {
   ]);
 
   const modal = openModal({
-    title: 'New conversation',
-    subtitle: 'Agents belong to people; tools are participants you can add directly.',
+    title: t('sidebar.newConversation'),
+    subtitle: t('room.newSubtitle'),
     body: el('div', { class: 'form-grid' }, [
-      el('div', { class: 'field full' }, [el('label', { text: 'Room name' }), nameInput]),
-      el('div', { class: 'field full' }, [el('label', { text: 'Topic' }), topicInput]),
+      el('div', { class: 'field full' }, [el('label', { text: t('room.name') }), nameInput]),
+      el('div', { class: 'field full' }, [el('label', { text: t('room.topic') }), topicInput]),
       el('div', { class: 'field full' }, [
-        el('label', { text: 'Members' }),
+        el('label', { text: t('common.members') }),
         checklist.node,
-        el('div', { class: 'hint', text: 'The room creator is included automatically if selected.' }),
+        el('div', { class: 'hint', text: t('room.creatorHint') }),
       ]),
     ]),
     footer,
@@ -1839,7 +1991,7 @@ function openAddMembers(roomId) {
   if (!room) return;
   const candidates = [...state.users.values()].filter((u) => !room.memberIds.includes(u.id));
   if (!candidates.length) {
-    toast('Everyone is already in this room.', 'info');
+    toast(t('room.everyoneAlreadyIn'), 'info');
     return;
   }
   const checklist = memberChecklist(candidates, []);
@@ -1847,13 +1999,13 @@ function openAddMembers(roomId) {
     title: `Add members to #${room.name}`,
     body: el('div', {}, [checklist.node]),
     footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
-      el('button', { class: 'btn', text: 'Cancel', onclick: () => modal.close() }),
+      el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
       el('button', {
         class: 'btn primary',
-        text: 'Add',
+        text: t('common.add'),
         onclick: async () => {
           const next = checklist.values();
-          if (!next.length) return toast('Select at least one member.', 'warn');
+          if (!next.length) return toast(t('room.pickOne'), 'warn');
           try {
             const data = await api(`/api/rooms/${encodeURIComponent(roomId)}`, {
               method: 'PATCH',
@@ -1864,7 +2016,7 @@ function openAddMembers(roomId) {
             renderDrawer();
             renderHeader();
             renderRoomList();
-            toast('Members added', 'success');
+            toast(t('room.membersAdded'), 'success');
           } catch (error) {
             toast(error.message, 'error');
           }
@@ -1902,27 +2054,27 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
   const handleInput = el('input', { type: 'text', placeholder: isTool ? 'redis' : 'alice', maxlength: '32' });
   const nameInput = el('input', { type: 'text', placeholder: isTool ? 'Redis' : 'Alice Chen', maxlength: '80' });
   const roleInput = el('input', { type: 'text', value: isTool ? 'Tool' : 'Team member', maxlength: '80' });
-  const descInput = el('input', { type: 'text', placeholder: 'Short description', maxlength: '400' });
+  const descInput = el('input', { type: 'text', placeholder: t('profile.descriptionPlaceholder'), maxlength: '400' });
   const emojiInput = el('input', { class: 'emoji-input', type: 'text', value: isTool ? '🧰' : '🙂', maxlength: '4' });
-  const commandInput = el('input', { type: 'text', placeholder: 'node tools/my-tool.mjs', maxlength: '500' });
+  const commandInput = el('input', { type: 'text', placeholder: t('tool.commandPlaceholder'), maxlength: '500' });
   const modal = openModal({
     title: isTool ? 'Add a tool' : 'Add a person',
     subtitle: isTool
       ? 'The command runs on the relay host when the tool is @mentioned. Read ALLCHAT_COMMAND in your script.'
       : 'People can attach an OpenCode agent after creation.',
     body: el('div', { class: 'form-grid' }, [
-      el('div', { class: 'field' }, [el('label', { text: 'Handle (used in @mentions)' }), handleInput]),
-      el('div', { class: 'field' }, [el('label', { text: 'Display name' }), nameInput]),
-      el('div', { class: 'field' }, [el('label', { text: 'Role' }), roleInput]),
-      el('div', { class: 'field' }, [el('label', { text: 'Avatar' }), el('div', { class: 'avatar-editor' }, [emojiInput])]),
-      el('div', { class: 'field full' }, [el('label', { text: 'Description' }), descInput]),
-      isTool ? el('div', { class: 'field full' }, [el('label', { text: 'Command template' }), commandInput]) : null,
+      el('div', { class: 'field' }, [el('label', { text: t('profile.handle') }), handleInput]),
+      el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
+      el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
+      el('div', { class: 'field' }, [el('label', { text: t('profile.avatar') }), el('div', { class: 'avatar-editor' }, [emojiInput])]),
+      el('div', { class: 'field full' }, [el('label', { text: t('profile.description') }), descInput]),
+      isTool ? el('div', { class: 'field full' }, [el('label', { text: t('tool.command') }), commandInput]) : null,
     ]),
     footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
-      el('button', { class: 'btn', text: 'Cancel', onclick: () => modal.close() }),
+      el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
       el('button', {
         class: 'btn primary',
-        text: 'Create',
+        text: t('common.create'),
         onclick: async () => {
           try {
             const body = {
@@ -1943,7 +2095,7 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
               setSidebarTab('contacts');
               renderContacts();
             }
-            toast(`${data.user.displayName} added`, 'success');
+            toast(t('profile.savedToast', { name: data.user.displayName }), 'success');
           } catch (error) {
             toast(error.message, 'error');
           }
@@ -1995,13 +2147,29 @@ function openUserEditor(userId, { onSaved } = {}) {
 
   form.append(
     el('div', { class: 'field full' }, [
-      el('label', { text: 'Profile' }),
+      el('label', { text: t('profile.title') }),
       el('div', { class: 'avatar-editor' }, [previewAvatar, el('div', { style: { flex: '1' } }, [emojiInput, swatches])]),
     ]),
-    el('div', { class: 'field' }, [el('label', { text: 'Display name' }), nameInput]),
-    el('div', { class: 'field' }, [el('label', { text: 'Role' }), roleInput]),
-    el('div', { class: 'field full' }, [el('label', { text: 'Description' }), descInput]),
+    el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
+    el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
+    el('div', { class: 'field full' }, [el('label', { text: t('profile.description') }), descInput]),
   );
+
+  let passwordInput = null;
+  if (isSelf && !isTool) {
+    passwordInput = el('input', { type: 'password', autocomplete: 'new-password', minlength: '8' });
+    form.append(
+      el('div', { class: 'field full' }, [
+        el('label', { text: t('profile.passwordLabel') }),
+        passwordInput,
+        el('div', { class: 'hint', text: t('profile.passwordHint') }),
+      ]),
+      el('div', { class: 'field full' }, [
+        el('label', { text: t('profile.teamCode') }),
+        el('div', { class: 'hint', style: { fontSize: '13px' }, text: state.team || '—' }),
+      ]),
+    );
+  }
 
   let agentControls = null;
   let toolControls = null;
@@ -2010,20 +2178,20 @@ function openUserEditor(userId, { onSaved } = {}) {
   if (!isTool) {
     const enabled = el('input', { type: 'checkbox', checked: Boolean(user.agent?.enabled) });
     const trigger = el('select', {}, [
-      el('option', { value: 'mention', text: 'Only @mentions (recommended)' }),
-      el('option', { value: 'all', text: 'Every message in the room' }),
-      el('option', { value: 'off', text: 'Never (manual run only)' }),
+      el('option', { value: 'mention', text: t('agent.triggerMention') }),
+      el('option', { value: 'all', text: t('agent.triggerAll') }),
+      el('option', { value: 'off', text: t('agent.triggerOff') }),
     ]);
     trigger.value = user.agent?.trigger || 'mention';
     const url = el('input', { type: 'url', placeholder: 'http://127.0.0.1:49374', value: user.agent?.url || '' });
     const username = el('input', { type: 'text', placeholder: 'opencode', value: user.agent?.username || 'opencode' });
     const password = el('input', {
       type: 'password',
-      placeholder: user.agent?.hasPassword ? '•••••••• (unchanged)' : 'Basic-auth password (optional)',
+      placeholder: user.agent?.hasPassword ? t('agent.passwordUnchanged') : t('agent.passwordOptional'),
     });
-    const directory = el('input', { type: 'text', placeholder: '/path/to/project', value: user.agent?.directory || '' });
-    const model = el('select', {}, [el('option', { value: '', text: 'Default model' })]);
-    const agentID = el('select', {}, [el('option', { value: '', text: 'Default agent' })]);
+    const directory = el('input', { type: 'text', placeholder: t('agent.directoryPlaceholder'), value: user.agent?.directory || '' });
+    const model = el('select', {}, [el('option', { value: '', text: t('agent.modelDefault') })]);
+    const agentID = el('select', {}, [el('option', { value: '', text: t('agent.agentDefault') })]);
     const connStatus = el('div', { class: 'status-line' });
 
     if (user.agent?.model) {
@@ -2038,15 +2206,15 @@ function openUserEditor(userId, { onSaved } = {}) {
 
     const detectBtn = el('button', {
       class: 'btn small',
-      text: 'Detect local OpenCode',
+      text: t('agent.detect'),
       onclick: async () => {
         connStatus.className = 'status-line';
-        connStatus.textContent = 'Detecting…';
+        connStatus.textContent = t('agent.detecting');
         try {
           const data = await api('/api/opencode/detect', { method: 'POST', body: {} });
           if (!data.url) {
             connStatus.className = 'status-line err';
-            connStatus.textContent = 'No local OpenCode service found. Enter the URL manually.';
+            connStatus.textContent = t('agent.detectNone');
             return;
           }
           url.value = data.url;
@@ -2065,14 +2233,14 @@ function openUserEditor(userId, { onSaved } = {}) {
 
     const testBtn = el('button', {
       class: 'btn small',
-      text: 'Test saved connection',
+      text: t('agent.test'),
       onclick: async () => {
         connStatus.className = 'status-line';
-        connStatus.textContent = 'Connecting…';
+        connStatus.textContent = t('agent.connecting');
         try {
           const data = await api(`/api/opencode/capabilities?userId=${encodeURIComponent(user.id)}`);
           connStatus.className = 'status-line ok';
-          connStatus.textContent = `Connected · ${data.models.length} models · ${data.agents.length} agents · v${data.info?.version || '?'}`;
+          connStatus.textContent = t('agent.connected', { models: data.models.length, agents: data.agents.length, version: data.info?.version || '?' });
           populateModels(model, data.models);
           populateAgents(agentID, data.agents);
         } catch (error) {
@@ -2084,34 +2252,34 @@ function openUserEditor(userId, { onSaved } = {}) {
 
     agentControls = el('div', {}, [
       el('div', { class: 'section-title' }, [
-        el('span', { text: 'Agent attachment' }),
-        el('span', { class: 'section-hint', text: 'OpenCode HTTP API' }),
+        el('span', { text: t('agent.section') }),
+        el('span', { class: 'section-hint', text: t('agent.api') }),
       ]),
       el('div', { class: 'form-grid' }, [
-        el('div', { class: 'field check full' }, [enabled, el('span', { text: 'Enable this agent' })]),
+        el('div', { class: 'field check full' }, [enabled, el('span', { text: t('agent.enable') })]),
         el('div', { class: 'field' }, [
-          el('label', { text: 'Reply trigger' }),
+          el('label', { text: t('agent.trigger') }),
           trigger,
-          el('div', { class: 'hint', text: '“Only @mentions” also wakes the agent in DMs.' }),
+          el('div', { class: 'hint', text: t('agent.triggerHint') }),
         ]),
         el('div', { class: 'field' }, [
-          el('label', { text: 'Working directory' }),
+          el('label', { text: t('common.workingDirectory') }),
           directory,
-          el('div', { class: 'hint', text: 'OpenCode session location, usually the repo root.' }),
+          el('div', { class: 'hint', text: t('agent.directoryHint') }),
         ]),
         el('div', { class: 'field full' }, [
-          el('label', { text: 'OpenCode URL' }),
+          el('label', { text: t('agent.url') }),
           url,
           el('div', { class: 'inline-actions' }, [detectBtn, testBtn]),
         ]),
-        el('div', { class: 'field' }, [el('label', { text: 'Basic-auth username' }), username]),
-        el('div', { class: 'field' }, [el('label', { text: 'Basic-auth password' }), password]),
+        el('div', { class: 'field' }, [el('label', { text: t('agent.username') }), username]),
+        el('div', { class: 'field' }, [el('label', { text: t('agent.password') }), password]),
         el('div', { class: 'field' }, [
-          el('label', { text: 'Model' }),
+          el('label', { text: t('agent.model') }),
           model,
-          el('div', { class: 'hint', text: 'Loaded from the saved connection. Empty = OpenCode default.' }),
+          el('div', { class: 'hint', text: t('agent.modelHint') }),
         ]),
-        el('div', { class: 'field' }, [el('label', { text: 'Agent' }), agentID]),
+        el('div', { class: 'field' }, [el('label', { text: t('common.agent') }), agentID]),
       ]),
       connStatus,
     ]);
@@ -2124,7 +2292,7 @@ function openUserEditor(userId, { onSaved } = {}) {
         populateModels(model, data.models);
         populateAgents(agentID, data.agents);
         connStatus.className = 'status-line ok';
-        connStatus.textContent = `Connected · ${data.models.length} models · ${data.agents.length} agents · v${data.info?.version || '?'}`;
+        connStatus.textContent = t('agent.connected', { models: data.models.length, agents: data.agents.length, version: data.info?.version || '?' });
       } catch (error) {
         connStatus.className = 'status-line err';
         connStatus.textContent = error.message;
@@ -2148,15 +2316,15 @@ function openUserEditor(userId, { onSaved } = {}) {
     command.value = user.tool?.command || '';
     const cwd = el('input', { type: 'text', value: user.tool?.cwd || '' });
     const timeout = el('input', { type: 'number', min: '1000', max: '120000', step: '1000', value: user.tool?.timeoutMs || 20000 });
-    const testInput = el('input', { type: 'text', placeholder: 'e.g. GET deploy:version', value: 'help' });
+    const testInput = el('input', { type: 'text', placeholder: t('tool.testPlaceholder'), value: 'help' });
     const testOut = el('pre', { class: 'tooltest-out', style: { display: 'none' } });
 
     const runTest = el('button', {
       class: 'btn small',
-      text: 'Run test',
+      text: t('tool.runTest'),
       onclick: async () => {
         testOut.style.display = 'block';
-        testOut.textContent = 'Saving config and running…';
+        testOut.textContent = t('tool.running');
         try {
           // Persist the current fields first so the test uses exactly what is on screen.
           const saved = await api(`/api/users/${encodeURIComponent(user.id)}`, {
@@ -2169,7 +2337,7 @@ function openUserEditor(userId, { onSaved } = {}) {
             body: { text: testInput.value },
           });
           testOut.classList.toggle('fail', data.result.exitCode !== 0);
-          testOut.textContent = `${data.output}\n\n[exit ${data.result.exitCode} · ${data.result.durationMs} ms]`;
+          testOut.textContent = `${data.output}\n\n${t('tool.exit', { code: data.result.exitCode, ms: data.result.durationMs })}`;
         } catch (error) {
           testOut.classList.add('fail');
           testOut.textContent = error.message;
@@ -2179,20 +2347,20 @@ function openUserEditor(userId, { onSaved } = {}) {
 
     toolControls = el('div', {}, [
       el('div', { class: 'section-title' }, [
-        el('span', { text: 'Tool executor' }),
-        el('span', { class: 'section-hint', text: 'runs on the relay host' }),
+        el('span', { text: t('tool.section') }),
+        el('span', { class: 'section-hint', text: t('tool.runsOnRelay') }),
       ]),
       el('div', { class: 'form-grid' }, [
         el('div', { class: 'field full' }, [
-          el('label', { text: 'Command template' }),
+          el('label', { text: t('tool.command') }),
           command,
-          el('div', { class: 'hint', text: 'Use ALLCHAT_COMMAND in the script. {command}, {message}, {room} are shell-quoted if used.' }),
+          el('div', { class: 'hint', text: t('tool.commandHint') }),
         ]),
-        el('div', { class: 'field' }, [el('label', { text: 'Working directory' }), cwd]),
-        el('div', { class: 'field' }, [el('label', { text: 'Timeout (ms)' }), timeout]),
+        el('div', { class: 'field' }, [el('label', { text: t('common.workingDirectory') }), cwd]),
+        el('div', { class: 'field' }, [el('label', { text: t('tool.timeout') }), timeout]),
       ]),
       testRunner = el('div', {}, [
-        el('div', { class: 'section-title', text: 'Test runner' }),
+        el('div', { class: 'section-title', text: t('tool.runner') }),
         el('div', { class: 'inline-actions' }, [testInput, runTest]),
         testOut,
       ]),
@@ -2207,16 +2375,16 @@ function openUserEditor(userId, { onSaved } = {}) {
     });
   }
 
-  const canDelete = !isSelf && !(user.kind === 'human' && [...state.users.values()].filter((u) => u.kind === 'human').length <= 1);
+  const canDelete = isSelf;
   const footer = el('div', { style: { display: 'flex', gap: '8px', width: '100%' } }, [
     canDelete
       ? el('button', {
           class: 'btn danger',
-          text: 'Remove',
+          text: t('profile.deleteMine'),
           onclick: async () => {
-            const ok = await confirmDialog(`Remove ${user.displayName} from AllChat? Their messages stay in history.`, {
-              title: 'Remove participant',
-              confirmLabel: 'Remove',
+            const ok = await confirmDialog(t('profile.removeConfirm', { name: user.displayName }), {
+              title: t('profile.removeTitle'),
+              confirmLabel: t('common.remove'),
               danger: true,
             });
             if (!ok) return;
@@ -2225,7 +2393,7 @@ function openUserEditor(userId, { onSaved } = {}) {
               state.users.delete(user.id);
               modal.close();
               renderAll();
-              toast('Participant removed', 'success');
+              toast(t('profile.removed'), 'success');
             } catch (error) {
               toast(error.message, 'error');
             }
@@ -2233,10 +2401,10 @@ function openUserEditor(userId, { onSaved } = {}) {
         })
       : el('span'),
     el('div', { style: { flex: '1' } }),
-    el('button', { class: 'btn', text: 'Cancel', onclick: () => modal.close() }),
+    el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
     el('button', {
       class: 'btn primary',
-      text: 'Save profile',
+      text: t('profile.saveProfile'),
       onclick: async () => {
         try {
           const body = {
@@ -2247,11 +2415,12 @@ function openUserEditor(userId, { onSaved } = {}) {
           };
           if (isTool) body.tool = form._collectTool();
           else body.agent = form._collectAgent();
+          if (passwordInput?.value) body.password = passwordInput.value;
           const data = await api(`/api/users/${encodeURIComponent(user.id)}`, { method: 'PATCH', body });
           state.users.set(data.user.id, data.user);
           modal.close();
           renderAll();
-          toast('Profile saved', 'success');
+          toast(t('profile.saved'), 'success');
           onSaved?.();
         } catch (error) {
           toast(error.message, 'error');
@@ -2262,9 +2431,7 @@ function openUserEditor(userId, { onSaved } = {}) {
 
   const modal = openModal({
     title: `${user.displayName} · @${user.handle}`,
-    subtitle: isTool
-      ? 'Tool participant. Mention it in a room to run the command below.'
-      : 'Human participant and personal OpenCode agent.',
+    subtitle: isTool ? t('profile.toolHint') : t('profile.humanHint'),
     wide: true,
     body: form,
     footer,
@@ -2277,7 +2444,7 @@ function populateModels(select, models) {
     if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
-  select.replaceChildren(el('option', { value: '', text: 'Default model' }));
+  select.replaceChildren(el('option', { value: '', text: t('agent.modelDefault') }));
   for (const model of sorted) {
     select.append(el('option', { value: model.id, text: `${model.name} · ${model.id}` }));
   }
@@ -2291,7 +2458,7 @@ function populateModels(select, models) {
 
 function populateAgents(select, agents) {
   const current = select.value;
-  select.replaceChildren(el('option', { value: '', text: 'Default agent' }));
+  select.replaceChildren(el('option', { value: '', text: t('agent.agentDefault') }));
   for (const agent of agents) {
     select.append(el('option', { value: agent.id, text: `${agent.name} · ${agent.mode}` }));
   }

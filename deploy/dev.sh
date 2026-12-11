@@ -48,4 +48,7 @@ echo "[dev] client on :${CLIENT_PORT} — open http://<this-host>:${CLIENT_PORT}
   --relay "http://127.0.0.1:${RELAY_PORT}" \
   --port "$CLIENT_PORT" \
   --host "$HOST" \
-  ${TOKEN:+--token "$TOKEN"}
+  ${TOKEN:+--token "$TOKEN"} \
+  ${ALLCHAT_TLS_CERT:+--tls-cert "$ALLCHAT_TLS_CERT"} \
+  ${ALLCHAT_TLS_KEY:+--tls-key "$ALLCHAT_TLS_KEY"} \
+  ${ALLCHAT_TLS_PORT:+--tls-port "$ALLCHAT_TLS_PORT"}

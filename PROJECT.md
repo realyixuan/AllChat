@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.7 · **Status:** Implemented (v0.2.0, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.14.5 · **Status:** Implemented (v0.6.5, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -25,6 +25,11 @@ Deployments are split: the relay only switches messages, and each host runs a
 **client node** that connects to the relay and serves the web UI on that host, so a
 browser only ever talks to a machine on its own network. The relay deliberately
 serves no web UI at all — it is infrastructure, not an end-user surface.
+
+People sign up with a **team code**: everyone who registers with the same code
+shares one workspace (participants, rooms, messages), and teams cannot see each
+other. Signing in is required for every API call and WebSocket; identity always
+comes from the session cookie, never from the request body.
 
 ```text
 ┌────────────┐   http://this-host:8900  ┌──────────────────┐
@@ -370,6 +375,10 @@ subnet, or behind a firewall.
   assets at all, so opening the relay in a browser cannot start a chat session.
 - **Failure behaviour** — if the relay is unreachable, API calls return `502` with a
   JSON error naming the relay, while the web UI itself keeps loading.
+- **TLS** — `--tls-cert` / `--tls-key` (or `ALLCHAT_TLS_CERT` / `ALLCHAT_TLS_KEY`)
+  switch the node to HTTPS, which browsers require for notifications. With
+  `--tls-port` the node also keeps the plain HTTP port alive purely to `308`-redirect
+  to HTTPS, so a stale `http://` bookmark never yields `ERR_EMPTY_RESPONSE`.
 - **Configuration** — `--relay`, `--port`, `--host`, `--token`, or
   `ALLCHAT_RELAY` / `PORT` / `HOST` / `ALLCHAT_CLIENT_TOKEN`. It binds `0.0.0.0` by
   default, like the relay.
@@ -436,12 +445,17 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/health` | liveness + version |
-| GET | `/api/bootstrap?userId=` | current user, users, rooms, settings, agent defaults |
-| GET | `/api/users` | sanitized participants |
-| POST | `/api/users` | create human or tool |
-| PATCH | `/api/users/:id` | edit profile/agent/tool |
-| DELETE | `/api/users/:id` | remove participant (not self, not last human) |
+| GET | `/api/health` | liveness + version (public) |
+| GET | `/api/auth/session` | session probe: `{authenticated, user?, team?}` (public, always 200) |
+| POST | `/api/auth/register` | create an account (team code, handler, password, agent) and sign in |
+| POST | `/api/auth/login` | handle + password → session cookie |
+| POST | `/api/auth/logout` | clear the session |
+| GET | `/api/auth/me` | the signed-in user |
+| GET | `/api/bootstrap` | me, team, team-scoped users/rooms, settings, agent defaults |
+| GET | `/api/users` | sanitized participants of my team |
+| POST | `/api/users` | create a **tool** in my team (people register instead) |
+| PATCH | `/api/users/:id` | edit my profile/agent, or a tool in my team; `password` changes mine |
+| DELETE | `/api/users/:id` | delete my account, or a tool in my team |
 | GET | `/api/rooms` | rooms + last message |
 | POST | `/api/rooms` | create group/DM |
 | PATCH | `/api/rooms/:id` | rename, change members |
@@ -453,11 +467,11 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | POST | `/api/tools/:id/test` | execute a tool without posting |
 | POST | `/api/typing` | optional typing signal |
 
-WebSocket `/ws`:
-
-Client → server: `{ "type": "hello", "userId": "u_alice" }`.
+WebSocket `/ws` requires the session cookie (and the client token when configured).
+Client → server: `{ "type": "hello" }` — the identity is the session, not the frame.
 Server → client: `message`, `room`, `user`, `presence`, `agent:job`,
-`agent:typing`, `agent:delta`, `toast`.
+`agent:typing`, `agent:delta`, `toast`. Every event is scoped to the recipient's
+team; presence lists only show teammates.
 
 ---
 
@@ -479,20 +493,61 @@ Server → client: `message`, `room`, `user`, `presence`, `agent:job`,
   summary and `@` help. Mention popup above the caret area with avatar + role.
 - **Modals**: profile, team & tools, new room. **Drawer**: room info.
 - **Responsive**: below 900 px the sidebar becomes a slide-over; chat is full-width.
+- **Notification onboarding**: when permission is still `default`, a dismissible strip
+  under the chat header offers *Enable*. Chrome only prompts from a gesture, and a
+  profile that has never answered is the most common reason "no notification appears"
+  even though everything else works.
+- **Notifications**: opt-in desktop notifications for messages in rooms the user is
+  not looking at (or while the tab is hidden). Permission is requested from the
+  account menu (a user gesture), stored per browser, and one notification per room is
+  replaced via `tag` rather than stacked. Clicking it focuses the window and opens the
+  room. When permission is denied or unsupported, the unread pill and the `(n)` window
+  title remain the fallback. Notifications require a **secure context**: the client
+  node can serve HTTPS with `--tls-cert/--tls-key`, and the account menu shows
+  "Needs HTTPS (or localhost)" instead of a broken switch when it is not available.
+- **Agent state**: the runtime only ever runs the signed-in user's agent (an
+  `agent:job` is delivered to its owner's sockets). Failures are kept in the
+  conversation as an inline card naming the reason with a **Retry** action, instead
+  of a toast that disappears; the composer chip reads `My agent: on/off`.
+- **Header**: room topic and member counts, a `team · <code>` chip, and a live
+  connection pill (`live` / reconnecting). The team chip makes the isolation model
+  visible without opening the account menu.
+
+- **Languages**: the UI chrome is internationalised (`web/js/i18n.js`) with English
+  and Simplified Chinese dictionaries, switched from the `EN`/`中` button in the
+  sidebar brand row. The choice is stored in `localStorage` (`allchat.locale`), falls
+  back to `navigator.languages`, and is reflected on `<html lang>`. Dates and
+  relative labels use `Intl` with the active locale. Keys missing from a dictionary
+  fall back to English, so a partial translation never blanks the UI. Message
+  content, participant names, room topics and tool output are data and are never
+  translated. Server events that need a human phrase carry `code` + `params`
+  (e.g. `status.chainLimit`) and keep an English `message` as a fallback.
 
 ---
 
 ## 9. Security and trust model
 
-AllChat v1 is a **trusted-LAN demo**, not an internet-facing product.
+AllChat is designed for a trusted network, but it now has real accounts.
 
-- No authentication or authorisation. Anyone who can reach the port can read and
-  post, edit profiles, and trigger agents/tools.
-- Tool scripts execute on the host. Only configure tool commands you trust, and do
-  not expose the port beyond the LAN.
-- OpenCode credentials live in the server-side store (file mode 0600) and are
-  redacted from participant APIs. `/api/opencode/detect` may return the locally
-  discovered password when explicitly invoked by the UI.
+- **Accounts.** Registration is open: a handle, a password (≥ 8 chars, scrypt with
+  a per-password salt) and a team code. Passwords are never returned by any API.
+- **Sessions.** Login issues an opaque random token stored server-side and sent as
+  an `HttpOnly`, `SameSite=Lax` cookie (7 days). Logout and password changes revoke
+  it; changing the password signs out every other session.
+- **Identity is server-side.** Every request and WebSocket derives the actor from
+  the session. `authorId`/`userId` in a request body are ignored, so a client cannot
+  post or invoke an agent as someone else.
+- **Tenancy.** Users, rooms, messages, tools, presence and WebSocket events are
+  filtered by `teamCode`. A room id from another team answers `404`, not `403`.
+- **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
+  TLS at the client node or in front of it. Without TLS, session cookies travel in
+  clear text — keep the network trusted.
+- **Tools execute on the host.** Only configure tool commands you trust. Tool
+  creation is limited to your own team.
+- **OpenCode credentials** live in the server-side store (mode 0600) and are
+  redacted from participant APIs.
+- **What is still missing:** rate limiting, email verification, password reset,
+  team ownership/roles, audit logs. Treat an exposed deployment accordingly.
 - The proxy only accepts `http:`/`https:` URLs and blocks link-local/cloud-metadata
   addresses; loopback and LAN are allowed (agents usually run locally).
 - Tool output and agent output are untrusted text: rendered through Markdown +
@@ -560,6 +615,9 @@ Packaging and releases:
 git tag vX && git push origin vX                # CI builds, tests and publishes
 ```
 
+The seeded demo team is `demo`; its people all start with the password `allchat`
+(e.g. handle `alice`). New teams are created simply by registering with a new code.
+
 Requirements: Python ≥ 3.10, a running OpenCode service for live agents, and Redis
 for the demo `@redis` tool (the tool prints a helpful error if unavailable).
 Node.js is only needed for the optional browser smoke test.
@@ -574,11 +632,13 @@ Node.js is only needed for the optional browser smoke test.
    shell-safe mention stripping, trigger/DM/tool-callback dispatch, hop guards.
 2. **Tools** — env delivery, template quoting, exit codes, process-group timeout,
    ANSI stripping and truncation.
-3. **Relay** — boot a real relay subprocess with a temp data dir; health, bootstrap
-   shape, message post/read, mention resolution, client-id dedupe, tool execution
-   (a tool mention produces a tool reply), JSON 404s, a WebSocket broadcast, that no
-   web UI or asset is served, and that a configured client token rejects HTTP and
-   WebSocket callers while accepting a node that presents it.
+3. **Relay** — boot a real relay subprocess with a temp data dir; registration,
+   login/logout, session enforcement (401 without a cookie), team isolation (a
+   second team cannot read a room; identities are grouped by team code), author
+   identity taken from the session rather than the body, message post/read, mention
+   resolution, client-id dedupe, tool execution, JSON 404s, a team-scoped WebSocket
+   broadcast, that no web UI is served, and that a client token rejects callers
+   while accepting a node that presents it.
 4. **Client node** — boot a real relay and client node on free ports; the node serves
    the UI from its own origin, proxies reads/writes/error shapes, bridges the
    WebSocket, returns `502` while still serving the UI when the relay dies, and both
@@ -612,6 +672,17 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.14.5 | 2026-12-12 | The account menu now reports notification diagnostics — browser permission, secure-context state, and either the last time a notification was sent or why the last message was skipped (`own-message`, `active-room`, `permission:default`, …). Version 0.6.5. |
+| 1.14.4 | 2026-12-12 | Notification onboarding: a dismissible banner under the header offers *Enable* while permission is `default`, because Chrome never notifies without a recorded grant (the seed profile had zero notification permissions). Version 0.6.4. |
+| 1.14.3 | 2026-12-12 | Notification diagnostics: the account menu gained *Send test* (checks the OS path independently of message flow) and sending a message now offers permission once, from a user gesture. Docs list the exact reasons a notification may not appear. Version 0.6.3. |
+| 1.14.2 | 2026-12-12 | `deploy/tls.sh` generates a local CA plus a server certificate and trusts the CA in the system store and Chromium's NSS databases, so the self-signed “not private” warning goes away on LAN HTTPS (needed for notifications). Docs cover the trust step and how to undo it. Version 0.6.2. |
+| 1.14.1 | 2026-12-12 | Dual-port TLS: `--tls-port` serves HTTPS there while the plain HTTP port 308-redirects to it, fixing `ERR_EMPTY_RESPONSE` when an old `http://` URL hits the TLS socket. Bind failures now name the port. Version 0.6.1. |
+| 1.14 | 2026-12-12 | Client node can serve HTTPS (`--tls-cert/--tls-key`), which is required for desktop notifications because Chrome exposes the Notification API only in secure contexts. The account menu now reports "Needs HTTPS (or localhost)" instead of offering a switch that cannot work. Version 0.6.0. |
+| 1.13.1 | 2026-12-12 | Fix a false "could not post the agent reply" toast: the success path referenced an undefined variable after the message had already been posted, and the whole block was wrapped in the posting try/catch. Bookkeeping now runs outside it, with a browser test that fakes a successful `/api/agent/invoke` and asserts the reply lands without a failure. Version 0.5.1. |
+| 1.13 | 2026-12-12 | New-message notifications: opt-in desktop notifications (Web Notifications API) for other rooms or a hidden tab, with a per-room `tag`, click-to-open, and a switch in the account menu that requests permission. Registering now joins the new member to every group room of the team (DMs stay private) and announces those rooms to existing clients. Version 0.5.0. |
+| 1.12 | 2026-12-12 | UI pass: agent jobs are delivered only to their owner and the runtime only answers its own jobs (`all` mode collapsed into `mine`); agent failures render as an inline card with the reason and Retry instead of a transient toast; header shows a team chip and connection pill; the manual re-run action only appears on your own messages; static assets are served `no-cache` with versioned entry points. Version 0.4.1. |
+| 1.11 | 2026-12-12 | Accounts and teams: sign-in / sign-up page (`web/login.html`), scrypt password hashing, server-side sessions in an `HttpOnly` cookie, open registration with a team code, and strict team scoping for users, rooms, messages, tools, presence and WebSocket events. The author of a message and the agent owner now come from the session (body `authorId`/`userId` are ignored); identity switching is removed. New endpoints `/api/auth/{session,register,login,logout,me}`. Version 0.4.0. |
+| 1.10 | 2026-12-12 | Web UI internationalisation: `web/js/i18n.js` with English and Simplified Chinese dictionaries (200 keys), a language switch in the brand row, `data-i18n*` annotation for static markup, locale-aware dates via `Intl`, and `code`/`params` on localisable server toasts. The browser smoke test checks dictionary parity and both directions of the switch. Version 0.3.0. |
 | 1.9 | 2026-12-12 | Split the Python code into role-shaped top-level packages: `server/` (relay app, store, seed, router, tools, OpenCode client), `client/` (client node) and `shared/` (config, util, version). Entry points are now `python -m server` and `python -m client`; installers, systemd units, the `.deb`, its wrappers, `deploy/dev.sh` and the smoke tests follow. The package stamps the tag version into `shared/__init__.py`. Version 0.2.1. |
 | 1.8 | 2026-12-12 | Packaging and CI: `deploy/package.sh` builds a source tarball and a Debian package (systemd units, `/usr/bin` wrappers, `/etc/default` config, `postinst`/`prerm`/`postrm`, depends on distro Python packages). `.github/workflows/release.yml` runs tests, builds both artifacts, installs the `.deb` to smoke-test it, and publishes a GitHub release on every `v*` tag. Version 0.2.0. |
 | 1.7 | 2026-12-12 | The relay no longer serves the web UI (every non-API path returns `404` `relay-only`); it is now infrastructure only. Optional `ALLCHAT_CLIENT_TOKEN` makes the relay require `x-allchat-client` on API and WebSocket requests, which the client node presents, so a browser cannot talk to the relay directly. Removed single-process mode in favour of `npm run dev` (relay + client), added `--token` to both installers and `deploy/dev.sh`, and updated the UI smoke test to open the client node. Version 0.2.0. |

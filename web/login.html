@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ededed" />
+    <title>AllChat · sign in</title>
+    <link rel="alternate icon" href="/icon-192.png" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2307c160'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%2307c160'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%2307c160'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/css/styles.css?v=0.5.1" />
+  </head>
+  <body class="auth-body">
+    <main class="auth-card" id="auth-card">
+      <header class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="30" height="30"><path d="M5 6h22a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H15l-7 5v-5H5a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z" fill="currentColor"/><circle cx="11" cy="15" r="2" fill="#fff"/><circle cx="19" cy="15" r="2" fill="#fff"/><circle cx="27" cy="15" r="2" fill="#fff"/></svg>
+        </div>
+        <div>
+          <h1>AllChat</h1>
+          <p data-i18n="auth.tagline">humans, agents and tools — one room</p>
+        </div>
+        <button class="icon-btn lang-btn" id="lang-btn" type="button" title="Language">EN</button>
+      </header>
+
+      <div class="auth-tabs" role="tablist">
+        <button class="auth-tab is-active" id="tab-login" role="tab" aria-selected="true" data-i18n="auth.signIn">Sign in</button>
+        <button class="auth-tab" id="tab-register" role="tab" aria-selected="false" data-i18n="auth.register">Create account</button>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="on">
+        <label class="field full">
+          <span data-i18n="auth.handle">Handle</span>
+          <input id="login-handle" type="text" autocomplete="username" data-i18n-placeholder="auth.handlePlaceholder" placeholder="alice" maxlength="32" required />
+        </label>
+        <label class="field full">
+          <span data-i18n="auth.password">Password</span>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+        </label>
+        <button class="btn primary auth-submit" type="submit" data-i18n="auth.signIn">Sign in</button>
+        <p class="auth-hint" id="login-hint"></p>
+      </form>
+
+      <form id="register-form" class="auth-form" hidden autocomplete="on">
+        <div class="auth-grid">
+          <label class="field">
+            <span data-i18n="auth.teamCode">Team code</span>
+            <input id="reg-team" type="text" data-i18n-placeholder="auth.teamPlaceholder" placeholder="acme" maxlength="32" required />
+          </label>
+          <label class="field">
+            <span data-i18n="auth.displayName">Display name</span>
+            <input id="reg-name" type="text" data-i18n-placeholder="auth.namePlaceholder" placeholder="Alice Chen" maxlength="80" required />
+          </label>
+          <label class="field">
+            <span data-i18n="auth.handle">Handle</span>
+            <input id="reg-handle" type="text" autocomplete="username" data-i18n-placeholder="auth.handlePlaceholder" placeholder="alice" maxlength="32" required />
+          </label>
+          <label class="field">
+            <span data-i18n="auth.password">Password</span>
+            <input id="reg-password" type="password" autocomplete="new-password" minlength="8" required />
+          </label>
+          <label class="field">
+            <span data-i18n="auth.role">Role</span>
+            <input id="reg-role" type="text" data-i18n-placeholder="auth.rolePlaceholder" placeholder="Frontend Engineer" maxlength="80" />
+          </label>
+          <label class="field">
+            <span data-i18n="auth.avatar">Avatar</span>
+            <input id="reg-avatar" type="text" value="🙂" maxlength="4" />
+          </label>
+        </div>
+
+        <p class="auth-hint" data-i18n="auth.teamHint">
+          Everyone who registers with the same team code shares one workspace.
+        </p>
+
+        <fieldset class="auth-section">
+          <legend data-i18n="auth.agent">Your agent (optional)</legend>
+          <label class="field check full">
+            <input id="reg-agent-enabled" type="checkbox" />
+            <span data-i18n="auth.enableAgent">Attach a personal OpenCode agent</span>
+          </label>
+          <div class="auth-grid" id="agent-fields" hidden>
+            <label class="field">
+              <span data-i18n="agent.url">OpenCode URL</span>
+              <input id="reg-agent-url" type="url" placeholder="http://127.0.0.1:49374" maxlength="300" />
+            </label>
+            <label class="field">
+              <span data-i18n="agent.username">Basic-auth username</span>
+              <input id="reg-agent-username" type="text" placeholder="opencode" maxlength="120" />
+            </label>
+            <label class="field">
+              <span data-i18n="agent.password">Basic-auth password</span>
+              <input id="reg-agent-password" type="password" maxlength="400" />
+            </label>
+            <label class="field">
+              <span data-i18n="agent.directory">Working directory</span>
+              <input id="reg-agent-directory" type="text" data-i18n-placeholder="agent.directoryPlaceholder" placeholder="/path/to/project" maxlength="500" />
+            </label>
+          </div>
+        </fieldset>
+
+        <button class="btn primary auth-submit" type="submit" data-i18n="auth.createAccount">Create account</button>
+        <p class="auth-hint" id="register-hint"></p>
+      </form>
+    </main>
+
+    <script type="module" src="/js/login.js?v=0.5.1"></script>
+  </body>
+</html>

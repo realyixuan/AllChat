@@ -88,6 +88,18 @@ deploy/deb/             unit/default/postinst files used by the package
 - Every new REST endpoint gets input validation, a JSON error shape, and a row in the
   `PROJECT.md` API table.
 - Every new message kind or meta field must be reflected in the data model and UI spec.
+- **Identity comes from the session.** Never accept an author/actor id from a request
+  body for authorization; use `request.state.user` (HTTP) or the session-bound socket.
+  Scope every read and write by `teamCode`, and keep broadcast events team-filtered.
+- **Credentials stay server-side.** Passwords are scrypt hashes; never return them or
+  log them. New auth logic needs tests for the 401 path and for cross-team access.
+
+- **Notifications are opt-in.** `web/js/notify.js` owns permission and preferences; never prompt on load, and never notify for the user's own messages or the room they are reading.
+- **UI strings go through i18n.** Import `t()` from `web/js/i18n.js`; never hardcode
+  a human phrase in `web/js/*`. Add the key to both `en` and `zh` (the browser smoke
+  test fails when the dictionaries diverge). Static markup uses `data-i18n*`
+  attributes. Server-side toasts carry `code` + `params` with an English `message`
+  fallback instead of pre-translated text.
 - Prefer small, composable functions and explicit names over clever one-liners.
 
 ## Testing before declaring done

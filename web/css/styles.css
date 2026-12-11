@@ -2206,3 +2206,341 @@ a {
     scroll-behavior: auto !important;
   }
 }
+
+/* ==========================================================================
+   Sign-in / registration
+   ========================================================================== */
+
+.auth-body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 18px;
+  background: radial-gradient(1200px 600px at 50% -10%, #e8f8ef 0%, var(--bg) 55%);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 720px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+  padding: 22px 24px 24px;
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.auth-brand .brand-mark {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--accent);
+  color: #fff;
+}
+
+.auth-brand h1 {
+  margin: 0;
+  font-size: 20px;
+  letter-spacing: -0.01em;
+}
+
+.auth-brand p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.auth-brand .lang-btn {
+  margin-left: auto;
+}
+
+.auth-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--sidebar);
+  border-radius: 10px;
+  margin-bottom: 16px;
+}
+
+.auth-tab {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 14px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.auth-tab.is-active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--bubble-shadow);
+  font-weight: 600;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.auth-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+.auth-form .field.full,
+.auth-grid .field.full {
+  grid-column: 1 / -1;
+}
+
+.auth-form input[type='text'],
+.auth-form input[type='password'],
+.auth-form input[type='url'] {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: #fff;
+}
+
+.auth-form input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.auth-form .field.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.auth-section {
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  padding: 12px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-section legend {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 6px;
+}
+
+.auth-submit {
+  width: 100%;
+  justify-content: center;
+  padding: 10px 14px;
+  font-size: 14px;
+}
+
+.auth-hint {
+  margin: 0;
+  min-height: 16px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.auth-hint.is-error {
+  color: var(--danger);
+}
+
+.auth-form .auth-hint:empty {
+  min-height: 0;
+}
+
+@media (max-width: 620px) {
+  .auth-grid {
+    grid-template-columns: 1fr;
+  }
+  .auth-card {
+    padding: 18px;
+  }
+}
+
+/* ==========================================================================
+   Agent failure card, team chip, connection pill
+   ========================================================================== */
+
+.agent-failure {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 10px auto;
+  max-width: 78%;
+  padding: 12px 14px;
+  background: #fff6f6;
+  border: 1px solid #f6d5d5;
+  border-radius: 12px;
+}
+
+.agent-failure-icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--danger);
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+}
+
+.agent-failure-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-failure-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: #8a1f1f;
+}
+
+.agent-failure-text {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #7a4a4a;
+  word-break: break-word;
+}
+
+.agent-failure-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--sidebar);
+  color: var(--muted);
+  font-size: 11px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+.conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.conn-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.conn-pill.ok::before {
+  background: var(--accent);
+}
+
+.conn-pill.warn {
+  color: #b4740c;
+}
+
+.conn-pill.warn::before {
+  background: var(--warn);
+}
+
+/* Account menu: notification switch */
+.account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+}
+
+.account-row-title {
+  font-size: 13.5px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.account-row-state {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.account-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* One-off banner inviting the user to enable OS notifications */
+.notify-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 18px;
+  padding: 9px 12px;
+  background: #eef7ff;
+  border: 1px solid #cfe6fb;
+  border-radius: 10px;
+  font-size: 13px;
+  color: #1b4f72;
+  flex: none;
+}
+
+.notify-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.account-row-diag {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+}

@@ -12,7 +12,7 @@ import unittest
 
 import websockets
 
-from tests.helpers import PROJECT_ROOT, free_port, http_json, start_client, start_relay, wait_for, wait_health
+from tests.helpers import PROJECT_ROOT, Api, free_port, http_json, start_client, start_relay, wait_for, wait_health
 
 
 class ClientNodeTest(unittest.TestCase):
@@ -30,15 +30,25 @@ class ClientNodeTest(unittest.TestCase):
             lambda: http_json(f"{cls.client_base}/__client")[1].get("ok"),
             label="client node",
         )
+        # Registration goes through the node; the session cookie it sets is
+        # host-scoped, so the same client object works for both origins.
+        cls.api = Api(cls.client_base)
+        cls.api.register(team="edge", handle="erin")
 
     @classmethod
     def tearDownClass(cls):
+        cls.api.close()
         cls.client.stop()
         cls.relay.stop()
         cls.tmp.cleanup()
 
     def test_serves_the_web_ui_from_its_own_origin(self):
         status, _body, headers = http_json(f"{self.client_base}/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("content-type", ""))
+
+    def test_serves_the_login_page(self):
+        status, _body, headers = http_json(f"{self.client_base}/login.html")
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers.get("content-type", ""))
 
@@ -50,39 +60,46 @@ class ClientNodeTest(unittest.TestCase):
         self.assertEqual(body["port"], self.client_port)
 
     def test_proxies_api_reads(self):
-        status, body, _ = http_json(f"{self.client_base}/api/health")
+        status, body, _ = self.api.get("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
 
     def test_proxies_api_writes_to_the_relay(self):
+        _, rooms, _ = self.api.get("/api/rooms")
+        room_id = rooms["rooms"][0]["id"]
         unique = f"via-client-{time.time_ns()}"
-        status, body, _ = http_json(
-            f"{self.client_base}/api/rooms/r_dev/messages",
-            method="POST",
-            body={"authorId": "u_alice", "text": unique},
-        )
+        status, body, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": unique})
         self.assertEqual(status, 201, body)
-        relay_status, relay_body, _ = http_json(f"{self.relay_base}/api/rooms/r_dev/messages?limit=50")
-        self.assertEqual(relay_status, 200)
+
+        _, relay_body, _ = self.api.get(f"{self.relay_base}/api/rooms/{room_id}/messages?limit=50")
         self.assertTrue(any(m["text"] == unique for m in relay_body["messages"]))
 
+    def test_unauthenticated_requests_are_rejected(self):
+        status, body, _ = http_json(f"{self.client_base}/api/users")
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"]["tag"], "auth-required")
+
     def test_proxies_error_shapes(self):
-        status, body, _ = http_json(f"{self.client_base}/api/does-not-exist")
+        status, body, _ = self.api.get("/api/does-not-exist")
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["status"], 404)
 
     def test_tunnels_the_websocket(self):
+        token = self.api.session_token()
+
         async def scenario():
-            async with websockets.connect(f"ws://127.0.0.1:{self.client_port}/ws") as ws:
-                await ws.send(json.dumps({"type": "hello", "userId": "u_bob"}))
+            async with websockets.connect(
+                f"ws://127.0.0.1:{self.client_port}/ws",
+                additional_headers={"Cookie": f"allchat_session={token}"},
+            ) as ws:
+                await ws.send(json.dumps({"type": "hello"}))
                 hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
                 self.assertEqual(hello["type"], "hello")
+
+                _, rooms, _ = self.api.get("/api/rooms")
+                room_id = rooms["rooms"][0]["id"]
                 unique = f"ws-client-{time.time_ns()}"
-                http_json(
-                    f"{self.client_base}/api/rooms/r_dev/messages",
-                    method="POST",
-                    body={"authorId": "u_bob", "text": unique},
-                )
+                self.api.post(f"/api/rooms/{room_id}/messages", json={"text": unique})
                 while True:
                     event = json.loads(await asyncio.wait_for(ws.recv(), 5))
                     if event.get("type") == "message" and event["message"]["text"] == unique:
@@ -91,7 +108,6 @@ class ClientNodeTest(unittest.TestCase):
         self.assertTrue(asyncio.run(scenario()))
 
     def test_reports_502_and_still_serves_ui_when_relay_is_down(self):
-        # Stop the relay, then prove the API says 502 while the UI still loads.
         self.relay.stop()
         try:
             status, body, _ = http_json(f"{self.client_base}/api/health")
@@ -130,9 +146,12 @@ class ClientTokenTest(unittest.TestCase):
         cls.bare_client = start_client(port=cls.bare_port, relay=cls.relay_base)
         wait_for(lambda: http_json(f"{cls.client_base}/__client")[1].get("ok"), label="token client")
         wait_for(lambda: http_json(f"{cls.bare_base}/__client")[1].get("ok"), label="bare client")
+        cls.api = Api(cls.client_base)
+        cls.api.register(team="token-team", handle="tina")
 
     @classmethod
     def tearDownClass(cls):
+        cls.api.close()
         cls.bare_client.stop()
         cls.client.stop()
         cls.relay.stop()
@@ -144,20 +163,24 @@ class ClientTokenTest(unittest.TestCase):
         self.assertEqual(body["error"]["tag"], "client-token")
 
     def test_node_with_token_works(self):
-        status, body, _ = http_json(f"{self.client_base}/api/health")
+        status, body, _ = self.api.get("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
 
     def test_node_without_token_is_refused(self):
-        # The node passes the relay's 401 through: the browser cannot bypass it.
         status, body, _ = http_json(f"{self.bare_base}/api/health")
         self.assertEqual(status, 401)
         self.assertEqual(body["error"]["tag"], "client-token")
 
     def test_websocket_works_through_the_token_node(self):
+        token = self.api.session_token()
+
         async def scenario():
-            async with websockets.connect(f"ws://127.0.0.1:{self.client_port}/ws") as ws:
-                await ws.send(json.dumps({"type": "hello", "userId": "u_alice"}))
+            async with websockets.connect(
+                f"ws://127.0.0.1:{self.client_port}/ws",
+                additional_headers={"Cookie": f"allchat_session={token}"},
+            ) as ws:
+                await ws.send(json.dumps({"type": "hello"}))
                 return json.loads(await asyncio.wait_for(ws.recv(), 5))["type"]
 
         self.assertEqual(asyncio.run(scenario()), "hello")
@@ -180,7 +203,6 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("Environment=PORT=9911", result.stdout)
         self.assertIn("Environment=HOST=0.0.0.0", result.stdout)
         self.assertIn("Environment=DATA_DIR=/var/lib/allchat", result.stdout)
-        self.assertIn("allchat", result.stdout)
         self.assertIn("ExecStart=", result.stdout)
         self.assertIn("WantedBy=multi-user.target", result.stdout)
 

@@ -12,6 +12,8 @@ import time
 import urllib.error
 import urllib.request
 
+import httpx
+
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PYTHON = str(PROJECT_ROOT / ".venv" / "bin" / "python")
 if not pathlib.Path(PYTHON).exists():
@@ -144,3 +146,62 @@ def wait_health(base: str, headers: dict | None = None) -> None:
         lambda: http_json(f"{base}/api/health", headers=headers)[1].get("ok"),
         label=f"relay health at {base}",
     )
+
+
+DEMO_PASSWORD = "secret123"
+
+
+class Api:
+    """Authenticated JSON client. Cookies are kept by httpx."""
+
+    def __init__(self, base: str):
+        self.base = base
+        self.http = httpx.Client(base_url=base, timeout=15.0)
+        self.user: dict | None = None
+
+    def request(self, method: str, path: str, **kwargs):
+        response = self.http.request(method, path, **kwargs)
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text
+        return response.status_code, body, dict(response.headers)
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, **kwargs):
+        return self.request("POST", path, **kwargs)
+
+    def patch(self, path, **kwargs):
+        return self.request("PATCH", path, **kwargs)
+
+    def delete(self, path, **kwargs):
+        return self.request("DELETE", path, **kwargs)
+
+    def register(self, *, team: str, handle: str, password: str = DEMO_PASSWORD, **extra) -> dict:
+        status, body, _ = self.post(
+            "/api/auth/register",
+            json={
+                "teamCode": team,
+                "handle": handle,
+                "password": password,
+                "displayName": extra.pop("displayName", handle.title()),
+                **extra,
+            },
+        )
+        assert status == 200, body
+        self.user = body["user"]
+        return body
+
+    def login(self, handle: str, password: str = DEMO_PASSWORD) -> dict:
+        status, body, _ = self.post("/api/auth/login", json={"handle": handle, "password": password})
+        assert status == 200, body
+        self.user = body["user"]
+        return body
+
+    def session_token(self) -> str:
+        return self.http.cookies.get("allchat_session", "")
+
+    def close(self) -> None:
+        self.http.close()

@@ -4,7 +4,9 @@ const MODE_KEY = 'allchat.agentMode';
 
 function loadMode() {
   const value = localStorage.getItem(MODE_KEY);
-  return ['all', 'mine', 'off'].includes(value) ? value : 'all';
+  // Older builds offered 'all' (answer for every teammate). With accounts a
+  // tab can only act as its signed-in user, so 'all' collapses to 'mine'.
+  return value === 'off' ? 'off' : 'mine';
 }
 
 /**
@@ -28,11 +30,11 @@ export class AgentRuntime {
   }
 
   get modeLabel() {
-    return this.mode === 'all' ? 'all' : this.mode === 'mine' ? 'mine' : 'off';
+    return this.mode === 'off' ? 'off' : 'mine';
   }
 
   setMode(mode) {
-    if (!['all', 'mine', 'off'].includes(mode)) return;
+    if (!['mine', 'off'].includes(mode)) return;
     this.mode = mode;
     localStorage.setItem(MODE_KEY, mode);
     this.onStateChange?.();
@@ -43,7 +45,9 @@ export class AgentRuntime {
     this.seen.add(job.jobId);
     if (this.seen.size > 400) this.seen = new Set([...this.seen].slice(-200));
     if (this.mode === 'off') return false;
-    if (this.mode === 'mine' && this.getMe()?.id !== job.userId) return false;
+    // The relay delivers jobs to their owner; double-check anyway so a stale
+    // or replayed event can never make this tab act as someone else.
+    if (this.getMe()?.id !== job.userId) return false;
     this.enqueue(job);
     return true;
   }
