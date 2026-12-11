@@ -13,7 +13,8 @@ AllChat can run as one process (laptop demo) or as two roles:
   forwards `/api/*` and `/ws` to the relay. It stores nothing.
 
 Users open `http://<their-own-host>:8900`. The relay does not need to be reachable
-from their browser.
+from their browser, and it deliberately serves no web UI: opening the relay port in a
+browser returns a `404` that points at the client node.
 
 Both roles are Python (FastAPI + uvicorn).
 
@@ -93,6 +94,24 @@ Then open the UI from any machine that can reach the host:
 ```
 http://<client-host>:8900
 ```
+
+### Requiring a client token (recommended)
+
+Give the relay a secret and the same secret to every client node:
+
+```bash
+TOKEN=$(openssl rand -hex 24)
+sudo ./deploy/install-server.sh --port 8899 --token "$TOKEN"
+sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900 --token "$TOKEN"
+```
+
+With a token set, the relay answers `401` (`tag: "client-token"`) to any `/api`
+request without `x-allchat-client`, and refuses `/ws` upgrades with HTTP 403. A
+client node adds the header automatically, so users still just open their own host.
+Rotate by reinstalling both roles with a new token.
+
+This is defence in depth, not a replacement for the firewall: keep the relay port
+private to the client hosts.
 
 ---
 
@@ -187,28 +206,84 @@ hand if you really mean to.
 
 ---
 
-## 6. Single-process mode
+## 6. Local two-role run
 
-No systemd, no split — useful for a demo or for running the test suite:
+There is no single-process mode: the relay never serves the UI. For a laptop demo
+start both roles together:
 
 ```bash
 npm run setup     # once: creates .venv and installs requirements
-npm start         # relay + web UI on http://0.0.0.0:8899
+npm run dev       # relay :8899 + client :8900; open :8900
 ```
 
-Or directly:
+`deploy/dev.sh` honours `RELAY_PORT`, `CLIENT_PORT`, `HOST` and
+`ALLCHAT_CLIENT_TOKEN`. Or run the roles by hand:
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m allchat relay
+.venv/bin/python -m allchat relay    # terminal 1
+.venv/bin/python -m allchat client --relay http://127.0.0.1:8899 --port 8900  # terminal 2
 ```
 
 ---
+
+## 7. Packages and releases
+
+Build a source tarball and a Debian package locally:
+
+```bash
+./deploy/package.sh                       # version from package.json
+./deploy/package.sh --version 0.2.0 --outdir dist
+```
+
+Outputs `allchat-<version>.tar.gz` and `allchat_<version>_<arch>.deb`.
+
+Install the package:
+
+```bash
+sudo apt-get install ./allchat_0.2.0_amd64.deb
+```
+
+It installs `/opt/allchat`, both systemd units, `/usr/bin/allchat-{server,client}`
+and `/etc/default/allchat-{server,client}`, creates the `allchat` account and
+`/var/lib/allchat`, then enables and starts both roles. The package depends on the
+distro's `python3-fastapi`, `python3-uvicorn`, `python3-httpx` and
+`python3-websockets`, so no virtualenv or network access is needed at install time.
+
+The relay serves no UI; open the client node:
+
+```bash
+curl -s http://127.0.0.1:8900/__client
+```
+
+Edit `/etc/default/allchat-*` to change ports, the relay URL or the client token,
+then `systemctl restart allchat-server allchat-client`.
+
+Remove it with `sudo apt-get remove allchat`; `sudo apt-get purge allchat` also
+deletes `/opt/allchat`, `/var/lib/allchat` and the service account.
+
+### Automated releases
+
+`.github/workflows/release.yml` runs on every `v*` tag:
+
+1. installs the Python dependencies and runs the full test suite;
+2. builds the tarball and the `.deb` with `deploy/package.sh`;
+3. writes `SHA256SUMS`;
+4. installs the `.deb` on the runner and checks that the client serves the UI while
+   the relay refuses to;
+5. uploads the artifacts and attaches them to a GitHub release for the tag.
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+A manual **release → Run workflow** builds the artifacts without publishing a release.
 
 ## 7. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
+| Opening the relay port shows `404 relay-only` | expected: the relay has no UI | open the client node port instead |
+| `401 client-token` in the UI | relay requires a token, node has none or wrong | reinstall the client with the matching `--token` |
 | Browser shows the UI but messages never load | client node cannot reach the relay | `curl http://<relay>:8899/api/health` from the client host; check `ALLCHAT_RELAY` in the unit |
 | API returns `502 {"error": ... "relay unreachable"}` | relay down or URL wrong | `journalctl -u allchat-client`, then fix `ALLCHAT_RELAY` |
 | `systemctl status` shows `EADDRINUSE` | port taken | reinstall with another `--port`, or stop the other process |
@@ -231,7 +306,7 @@ curl -s http://127.0.0.1:8900/__client
 
 ```text
 /opt/allchat/                         installed tree
-  allchat/relay.py                    relay entry (python -m allchat relay)
+  allchat/relay.py                    relay entry (python -m allchat relay), no UI
   allchat/client_node.py              client node entry (python -m allchat client)
   allchat/…                           router, store, tools, OpenCode client
   web/                                web UI assets

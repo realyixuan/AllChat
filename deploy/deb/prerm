@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stops the services before the package is removed or upgraded.
+set -e
+
+if [ "$1" = remove ] || [ "$1" = upgrade ]; then
+  if command -v deb-systemd-invoke >/dev/null 2>&1; then
+    deb-systemd-invoke stop allchat-client.service >/dev/null || true
+    deb-systemd-invoke stop allchat-server.service >/dev/null || true
+  fi
+fi
+
+exit 0

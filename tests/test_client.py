@@ -106,6 +106,63 @@ class ClientNodeTest(unittest.TestCase):
             wait_health(self.relay_base)
 
 
+class ClientTokenTest(unittest.TestCase):
+    """A token-protected relay only works through a node that knows the token."""
+
+    TOKEN = "node-shared-token"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.relay_port = free_port()
+        cls.client_port = free_port()
+        cls.bare_port = free_port()
+        cls.relay_base = f"http://127.0.0.1:{cls.relay_port}"
+        cls.client_base = f"http://127.0.0.1:{cls.client_port}"
+        cls.bare_base = f"http://127.0.0.1:{cls.bare_port}"
+        cls.relay = start_relay(
+            port=cls.relay_port,
+            data_dir=pathlib.Path(cls.tmp.name),
+            env={"ALLCHAT_CLIENT_TOKEN": cls.TOKEN},
+        )
+        wait_health(cls.relay_base, headers={"x-allchat-client": cls.TOKEN})
+        cls.client = start_client(port=cls.client_port, relay=cls.relay_base, token=cls.TOKEN)
+        cls.bare_client = start_client(port=cls.bare_port, relay=cls.relay_base)
+        wait_for(lambda: http_json(f"{cls.client_base}/__client")[1].get("ok"), label="token client")
+        wait_for(lambda: http_json(f"{cls.bare_base}/__client")[1].get("ok"), label="bare client")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.bare_client.stop()
+        cls.client.stop()
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def test_relay_refuses_a_browser_directly(self):
+        status, body, _ = http_json(f"{self.relay_base}/api/health")
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"]["tag"], "client-token")
+
+    def test_node_with_token_works(self):
+        status, body, _ = http_json(f"{self.client_base}/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+    def test_node_without_token_is_refused(self):
+        # The node passes the relay's 401 through: the browser cannot bypass it.
+        status, body, _ = http_json(f"{self.bare_base}/api/health")
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"]["tag"], "client-token")
+
+    def test_websocket_works_through_the_token_node(self):
+        async def scenario():
+            async with websockets.connect(f"ws://127.0.0.1:{self.client_port}/ws") as ws:
+                await ws.send(json.dumps({"type": "hello", "userId": "u_alice"}))
+                return json.loads(await asyncio.wait_for(ws.recv(), 5))["type"]
+
+        self.assertEqual(asyncio.run(scenario()), "hello")
+
+
 class InstallerTest(unittest.TestCase):
     def run_installer(self, script: str, *args: str):
         return subprocess.run(

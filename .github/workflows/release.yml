@@ -1,0 +1,96 @@
+name: release
+
+# Builds a source tarball and a Debian package on every v* tag, checks that the
+# .deb actually installs and serves the UI, then attaches both to a GitHub
+# release. Manual runs build the artifacts without publishing a release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build and publish
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -r requirements.txt
+
+      - name: Run the test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(python -c 'import json;print(json.load(open("package.json"))["version"])')"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build tarball and .deb
+        run: ./deploy/package.sh --version "${{ steps.version.outputs.value }}" --outdir dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install the package and smoke-test it
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ./dist/allchat_*.deb
+          # The relay serves no UI; only the client node answers on 8900.
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8900/__client >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          echo "--- /__client ---"; curl -fsS http://127.0.0.1:8900/__client
+          echo; echo "--- /api/health via client ---"; curl -fsS http://127.0.0.1:8900/api/health
+          echo; echo "--- relay refuses to serve a UI ---"
+          curl -s -o /dev/null -w 'relay / -> %{http_code}\n' http://127.0.0.1:8899/
+          echo "--- services ---"
+          systemctl is-active allchat-server allchat-client
+          dpkg -L allchat | head -20
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: allchat-${{ steps.version.outputs.value }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "AllChat ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

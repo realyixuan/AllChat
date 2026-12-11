@@ -1,0 +1,41 @@
+#!/bin/sh
+# Creates the service account and data directory, then configures systemd.
+set -e
+
+SERVICE_USER=allchat
+DATA_DIR=/var/lib/allchat
+
+if ! getent group "$SERVICE_USER" >/dev/null; then
+  addgroup --system "$SERVICE_USER" >/dev/null
+fi
+if ! getent passwd "$SERVICE_USER" >/dev/null; then
+  adduser --system --ingroup "$SERVICE_USER" --home "$DATA_DIR" \
+    --no-create-home --disabled-login --gecos "AllChat" "$SERVICE_USER" >/dev/null
+fi
+
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+chown -R root:root /opt/allchat
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload || true
+  if command -v deb-systemd-helper >/dev/null 2>&1; then
+    deb-systemd-helper enable allchat-server.service >/dev/null || true
+    deb-systemd-helper enable allchat-client.service >/dev/null || true
+  fi
+  if command -v deb-systemd-invoke >/dev/null 2>&1; then
+    deb-systemd-invoke start allchat-server.service >/dev/null || true
+    deb-systemd-invoke start allchat-client.service >/dev/null || true
+  fi
+fi
+
+if ! grep -qE '^ALLCHAT_CLIENT_TOKEN=.+' /etc/default/allchat-server 2>/dev/null; then
+  cat <<'EOF'
+AllChat: the relay currently accepts unauthenticated API requests.
+If port 8899 is reachable beyond hosts you trust, set a shared secret:
+  echo 'ALLCHAT_CLIENT_TOKEN=<secret>' >> /etc/default/allchat-server
+  echo 'ALLCHAT_CLIENT_TOKEN=<secret>' >> /etc/default/allchat-client
+  systemctl restart allchat-server allchat-client
+EOF
+fi
+
+exit 0

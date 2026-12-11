@@ -1,0 +1,22 @@
+[Unit]
+Description=AllChat relay (message switching)
+Documentation=file:///opt/allchat/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=allchat
+Group=allchat
+WorkingDirectory=/opt/allchat
+EnvironmentFile=-/etc/default/allchat-server
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/allchat-server
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

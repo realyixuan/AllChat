@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.6 · **Status:** Implemented (v0.2.0, Python) · **Last updated:** 2026-12-11
+> **Version:** 1.7 · **Status:** Implemented (v0.2.0, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -21,9 +21,10 @@ agent. Agents are external services — currently **OpenCode** — and the brows
 agent runtime invokes them through the OpenCode HTTP API (with a thin credential-
 injecting proxy to avoid CORS and key exposure in every request).
 
-Deployments can be split: the relay only switches messages, and each host runs a
+Deployments are split: the relay only switches messages, and each host runs a
 **client node** that connects to the relay and serves the web UI on that host, so a
-browser only ever talks to a machine on its own network.
+browser only ever talks to a machine on its own network. The relay deliberately
+serves no web UI at all — it is infrastructure, not an end-user surface.
 
 ```text
 ┌────────────┐   http://this-host:8900  ┌──────────────────┐
@@ -47,8 +48,8 @@ browser only ever talks to a machine on its own network.
                                           └──────────────┘
 ```
 
-A single process can still do everything (`python -m allchat relay`), which is the
-mode used by the tests and by a laptop demo.
+There is no single-process mode: the relay never serves the UI. For a local demo run
+`npm run dev`, which starts a relay and a client node together.
 
 ---
 
@@ -244,7 +245,7 @@ Safety rules:
 | Component | Responsibility | Tech |
 |-----------|----------------|------|
 | **Web client** (`web/`) | WeChat-like UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
-| **Relay server** (`allchat/relay.py`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. Also serves the web assets in single-process mode | Python ≥ 3.10, FastAPI, uvicorn |
+| **Relay server** (`allchat/relay.py`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. **Serves no web UI** | Python ≥ 3.10, FastAPI, uvicorn |
 | **Client node** (`allchat/client_node.py`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
 | **Installers** (`deploy/`) | Install relay or client node as a systemd service, with `--dry-run`, `--uninstall`, `--purge` | Bash |
 | **OpenCode** | LLM agent sessions, tools, model access | External HTTP service (V2 API) |
@@ -364,10 +365,27 @@ subnet, or behind a firewall.
   loses nothing; the relay remains the only source of truth.
 - **Identity endpoint** — `GET /__client` returns `{role, version, relay, port, uptime}`
   so an operator can verify which relay a host is attached to.
+- **The only UI** — the relay answers every non-API path with a `404` JSON
+  (`tag: "relay-only"`) telling the reader to use a client node. It has no `web/`
+  assets at all, so opening the relay in a browser cannot start a chat session.
 - **Failure behaviour** — if the relay is unreachable, API calls return `502` with a
   JSON error naming the relay, while the web UI itself keeps loading.
-- **Configuration** — `--relay`, `--port`, `--host`, or `ALLCHAT_RELAY` / `PORT` / `HOST`.
-  It binds `0.0.0.0` by default, like the relay.
+- **Configuration** — `--relay`, `--port`, `--host`, `--token`, or
+  `ALLCHAT_RELAY` / `PORT` / `HOST` / `ALLCHAT_CLIENT_TOKEN`. It binds `0.0.0.0` by
+  default, like the relay.
+
+#### Client tokens
+
+When `ALLCHAT_CLIENT_TOKEN` is set on the relay, every `/api/*` request and every
+`/ws` upgrade must carry `x-allchat-client: <token>`:
+
+- Requests without it get `401` with `tag: "client-token"`; WebSocket upgrades are
+  refused with HTTP 403.
+- A client node gets the token from `--token` / `ALLCHAT_CLIENT_TOKEN` and adds it to
+  both the HTTP proxy and the WebSocket handshake.
+- A browser therefore cannot reach the relay directly even if it knows the URL: only
+  a node holding the token can. Without a token the relay still serves no UI, and the
+  port should additionally be restricted at the firewall.
 
 Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
 `deploy/install-client.sh` install either role as a systemd unit.
@@ -490,7 +508,8 @@ AllChat v1 is a **trusted-LAN demo**, not an internet-facing product.
 - `DATA_DIR` (default `./data`) contains `store.json` and `ci-state.json`.
 - Environment: `PORT` (default 8899), `HOST` (default `0.0.0.0`),
   `OPENCODE_URL`, `OPENCODE_USERNAME` (default `opencode`), `OPENCODE_PASSWORD`,
-  `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`.
+  `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`, `ALLCHAT_CLIENT_TOKEN`
+  (relay: require it, client: present it).
 - On boot, if OpenCode is not configured explicitly, the server runs
   `opencode service status` and reads `~/.config/opencode/service.json` (or
   `$XDG_CONFIG_HOME/opencode/service.json`) to fill agent endpoints for seeded
@@ -502,24 +521,27 @@ AllChat v1 is a **trusted-LAN demo**, not an internet-facing product.
 
 ## 11. Running
 
-Single process (relay + web UI, the mode the tests use):
+Both roles are always required; the relay serves no UI.
 
 ```bash
 npm run setup        # python3 -m venv .venv && pip install -r requirements.txt
-npm start            # http://0.0.0.0:8899  → LAN http://<host-ip>:8899
-npm test             # unittest: router, tools, relay, client node, installers
-npm run test:ui      # optional headless-browser smoke test (needs Node + Chromium)
+npm run dev          # local demo: relay :8899 + client :8900, prints both URLs
 ```
 
 Split deployment (relay switches messages, each host runs a client node):
 
 ```bash
 # on the relay host
-PORT=8899 npm run start:relay
+PORT=8899 ALLCHAT_CLIENT_TOKEN=<secret> npm run start:relay
 
 # on each user's host — this is what the browser opens
-npm run start:client -- --relay http://<relay-host>:8899 --port 8900
+npm run start:client -- --relay http://<relay-host>:8899 --port 8900 --token <secret>
 # → http://0.0.0.0:8900, LAN http://<this-host>:8900
+```
+
+```bash
+npm test             # unittest: router, tools, store, relay, client node, installers
+npm run test:ui      # headless-browser smoke via relay + client (needs Node + Chromium)
 ```
 
 As systemd services (see `DEPLOY.md`):
@@ -527,6 +549,13 @@ As systemd services (see `DEPLOY.md`):
 ```bash
 sudo ./deploy/install-server.sh --port 8899
 sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900
+```
+
+Packaging and releases:
+
+```bash
+./deploy/package.sh --version X --outdir dist   # tarball + .deb
+git tag vX && git push origin vX                # CI builds, tests and publishes
 ```
 
 Requirements: Python ≥ 3.10, a running OpenCode service for live agents, and Redis
@@ -545,7 +574,9 @@ Node.js is only needed for the optional browser smoke test.
    ANSI stripping and truncation.
 3. **Relay** — boot a real relay subprocess with a temp data dir; health, bootstrap
    shape, message post/read, mention resolution, client-id dedupe, tool execution
-   (a tool mention produces a tool reply), JSON 404s, and a WebSocket broadcast.
+   (a tool mention produces a tool reply), JSON 404s, a WebSocket broadcast, that no
+   web UI or asset is served, and that a configured client token rejects HTTP and
+   WebSocket callers while accepting a node that presents it.
 4. **Client node** — boot a real relay and client node on free ports; the node serves
    the UI from its own origin, proxies reads/writes/error shapes, bridges the
    WebSocket, returns `502` while still serving the UI when the relay dies, and both
@@ -579,4 +610,6 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.8 | 2026-12-12 | Packaging and CI: `deploy/package.sh` builds a source tarball and a Debian package (systemd units, `/usr/bin` wrappers, `/etc/default` config, `postinst`/`prerm`/`postrm`, depends on distro Python packages). `.github/workflows/release.yml` runs tests, builds both artifacts, installs the `.deb` to smoke-test it, and publishes a GitHub release on every `v*` tag. Version 0.2.0. |
+| 1.7 | 2026-12-12 | The relay no longer serves the web UI (every non-API path returns `404` `relay-only`); it is now infrastructure only. Optional `ALLCHAT_CLIENT_TOKEN` makes the relay require `x-allchat-client` on API and WebSocket requests, which the client node presents, so a browser cannot talk to the relay directly. Removed single-process mode in favour of `npm run dev` (relay + client), added `--token` to both installers and `deploy/dev.sh`, and updated the UI smoke test to open the client node. Version 0.2.0. |
 | 1.6 | 2026-12-11 | Both roles rewritten in Python: FastAPI relay (`allchat/relay.py`) with the same REST/WS contract, and a FastAPI client node (`allchat/client_node.py`). Demo tools ported to Python. Installers now build a venv and start `python -m allchat`, systemd units updated, Node server and its `.mjs` tests removed, test suite replaced with `unittest` (router, tools, relay, client node, installers). Version 0.2.0. |

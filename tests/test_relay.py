@@ -59,10 +59,16 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["status"], 404)
 
-    def test_web_ui_is_served(self):
-        status, body, headers = http_json(f"{self.base}/")
-        self.assertEqual(status, 200)
-        self.assertIn("text/html", headers.get("content-type", ""))
+    def test_relay_serves_no_web_ui(self):
+        """The relay is infrastructure: browsers must use a client node."""
+        status, body, _headers = http_json(f"{self.base}/")
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["tag"], "relay-only")
+        self.assertIn("client node", body["error"]["hint"])
+        # An asset path must not leak the UI either.
+        for asset in ("/index.html", "/js/app.js", "/css/styles.css"):
+            status, _body, _headers = http_json(f"{self.base}{asset}")
+            self.assertEqual(status, 404, asset)
 
     # -- messages -------------------------------------------------------
     def test_post_and_read_message(self):
@@ -148,3 +154,61 @@ class RelayTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RelayTokenTest(unittest.TestCase):
+    """With a client token set, the relay refuses anything that is not a node."""
+
+    TOKEN = "s3cret-token"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.relay = start_relay(
+            port=cls.port,
+            data_dir=pathlib.Path(cls.tmp.name),
+            env={"ALLCHAT_CLIENT_TOKEN": cls.TOKEN},
+        )
+        wait_health(cls.base, headers={"x-allchat-client": cls.TOKEN})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def test_api_rejects_missing_token(self):
+        status, body, _ = http_json(f"{self.base}/api/health")
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"]["tag"], "client-token")
+
+    def test_api_accepts_the_token(self):
+        status, body, _ = http_json(f"{self.base}/api/health", headers={"x-allchat-client": self.TOKEN})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+    def test_websocket_rejects_missing_token(self):
+        """Without the token the relay refuses the upgrade (HTTP 403)."""
+
+        async def scenario():
+            try:
+                async with websockets.connect(f"ws://127.0.0.1:{self.port}/ws") as ws:
+                    await asyncio.wait_for(ws.recv(), 2)
+            except websockets.exceptions.InvalidStatus as error:
+                return error.response.status_code
+            return None
+
+        self.assertEqual(asyncio.run(scenario()), 403)
+
+    def test_websocket_accepts_the_token(self):
+        async def scenario():
+            async with websockets.connect(
+                f"ws://127.0.0.1:{self.port}/ws",
+                additional_headers={"x-allchat-client": self.TOKEN},
+            ) as ws:
+                await ws.send(json.dumps({"type": "hello", "userId": "u_alice"}))
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                return reply["type"]
+
+        self.assertEqual(asyncio.run(scenario()), "hello")

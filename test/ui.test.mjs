@@ -67,27 +67,40 @@ async function main() {
     return;
   }
 
-  const port = await freePort();
+  const relayPort = await freePort();
+  const clientPort = await freePort();
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'allchat-ui-'));
-  const base = `http://127.0.0.1:${port}`;
+  const relayBase = `http://127.0.0.1:${relayPort}`;
+  // The relay serves no UI by design, so the browser opens the client node.
+  const base = `http://127.0.0.1:${clientPort}`;
   let logs = '';
-  // The relay is Python now; this file only drives Chromium against it.
   const python = existsSync(path.join(PROJECT_ROOT, '.venv', 'bin', 'python'))
     ? path.join(PROJECT_ROOT, '.venv', 'bin', 'python')
     : 'python3';
-  const serverProc = spawn(python, ['-m', 'allchat', 'relay'], {
+  const relayProc = spawn(python, ['-m', 'allchat', 'relay'], {
     cwd: PROJECT_ROOT,
     env: {
       ...process.env,
-      PORT: String(port),
+      PORT: String(relayPort),
       HOST: '127.0.0.1',
       DATA_DIR: dataDir,
       ALLCHAT_DISABLE_AUTODETECT: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  serverProc.stdout.on('data', (chunk) => (logs += chunk.toString()));
-  serverProc.stderr.on('data', (chunk) => (logs += chunk.toString()));
+  relayProc.stdout.on('data', (chunk) => (logs += chunk.toString()));
+  relayProc.stderr.on('data', (chunk) => (logs += chunk.toString()));
+
+  let clientProc = null;
+  const startClient = () => {
+    clientProc = spawn(
+      python,
+      ['-m', 'allchat', 'client', '--relay', relayBase, '--port', String(clientPort), '--host', '127.0.0.1'],
+      { cwd: PROJECT_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    clientProc.stdout.on('data', (chunk) => (logs += chunk.toString()));
+    clientProc.stderr.on('data', (chunk) => (logs += chunk.toString()));
+  };
 
   const failures = [];
   const check = (condition, message) => {
@@ -99,6 +112,8 @@ async function main() {
   };
 
   try {
+    await waitForHealth(relayBase);
+    startClient();
     await waitForHealth(base);
     const page = await browser.newPage();
     await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
@@ -277,11 +292,14 @@ async function main() {
     console.error(logs.slice(-2000));
   } finally {
     await browser.close();
-    serverProc.kill('SIGTERM');
-    await Promise.race([
-      new Promise((resolve) => serverProc.once('exit', resolve)),
-      sleep(2_000).then(() => serverProc.kill('SIGKILL')),
-    ]);
+    for (const proc of [clientProc, relayProc]) {
+      if (!proc || proc.exitCode !== null) continue;
+      proc.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolve) => proc.once('exit', resolve)),
+        sleep(2_000).then(() => proc.kill('SIGKILL')),
+      ]);
+    }
     await rm(dataDir, { recursive: true, force: true });
   }
 

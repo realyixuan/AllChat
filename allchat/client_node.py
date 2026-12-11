@@ -28,6 +28,21 @@ from .config import DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen
 
 log = logging.getLogger("allchat.client")
 
+def ws_header_kwargs(headers: dict | None) -> dict:
+    """Name the handshake-headers argument the installed `websockets` expects.
+
+    websockets >= 14 renamed ``extra_headers`` to ``additional_headers``; Debian
+    ships 10.x, so both spellings have to work.
+    """
+    if not headers:
+        return {}
+    try:
+        major = int(websockets.__version__.split(".")[0])
+    except (AttributeError, ValueError):
+        major = 0
+    return {"additional_headers": headers} if major >= 14 else {"extra_headers": headers}
+
+
 HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -40,7 +55,10 @@ HOP_BY_HOP = {
 }
 
 
-def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT) -> FastAPI:
+CLIENT_TOKEN_HEADER = "x-allchat-client"
+
+
+def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT, client_token: str = "") -> FastAPI:
     relay_url = urllib.parse.urlsplit(relay)
     if relay_url.scheme not in ("http", "https"):
         raise SystemExit(f"relay URL must be http(s)://, got {relay_url.scheme}")
@@ -76,6 +94,8 @@ def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT) -> FastAPI:
         headers = {
             key: value for key, value in request.headers.items() if key.lower() not in HOP_BY_HOP
         }
+        if client_token:
+            headers[CLIENT_TOKEN_HEADER] = client_token
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 upstream = await client.request(request.method, target, content=body, headers=headers)
@@ -101,7 +121,10 @@ def create_app(*, relay: str, port: int = DEFAULT_CLIENT_PORT) -> FastAPI:
     async def ws_bridge(ws: WebSocket) -> None:
         await ws.accept()
         try:
-            async with websockets.connect(relay_ws, open_timeout=10, max_size=None) as upstream:
+            headers = {CLIENT_TOKEN_HEADER: client_token} if client_token else None
+            async with websockets.connect(
+                relay_ws, open_timeout=10, max_size=None, **ws_header_kwargs(headers)
+            ) as upstream:
 
                 async def client_to_relay() -> None:
                     while True:
@@ -150,16 +173,21 @@ def main() -> None:
     parser.add_argument("--relay", default=os.environ.get("ALLCHAT_RELAY") or os.environ.get("RELAY_URL") or "http://127.0.0.1:8899")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT") or DEFAULT_CLIENT_PORT))
     parser.add_argument("--host", default=os.environ.get("HOST") or "0.0.0.0")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("ALLCHAT_CLIENT_TOKEN") or "",
+        help="shared token presented to the relay (ALLCHAT_CLIENT_TOKEN)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="[allchat-client] %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     log.info("client node %s listening on %s:%s", VERSION, args.host, args.port)
-    log.info("  relay %s", args.relay)
+    log.info("  relay %s%s", args.relay, "  (token set)" if args.token else "")
     for address in listen_hosts():
         log.info("  http://%s:%s", address, args.port)
     uvicorn.run(
-        create_app(relay=args.relay, port=args.port),
+        create_app(relay=args.relay, port=args.port, client_token=args.token),
         host=args.host,
         port=args.port,
         log_level="warning",

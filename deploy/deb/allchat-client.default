@@ -1,0 +1,12 @@
+# AllChat client node configuration (read by allchat-client.service)
+
+# Address of the relay this node proxies.
+ALLCHAT_RELAY=http://127.0.0.1:8899
+
+# Interface and port the web UI is served on. This is the address people open.
+HOST=0.0.0.0
+PORT=8900
+
+# Must match ALLCHAT_CLIENT_TOKEN in /etc/default/allchat-server when the relay
+# requires one.
+ALLCHAT_CLIENT_TOKEN=

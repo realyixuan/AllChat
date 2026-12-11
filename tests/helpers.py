@@ -47,11 +47,20 @@ def _maybe_json(raw: str):
         return raw
 
 
-def http_json(url: str, *, method: str = "GET", body: dict | None = None, timeout: float = 10.0):
+def http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    timeout: float = 10.0,
+    headers: dict | None = None,
+):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         request.add_header("content-type", "application/json")
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", "replace")
@@ -109,7 +118,7 @@ class Process:
         self.stop()
 
 
-def start_relay(*, port: int, data_dir: pathlib.Path) -> Process:
+def start_relay(*, port: int, data_dir: pathlib.Path, env: dict | None = None) -> Process:
     return Process(
         [PYTHON, "-m", "allchat", "relay"],
         env={
@@ -117,17 +126,21 @@ def start_relay(*, port: int, data_dir: pathlib.Path) -> Process:
             "HOST": "127.0.0.1",
             "DATA_DIR": str(data_dir),
             "ALLCHAT_DISABLE_AUTODETECT": "1",
+            **(env or {}),
         },
         cwd=PROJECT_ROOT,
     )
 
 
-def start_client(*, port: int, relay: str) -> Process:
-    return Process(
-        [PYTHON, "-m", "allchat", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"],
-        cwd=PROJECT_ROOT,
+def start_client(*, port: int, relay: str, token: str | None = None) -> Process:
+    argv = [PYTHON, "-m", "allchat", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"]
+    if token:
+        argv += ["--token", token]
+    return Process(argv, cwd=PROJECT_ROOT)
+
+
+def wait_health(base: str, headers: dict | None = None) -> None:
+    wait_for(
+        lambda: http_json(f"{base}/api/health", headers=headers)[1].get("ok"),
+        label=f"relay health at {base}",
     )
-
-
-def wait_health(base: str) -> None:
-    wait_for(lambda: http_json(f"{base}/api/health")[1].get("ok"), label=f"relay health at {base}")

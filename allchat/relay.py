@@ -1,8 +1,12 @@
 """The AllChat relay: message switching, routing, tools and persistence.
 
 Every behaviour here mirrors the documented wire contract in ``PROJECT.md``:
-the same REST paths, status codes, JSON shapes and WebSocket events. The web UI
-is served from this app too, which keeps single-process mode working.
+the same REST paths, status codes, JSON shapes and WebSocket events.
+
+This process is infrastructure, not an end-user surface: it deliberately serves
+no web UI. A browser must reach a client node, which proxies here. When
+``ALLCHAT_CLIENT_TOKEN`` is set, every API and WebSocket request must carry it,
+so a stray browser (or anything else) cannot talk to the relay directly.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 
 from .config import (
     DATA_DIR,
@@ -26,7 +30,6 @@ from .config import (
     MAX_TEXT,
     PROJECT_ROOT,
     VERSION,
-    WEB_ROOT,
     listen_hosts,
 )
 from .opencode import (
@@ -121,17 +124,23 @@ async def _read_json(request: Request) -> dict:
     return data
 
 
+CLIENT_TOKEN_HEADER = "x-allchat-client"
+
+
 def create_app(
     *,
     data_dir: pathlib.Path | None = None,
     project_root: pathlib.Path | None = None,
     seed: bool = True,
     autodetect: bool | None = None,
+    client_token: str | None = None,
 ) -> FastAPI:
     data_dir = pathlib.Path(data_dir or DATA_DIR)
     project_root = pathlib.Path(project_root or PROJECT_ROOT)
     if autodetect is None:
         autodetect = not os.environ.get("ALLCHAT_DISABLE_AUTODETECT")
+    if client_token is None:
+        client_token = os.environ.get("ALLCHAT_CLIENT_TOKEN") or ""
 
     hub = Hub()
     started_at = time.monotonic()
@@ -189,6 +198,24 @@ def create_app(
             status_code=error.status,
             content={"error": {"status": error.status, "message": error.message, "tag": error.tag, **error.extra}},
         )
+
+    if client_token:
+
+        @app.middleware("http")
+        async def require_client_token(request: Request, call_next):
+            path = request.url.path
+            if (path == "/api" or path.startswith("/api/")) and request.headers.get(CLIENT_TOKEN_HEADER) != client_token:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "status": 401,
+                            "message": "This relay only accepts requests from AllChat client nodes.",
+                            "tag": "client-token",
+                        }
+                    },
+                )
+            return await call_next(request)
 
     @app.exception_handler(Exception)
     async def unhandled_handler(_request: Request, error: Exception) -> JSONResponse:
@@ -905,6 +932,9 @@ def create_app(
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
         store = ws.app.state.store
+        if client_token and ws.headers.get(CLIENT_TOKEN_HEADER) != client_token:
+            await ws.close(code=1008, reason="client token required")
+            return
         await ws.accept()
         hub.add(ws)
         try:
@@ -942,25 +972,27 @@ def create_app(
                     )
 
     # ------------------------------------------------------------------
-    # Static web UI + SPA fallback
+    # No web UI here — this relay is not an end-user surface
     # ------------------------------------------------------------------
+    RELAY_ONLY = (
+        "This is the AllChat relay. It only switches messages between client nodes "
+        "and serves no web UI. Open the chat through a client node "
+        "(python -m allchat client) instead."
+    )
+
     @app.get("/{full_path:path}")
-    async def serve_web(full_path: str):
-        if full_path.startswith("api/") or full_path == "api":
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": {
-                        "status": 404,
-                        "message": f"Unknown API route: GET /{full_path}",
-                        "tag": None,
-                    }
-                },
-            )
-        candidate = (WEB_ROOT / full_path).resolve()
-        if full_path and str(candidate).startswith(str(WEB_ROOT.resolve())) and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(WEB_ROOT / "index.html")
+    async def relay_only(full_path: str):
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "status": 404,
+                    "message": f"Unknown API route: GET /{full_path}",
+                    "tag": "relay-only",
+                    "hint": RELAY_ONLY,
+                }
+            },
+        )
 
     return app
 
@@ -973,7 +1005,12 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[allchat] %(message)s")
     log.info("relay %s listening on %s:%s", VERSION, host, port)
     for address in listen_hosts():
-        log.info("  http://%s:%s", address, port)
+        log.info("  %s:%s  (client nodes connect here)", address, port)
+    log.info("  serves no web UI — browsers connect through a client node")
+    if os.environ.get("ALLCHAT_CLIENT_TOKEN"):
+        log.info("  client token required")
+    else:
+        log.info("  no client token set: restrict this port at the firewall")
     uvicorn.run(create_app(), host=host, port=port, log_level="warning")
 
 

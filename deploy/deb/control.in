@@ -1,0 +1,18 @@
+Package: allchat
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Depends: python3 (>= 3.10), python3-fastapi (>= 0.95), python3-uvicorn (>= 0.27), python3-httpx (>= 0.24), python3-websockets (>= 10), adduser, init-system-helpers
+Installed-Size: @SIZE@
+Maintainer: AllChat contributors <noreply@example.com>
+Homepage: https://github.com/realyixuan/AllChat
+Description: agent-oriented team chat with OpenCode agents and tool bots
+ AllChat is a WeChat-style chat for mixed teams of people, their personal
+ OpenCode agents and scriptable tool bots.
+ .
+ It installs two systemd services: allchat-server (a message-switching relay
+ that owns state and serves no web UI) and allchat-client (a per-host node that
+ serves the web UI and proxies the relay). Users open the client node port.
+ .
+ Configuration lives in /etc/default/allchat-server and /etc/default/allchat-client.

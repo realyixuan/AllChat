@@ -1,0 +1,14 @@
+# AllChat relay configuration (read by /etc/systemd/system/allchat-server.service)
+
+# Interface and port the relay listens on.
+HOST=0.0.0.0
+PORT=8899
+
+# Where chat state is persisted.
+DATA_DIR=/var/lib/allchat
+
+# Shared secret the relay requires from client nodes.
+# STRONGLY RECOMMENDED whenever the relay port is reachable beyond hosts you
+# trust: without it anyone on the network can talk to the API.
+# Set the same value in /etc/default/allchat-client on every client host.
+ALLCHAT_CLIENT_TOKEN=

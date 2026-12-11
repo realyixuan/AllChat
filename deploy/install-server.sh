@@ -21,6 +21,9 @@ main() {
   DATA_DIR="${DATA_DIR:-/var/lib/allchat}"
   EXEC_START="${PREFIX}/.venv/bin/python -m allchat relay"
   EXTRA_ENV=("DATA_DIR=${DATA_DIR}")
+  if [[ -n "$CLIENT_TOKEN" ]]; then
+    EXTRA_ENV+=("ALLCHAT_CLIENT_TOKEN=${CLIENT_TOKEN}")
+  fi
 
   require_root
   require_python

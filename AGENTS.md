@@ -39,18 +39,21 @@ description matches the code.
    reintroduce a Node server. Node is only test tooling for the browser smoke test.
 6. **The client node is stateless.** `allchat/client_node.py` serves `web/` and proxies;
    never cache or replicate chat state there.
-7. **No build step.** The web client is plain ES modules; vendor browser libraries under
+7. **The relay serves no UI.** `allchat/relay.py` must never expose `web/` assets; it is
+   infrastructure. Browsers reach chat only through a client node. Keep it that way when
+   adding endpoints, and keep `ALLCHAT_CLIENT_TOKEN` enforcement working.
+8. **No build step.** The web client is plain ES modules; vendor browser libraries under
    `web/vendor/`. `npm run setup && npm start` must always be enough.
-8. **Bind `0.0.0.0`.** Never default a role to loopback. Print LAN URLs on boot.
-9. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
+9. **Bind `0.0.0.0`.** Never default a role to loopback. Print LAN URLs on boot.
+10. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
    truncation. Sanitise Markdown with DOMPurify. Never render raw HTML from users.
-10. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
+11. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
    included in participant API responses. Do not commit `data/` or `.env` files.
 
 ## File map
 
 ```text
-allchat/relay.py        FastAPI relay: REST, WebSocket hub, routing, agent calls
+allchat/relay.py        FastAPI relay: REST, WebSocket hub, routing, agent calls (no UI)
 allchat/client_node.py  FastAPI client node: static UI + API/WS proxy
 allchat/store.py        JSON persistence (atomic, 0600) + debounce
 allchat/seed.py         Demo team, rooms, tools, history
@@ -66,7 +69,11 @@ web/js/*.js             api, state, render, markdown, agent runtime, app
 web/vendor/             marked + DOMPurify
 tools/*.py              Demo tool scripts (redis, ops, ci)
 tests/*.py              unittest: router, tools, relay, client node, installers
-deploy/install-*.sh     systemd installers (venv + unit)
+deploy/install-*.sh     systemd installers (venv + unit, --token)
+deploy/dev.sh           run relay + client together for local work
+deploy/package.sh       build the source tarball and the .deb
+deploy/deb/             unit/default/postinst files used by the package
+.github/workflows/      release workflow: test, package, smoke-test, publish
 ```
 
 ## Conventions
@@ -84,7 +91,9 @@ deploy/install-*.sh     systemd installers (venv + unit)
 ```bash
 npm run setup       # create .venv and install requirements (once)
 npm test            # python -m unittest discover -s tests -v
-npm run test:ui     # headless Chromium smoke (needs Node + puppeteer-core)
+npm run test:ui     # headless Chromium smoke (relay + client; needs Node + puppeteer-core)
+npm run dev         # local relay + client, open the client port
+./deploy/package.sh # artifacts for a release (CI does this on tags)
 ```
 
 Add a test for every routing rule, parser edge case, or executor change. Run the UI smoke

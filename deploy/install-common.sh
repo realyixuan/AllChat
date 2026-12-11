@@ -17,6 +17,7 @@ PREFIX="${PREFIX:-/opt/allchat}"
 SERVICE_USER="${SERVICE_USER:-allchat}"
 PORT="${PORT:-}"
 RELAY_URL="${RELAY_URL:-}"
+CLIENT_TOKEN="${CLIENT_TOKEN:-}"
 DRY_RUN=0
 UNINSTALL=0
 PURGE=0
@@ -39,6 +40,7 @@ usage_common() {
   --user NAME      Service account (default allchat)
   --port N         Listen port
   --relay URL      Relay base URL (client only)
+  --token SECRET   Shared client token (relay: require it, client: present it)
   --dry-run        Print the systemd unit and exit without touching the system
   --uninstall      Stop and remove the service and its unit file
   --purge          With --uninstall, also delete the install root and data
@@ -57,6 +59,8 @@ parse_common_args() {
       --port=*) PORT="${1#*=}"; shift ;;
       --relay) RELAY_URL="${2:?--relay needs a value}"; shift 2 ;;
       --relay=*) RELAY_URL="${1#*=}"; shift ;;
+      --token) CLIENT_TOKEN="${2:?--token needs a value}"; shift 2 ;;
+      --token=*) CLIENT_TOKEN="${1#*=}"; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --uninstall) UNINSTALL=1; shift ;;
       --purge) PURGE=1; shift ;;

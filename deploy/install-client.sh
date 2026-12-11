@@ -21,6 +21,9 @@ main() {
   RELAY_URL="${RELAY_URL:-${ALLCHAT_RELAY:-http://127.0.0.1:8899}}"
   EXEC_START="${PREFIX}/.venv/bin/python -m allchat client"
   EXTRA_ENV=("ALLCHAT_RELAY=${RELAY_URL}")
+  if [[ -n "$CLIENT_TOKEN" ]]; then
+    EXTRA_ENV+=("ALLCHAT_CLIENT_TOKEN=${CLIENT_TOKEN}")
+  fi
 
   require_root
   require_python

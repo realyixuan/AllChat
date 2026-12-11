@@ -9,10 +9,12 @@ the output. Agents can call tools too, receive the result, and finish the answer
 
 ```bash
 npm run setup        # python3 -m venv .venv && pip install -r requirements.txt
-npm start
-# → http://0.0.0.0:8899
-# → LAN http://192.168.31.144:8899
+npm run dev          # relay :8899 + client :8900
+# → open http://0.0.0.0:8900  (LAN http://192.168.31.144:8900)
 ```
+
+The relay switches messages and serves **no UI**. Every host runs a client node
+that serves the web app and proxies the relay — so that is the address you open.
 
 Tools are users: open the **Contacts** tab in the sidebar to see people and
 tools in one side list, then edit or test them there.
@@ -30,22 +32,26 @@ its own network.
 
 ```bash
 # relay host
-PORT=8899 npm run start:relay
+PORT=8899 ALLCHAT_CLIENT_TOKEN=<secret> npm run start:relay
 
 # user host — open this in the browser
-npm run start:client -- --relay http://<relay-host>:8899 --port 8900
+npm run start:client -- --relay http://<relay-host>:8899 --port 8900 --token <secret>
 # → http://0.0.0.0:8900
 ```
 
 Install either role as a systemd service:
 
 ```bash
-sudo ./deploy/install-server.sh --port 8899
-sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900
+sudo ./deploy/install-server.sh --port 8899 --token <secret>
+sudo ./deploy/install-client.sh --relay http://<relay-host>:8899 --port 8900 --token <secret>
 ```
+
+With a token set, the relay rejects any API or WebSocket request that does not
+come from a client node, so opening `:8899` in a browser does nothing.
 
 Full procedures, firewall and troubleshooting: [`DEPLOY.md`](./DEPLOY.md).
 
+- Packages: `./deploy/package.sh` → tarball + `.deb`; tags publish via GitHub Actions
 - Full specification: [`PROJECT.md`](./PROJECT.md)
 - Contributor / agent rules: [`AGENTS.md`](./AGENTS.md)
 - Tests: `npm test` (Python `unittest`) · `npm run test:ui` (Node + Chromium)
