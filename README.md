@@ -52,6 +52,7 @@ come from a client node, so opening `:8899` in a browser does nothing.
 Full procedures, firewall and troubleshooting: [`DEPLOY.md`](./DEPLOY.md).
 
 - Packages: `./deploy/package.sh` → tarball + `.deb`; tags publish via GitHub Actions
+- Source layout: `server/` (relay), `client/` (node), `shared/` (common)
 - Full specification: [`PROJECT.md`](./PROJECT.md)
 - Contributor / agent rules: [`AGENTS.md`](./AGENTS.md)
 - Tests: `npm test` (Python `unittest`) · `npm run test:ui` (Node + Chromium)

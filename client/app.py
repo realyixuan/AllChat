@@ -24,7 +24,7 @@ import websockets
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from .config import DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
+from shared.config import DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
 
 log = logging.getLogger("allchat.client")
 

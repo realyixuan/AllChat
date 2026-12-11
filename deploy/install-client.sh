@@ -19,7 +19,7 @@ main() {
   parse_common_args "$@"
 
   RELAY_URL="${RELAY_URL:-${ALLCHAT_RELAY:-http://127.0.0.1:8899}}"
-  EXEC_START="${PREFIX}/.venv/bin/python -m allchat client"
+  EXEC_START="${PREFIX}/.venv/bin/python -m client"
   EXTRA_ENV=("ALLCHAT_RELAY=${RELAY_URL}")
   if [[ -n "$CLIENT_TOKEN" ]]; then
     EXTRA_ENV+=("ALLCHAT_CLIENT_TOKEN=${CLIENT_TOKEN}")
@@ -43,7 +43,7 @@ main() {
   copy_project "$SOURCE_DIR"
   install_dependencies
 
-  EXEC_START="${PREFIX}/.venv/bin/python -m allchat client"
+  EXEC_START="${PREFIX}/.venv/bin/python -m client"
   write_unit
   enable_service
   show_status

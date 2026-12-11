@@ -84,11 +84,15 @@ mkdir -p "$APP" "$STAGE/DEBIAN" "$STAGE/lib/systemd/system" "$STAGE/etc/default"
          "$STAGE/usr/bin" "$STAGE/usr/share/doc/allchat" "$STAGE/var/lib/allchat"
 
 step "Staging files"
-for item in allchat web tools requirements.txt DEPLOY.md README.md PROJECT.md LICENSE; do
+for item in server client shared web tools requirements.txt DEPLOY.md README.md PROJECT.md LICENSE; do
   cp -a "$ROOT/$item" "$APP/"
 done
 find "$APP" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$APP" -name '*.pyc' -delete
+
+# The artifact must report the version it was built as, even if the source tree
+# has not been bumped yet (CI builds straight from a tag).
+sed -i "s/^__version__ = .*/__version__ = \"$VERSION\"/" "$APP/shared/__init__.py"
 
 install -m 0644 "$ROOT/deploy/deb/allchat-server.service" "$STAGE/lib/systemd/system/"
 install -m 0644 "$ROOT/deploy/deb/allchat-client.service" "$STAGE/lib/systemd/system/"
@@ -98,12 +102,12 @@ install -m 0644 "$ROOT/deploy/deb/allchat-client.default" "$STAGE/etc/default/al
 cat > "$STAGE/usr/bin/allchat-server" <<'EOF'
 #!/bin/sh
 export PYTHONPATH=/opt/allchat
-exec /usr/bin/python3 -m allchat relay "$@"
+exec /usr/bin/python3 -m server "$@"
 EOF
 cat > "$STAGE/usr/bin/allchat-client" <<'EOF'
 #!/bin/sh
 export PYTHONPATH=/opt/allchat
-exec /usr/bin/python3 -m allchat client "$@"
+exec /usr/bin/python3 -m client "$@"
 EOF
 chmod 0755 "$STAGE/usr/bin/allchat-server" "$STAGE/usr/bin/allchat-client"
 

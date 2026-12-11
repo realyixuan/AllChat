@@ -14,9 +14,9 @@ import pathlib
 import re
 from typing import Any
 
-from .config import MAX_MESSAGES_PER_ROOM
-from .seed import create_seed
-from .util import now_ms
+from shared.config import MAX_MESSAGES_PER_ROOM
+from server.seed import create_seed
+from shared.util import now_ms
 
 
 class Store:

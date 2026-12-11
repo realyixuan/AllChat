@@ -143,7 +143,7 @@ Environment=ALLCHAT_RELAY=http://chat.lan:8899
 Environment=PORT=8900
 Environment=HOST=0.0.0.0
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/allchat/.venv/bin/python -m allchat client
+ExecStart=/opt/allchat/.venv/bin/python -m client
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
@@ -220,8 +220,8 @@ npm run dev       # relay :8899 + client :8900; open :8900
 `ALLCHAT_CLIENT_TOKEN`. Or run the roles by hand:
 
 ```bash
-.venv/bin/python -m allchat relay    # terminal 1
-.venv/bin/python -m allchat client --relay http://127.0.0.1:8899 --port 8900  # terminal 2
+.venv/bin/python -m server    # terminal 1
+.venv/bin/python -m client --relay http://127.0.0.1:8899 --port 8900  # terminal 2
 ```
 
 ---
@@ -307,7 +307,7 @@ curl -s http://127.0.0.1:8900/__client
 ```text
 /opt/allchat/                         installed tree
   allchat/relay.py                    relay entry (python -m allchat relay), no UI
-  allchat/client_node.py              client node entry (python -m allchat client)
+  allchat/client_node.py              client node entry (python -m client)
   allchat/…                           router, store, tools, OpenCode client
   web/                                web UI assets
   tools/*.py                          tool scripts

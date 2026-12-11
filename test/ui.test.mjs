@@ -77,7 +77,7 @@ async function main() {
   const python = existsSync(path.join(PROJECT_ROOT, '.venv', 'bin', 'python'))
     ? path.join(PROJECT_ROOT, '.venv', 'bin', 'python')
     : 'python3';
-  const relayProc = spawn(python, ['-m', 'allchat', 'relay'], {
+  const relayProc = spawn(python, ['-m', 'server'], {
     cwd: PROJECT_ROOT,
     env: {
       ...process.env,
@@ -95,7 +95,7 @@ async function main() {
   const startClient = () => {
     clientProc = spawn(
       python,
-      ['-m', 'allchat', 'client', '--relay', relayBase, '--port', String(clientPort), '--host', '127.0.0.1'],
+      ['-m', 'client', '--relay', relayBase, '--port', String(clientPort), '--host', '127.0.0.1'],
       { cwd: PROJECT_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     clientProc.stdout.on('data', (chunk) => (logs += chunk.toString()));

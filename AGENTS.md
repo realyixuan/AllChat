@@ -30,16 +30,16 @@ description matches the code.
    this contract unless the roadmap item for a server-side runtime is implemented (then
    update `PROJECT.md`).
 3. **Routing is server-authoritative.** Mention parsing, `depth`, `chainId`, and
-   `responders` are computed in `allchat/router.py`. Never trust client-supplied depth or
+   `responders` are computed in `server/router.py`. Never trust client-supplied depth or
    responder lists.
 4. **Tools are participants.** Keep the same membership/mention/message model; only the
    executor differs. Tool commands are configured templates executed in
-   `allchat/tools.py`.
+   `server/tools.py`.
 5. **Python owns the runtime.** Relay and client node are FastAPI/uvicorn apps; do not
    reintroduce a Node server. Node is only test tooling for the browser smoke test.
-6. **The client node is stateless.** `allchat/client_node.py` serves `web/` and proxies;
+6. **The client node is stateless.** `client/app.py` serves `web/` and proxies;
    never cache or replicate chat state there.
-7. **The relay serves no UI.** `allchat/relay.py` must never expose `web/` assets; it is
+7. **The relay serves no UI.** `server/app.py` must never expose `web/` assets; it is
    infrastructure. Browsers reach chat only through a client node. Keep it that way when
    adding endpoints, and keep `ALLCHAT_CLIENT_TOKEN` enforcement working.
 8. **No build step.** The web client is plain ES modules; vendor browser libraries under
@@ -53,16 +53,20 @@ description matches the code.
 ## File map
 
 ```text
-allchat/relay.py        FastAPI relay: REST, WebSocket hub, routing, agent calls (no UI)
-allchat/client_node.py  FastAPI client node: static UI + API/WS proxy
-allchat/store.py        JSON persistence (atomic, 0600) + debounce
-allchat/seed.py         Demo team, rooms, tools, history
-allchat/router.py       Mention parsing + trigger/loop policy
-allchat/tools.py        Execute tool scripts safely, truncate, timeout
-allchat/opencode.py     OpenCode V2 client, session map, polling, prompt contract
-allchat/util.py         ids, sanitisation, shell quote, SSRF guard
-allchat/config.py       paths, limits, LAN address discovery
-allchat/__main__.py     `python -m allchat relay|client`
+server/                 RELAY role (`python -m server`)
+server/app.py           FastAPI app: REST, WebSocket hub, routing, agent calls (no UI)
+server/store.py         JSON persistence (atomic, 0600) + debounce
+server/seed.py          Demo team, rooms, tools, history
+server/router.py        Mention parsing + trigger/loop policy
+server/tools.py         Execute tool scripts safely, truncate, timeout
+server/opencode.py      OpenCode V2 client, session map, polling, prompt contract
+
+client/                 CLIENT role (`python -m client`)
+client/app.py           FastAPI app: serves web/ and proxies a relay (stateless)
+
+shared/                 code both roles import
+shared/config.py        paths, limits, LAN address discovery
+shared/util.py          ids, sanitisation, shell quote, SSRF guard
 web/index.html          Shell markup
 web/css/styles.css      WeChat-like theme
 web/js/*.js             api, state, render, markdown, agent runtime, app

@@ -1,6 +1,6 @@
 {
   "name": "allchat",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Agent-oriented team chat: a Python message-switching relay, per-host client nodes that serve the web UI, and tool bots.",
   "scripts": {

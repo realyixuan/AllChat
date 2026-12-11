@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import unittest
 
-from allchat.config import MAX_TOOL_OUTPUT
-from allchat.tools import format_tool_output, run_tool_script
-from allchat.util import shell_quote, truncate
+from shared.config import MAX_TOOL_OUTPUT
+from server.tools import format_tool_output, run_tool_script
+from shared.util import shell_quote, truncate
 
 
 def tool_user(command: str, *, timeout_ms: int | None = None) -> dict:

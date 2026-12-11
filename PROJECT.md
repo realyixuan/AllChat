@@ -36,7 +36,7 @@ serves no web UI at all — it is infrastructure, not an end-user surface.
       │ POST /api/agent/invoke                   ▼
       │                                 ┌──────────────────┐
       │                                 │  Relay           │
-      │                                 │  allchat/relay   │
+      │                                 │  server/         │
       │                                 │  routing + store │
       │                                 └────────┬─────────┘
       ▼                                          │ tool exec
@@ -245,8 +245,8 @@ Safety rules:
 | Component | Responsibility | Tech |
 |-----------|----------------|------|
 | **Web client** (`web/`) | WeChat-like UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
-| **Relay server** (`allchat/relay.py`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. **Serves no web UI** | Python ≥ 3.10, FastAPI, uvicorn |
-| **Client node** (`allchat/client_node.py`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
+| **Relay server** (`server/`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. **Serves no web UI** | Python ≥ 3.10, FastAPI, uvicorn |
+| **Client node** (`client/`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
 | **Installers** (`deploy/`) | Install relay or client node as a systemd service, with `--dry-run`, `--uninstall`, `--purge` | Bash |
 | **OpenCode** | LLM agent sessions, tools, model access | External HTTP service (V2 API) |
 | **Tool scripts** (`tools/*.py`) | Redis queries, host operations, mock CI | Python scripts reading `ALLCHAT_*` env |
@@ -265,7 +265,7 @@ Safety rules:
 - **Tools are users.** Tool participants share the same membership, mention and
   message model; only their executor differs.
 - **JSON store.** Simple, inspectable, zero native dependencies, good enough for a
-  team room. The store interface is isolated in `allchat/store.py` for a future
+  team room. The store interface is isolated in `server/store.py` for a future
   SQLite swap.
 
 ### 5.3 Agent runtime protocol
@@ -350,7 +350,7 @@ task.
 
 ### 5.6 Client node (split deployment)
 
-`allchat/client_node.py` is the per-host edge. It exists so a person's browser never has to
+`client/app.py` is the per-host edge. It exists so a person's browser never has to
 reach the relay directly, which matters when the relay is on another machine, another
 subnet, or behind a firewall.
 
@@ -521,7 +521,9 @@ AllChat v1 is a **trusted-LAN demo**, not an internet-facing product.
 
 ## 11. Running
 
-Both roles are always required; the relay serves no UI.
+Both roles are always required; the relay serves no UI. They live in separate
+top-level packages, `server/` (`python -m server`) and `client/` (`python -m client`),
+with a small `shared/` module both import.
 
 ```bash
 npm run setup        # python3 -m venv .venv && pip install -r requirements.txt
@@ -610,6 +612,7 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.9 | 2026-12-12 | Split the Python code into role-shaped top-level packages: `server/` (relay app, store, seed, router, tools, OpenCode client), `client/` (client node) and `shared/` (config, util, version). Entry points are now `python -m server` and `python -m client`; installers, systemd units, the `.deb`, its wrappers, `deploy/dev.sh` and the smoke tests follow. The package stamps the tag version into `shared/__init__.py`. Version 0.2.1. |
 | 1.8 | 2026-12-12 | Packaging and CI: `deploy/package.sh` builds a source tarball and a Debian package (systemd units, `/usr/bin` wrappers, `/etc/default` config, `postinst`/`prerm`/`postrm`, depends on distro Python packages). `.github/workflows/release.yml` runs tests, builds both artifacts, installs the `.deb` to smoke-test it, and publishes a GitHub release on every `v*` tag. Version 0.2.0. |
 | 1.7 | 2026-12-12 | The relay no longer serves the web UI (every non-API path returns `404` `relay-only`); it is now infrastructure only. Optional `ALLCHAT_CLIENT_TOKEN` makes the relay require `x-allchat-client` on API and WebSocket requests, which the client node presents, so a browser cannot talk to the relay directly. Removed single-process mode in favour of `npm run dev` (relay + client), added `--token` to both installers and `deploy/dev.sh`, and updated the UI smoke test to open the client node. Version 0.2.0. |
-| 1.6 | 2026-12-11 | Both roles rewritten in Python: FastAPI relay (`allchat/relay.py`) with the same REST/WS contract, and a FastAPI client node (`allchat/client_node.py`). Demo tools ported to Python. Installers now build a venv and start `python -m allchat`, systemd units updated, Node server and its `.mjs` tests removed, test suite replaced with `unittest` (router, tools, relay, client node, installers). Version 0.2.0. |
+| 1.6 | 2026-12-11 | Both roles rewritten in Python: FastAPI relay (`server/app.py`) with the same REST/WS contract, and a FastAPI client node (`allchat/client_node.py`). Demo tools ported to Python. Installers now build a venv and start `python -m allchat`, systemd units updated, Node server and its `.mjs` tests removed, test suite replaced with `unittest` (router, tools, relay, client node, installers). Version 0.2.0. |

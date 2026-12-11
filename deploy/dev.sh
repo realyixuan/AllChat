@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[dev] relay on :${RELAY_PORT} (no web UI)"
-PORT="$RELAY_PORT" HOST="$HOST" ALLCHAT_CLIENT_TOKEN="$TOKEN" "$PY" -m allchat relay &
+PORT="$RELAY_PORT" HOST="$HOST" ALLCHAT_CLIENT_TOKEN="$TOKEN" "$PY" -m server &
 relay_pid=$!
 
 for _ in $(seq 1 60); do
@@ -44,7 +44,7 @@ for _ in $(seq 1 60); do
 done
 
 echo "[dev] client on :${CLIENT_PORT} — open http://<this-host>:${CLIENT_PORT}"
-"$PY" -m allchat client \
+"$PY" -m client \
   --relay "http://127.0.0.1:${RELAY_PORT}" \
   --port "$CLIENT_PORT" \
   --host "$HOST" \

@@ -120,7 +120,7 @@ class Process:
 
 def start_relay(*, port: int, data_dir: pathlib.Path, env: dict | None = None) -> Process:
     return Process(
-        [PYTHON, "-m", "allchat", "relay"],
+        [PYTHON, "-m", "server"],
         env={
             "PORT": str(port),
             "HOST": "127.0.0.1",
@@ -133,7 +133,7 @@ def start_relay(*, port: int, data_dir: pathlib.Path, env: dict | None = None) -
 
 
 def start_client(*, port: int, relay: str, token: str | None = None) -> Process:
-    argv = [PYTHON, "-m", "allchat", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"]
+    argv = [PYTHON, "-m", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"]
     if token:
         argv += ["--token", token]
     return Process(argv, cwd=PROJECT_ROOT)

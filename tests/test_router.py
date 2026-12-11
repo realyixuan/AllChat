@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from allchat.router import extract_mentions, is_agent_eligible, is_addressed, plan_dispatch, strip_mentions
+from server.router import extract_mentions, is_agent_eligible, is_addressed, plan_dispatch, strip_mentions
 
 
 def human(user_id: str, handle: str, *, trigger: str = "mention", enabled: bool = True) -> dict:

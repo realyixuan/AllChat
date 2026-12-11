@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
-from .config import MAX_HOPS
+from shared.config import MAX_HOPS
 
 # Deliberately ASCII: JavaScript's ``\w`` is [A-Za-z0-9_], and the UI relies on
 # the same boundaries (for example, an email address is not a mention).

@@ -8,8 +8,8 @@ import signal
 import time
 from typing import Any
 
-from .config import DEFAULT_TOOL_TIMEOUT, MAX_TOOL_OUTPUT
-from .util import shell_quote, strip_ansi, truncate
+from shared.config import DEFAULT_TOOL_TIMEOUT, MAX_TOOL_OUTPUT
+from shared.util import shell_quote, strip_ansi, truncate
 
 TEMPLATE_VARS = ("command", "message", "room", "roomId", "from", "fromId")
 TEMPLATE_RE = __import__("re").compile(r"\{(command|message|room|roomId|from|fromId)\}")

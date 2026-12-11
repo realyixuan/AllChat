@@ -19,7 +19,7 @@ main() {
   parse_common_args "$@"
 
   DATA_DIR="${DATA_DIR:-/var/lib/allchat}"
-  EXEC_START="${PREFIX}/.venv/bin/python -m allchat relay"
+  EXEC_START="${PREFIX}/.venv/bin/python -m server"
   EXTRA_ENV=("DATA_DIR=${DATA_DIR}")
   if [[ -n "$CLIENT_TOKEN" ]]; then
     EXTRA_ENV+=("ALLCHAT_CLIENT_TOKEN=${CLIENT_TOKEN}")
@@ -46,7 +46,7 @@ main() {
   step "Preparing data directory ${DATA_DIR}"
   install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 
-  EXEC_START="${PREFIX}/.venv/bin/python -m allchat relay"
+  EXEC_START="${PREFIX}/.venv/bin/python -m server"
   write_unit
   enable_service
   show_status

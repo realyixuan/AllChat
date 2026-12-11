@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from .config import (
+from shared.config import (
     DATA_DIR,
     JOB_TTL_MS,
     MAX_HOPS,
@@ -32,7 +32,7 @@ from .config import (
     VERSION,
     listen_hosts,
 )
-from .opencode import (
+from server.opencode import (
     OpencodeClient,
     OpencodeError,
     build_agent_prompt,
@@ -40,10 +40,10 @@ from .opencode import (
     parse_model_ref,
     summarize_models,
 )
-from .router import extract_mentions, plan_dispatch, strip_mentions
-from .store import Store
-from .tools import format_tool_output, run_tool_script
-from .util import (
+from server.router import extract_mentions, plan_dispatch, strip_mentions
+from server.store import Store
+from server.tools import format_tool_output, run_tool_script
+from shared.util import (
     ApiError,
     as_string,
     is_safe_agent_url,
@@ -55,7 +55,7 @@ from .util import (
     truncate,
 )
 
-log = logging.getLogger("allchat.relay")
+log = logging.getLogger("allchat.server")
 
 AGENT_TRIGGERS = ("mention", "all", "off")
 
@@ -977,7 +977,7 @@ def create_app(
     RELAY_ONLY = (
         "This is the AllChat relay. It only switches messages between client nodes "
         "and serves no web UI. Open the chat through a client node "
-        "(python -m allchat client) instead."
+        "(python -m client) instead."
     )
 
     @app.get("/{full_path:path}")

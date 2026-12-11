@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .util import is_safe_agent_url, truncate
+from shared.util import is_safe_agent_url, truncate
 
 
 class OpencodeError(Exception):

@@ -10,7 +10,7 @@ import stat
 import tempfile
 import unittest
 
-from allchat.store import Store
+from server.store import Store
 
 
 class StoreTest(unittest.TestCase):
