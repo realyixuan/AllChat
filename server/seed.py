@@ -254,14 +254,9 @@ def create_seed(project_root: str, opencode: dict | None = None, tool_python: st
 
     demo_password = hash_password("allchat")
     for user in users:
-        user["teamCode"] = "demo"
         if user["kind"] == "human":
             user["passwordHash"] = demo_password
-    for room in rooms:
-        room["teamCode"] = "demo"
-    for bucket in messages.values():
-        for item in bucket:
-            item["teamCode"] = "demo"
+    rooms[0]["isGeneral"] = True
 
     return {
         "version": 1,

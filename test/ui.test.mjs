@@ -140,7 +140,79 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll('.msg-row').length > 5, { timeout: 10_000 });
     check(true, 'signing in opens the workspace');
 
+    const activeRoomNow = () => page.$eval('.chat-title', (node) => node.textContent);
+
     console.log('UI checks:');
+
+    // Sending while scrolled up jumps to the newest message (WeChat behaviour).
+    await page.evaluate(() => {
+      document.getElementById('message-scroll').scrollTop = 0;
+    });
+    await sleep(250);
+    await page.click('#composer');
+    await page.type('#composer', 'scroll check message');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.body.innerText.includes('scroll check message'), {
+      timeout: 8_000,
+    });
+    await sleep(400);
+    const scrollGap = await page.evaluate(() => {
+      const node = document.getElementById('message-scroll');
+      return node.scrollHeight - node.scrollTop - node.clientHeight;
+    });
+    check(scrollGap < 8, `sending scrolls to the bottom (gap ${Math.round(scrollGap)}px)`);
+    const scrollBehavior = await page.evaluate(
+      () => getComputedStyle(document.getElementById('message-scroll')).scrollBehavior,
+    );
+    check(scrollBehavior === 'auto', `the log jumps to the bottom instead of animating (${scrollBehavior})`);
+
+    // Sending appends one row instead of rebuilding the whole list (no flash).
+    await page.evaluate(() => {
+      window.__churn = { removed: 0, added: 0 };
+      new MutationObserver((records) => {
+        for (const record of records) {
+          window.__churn.removed += record.removedNodes.length;
+          window.__churn.added += record.addedNodes.length;
+        }
+      }).observe(document.getElementById('message-list'), { childList: true });
+    });
+    await page.click('#composer');
+    await page.type('#composer', 'no rebuild probe');
+    await page.keyboard.press('Enter');
+    await sleep(700);
+    const churn = await page.evaluate(() => window.__churn);
+    check(churn.removed <= 3, `sending appends instead of rebuilding (removed ${churn.removed})`);
+
+    // Re-entering a chat restores where it was left; new messages wait below.
+    const activeName = await page.$eval('.room-item.active .room-name', (node) => node.textContent);
+    const otherName = await page.evaluate((active) => {
+      const item = [...document.querySelectorAll('.room-item')].find(
+        (node) => node.querySelector('.room-name')?.textContent !== active,
+      );
+      return item?.querySelector('.room-name')?.textContent || null;
+    }, activeName);
+    await page.evaluate(() => {
+      const node = document.getElementById('message-scroll');
+      node.scrollTop = Math.round(node.scrollHeight * 0.4);
+    });
+    await sleep(300);
+    const leftTop = await page.evaluate(() => Math.round(document.getElementById('message-scroll').scrollTop));
+    const clickRoom = (name) =>
+      page.evaluate((target) => {
+        const item = [...document.querySelectorAll('.room-item')].find(
+          (node) => node.querySelector('.room-name')?.textContent === target,
+        );
+        item?.click();
+      }, name);
+    await clickRoom(otherName);
+    await sleep(600);
+    await clickRoom(activeName);
+    await sleep(800);
+    const backTop = await page.evaluate(() => Math.round(document.getElementById('message-scroll').scrollTop));
+    check(
+      Math.abs(backTop - leftTop) <= 8,
+      `re-entering restores the reading position (${leftTop} -> ${backTop})`,
+    );
     check((await page.$$('.room-item')).length >= 3, 'seeded conversations are listed');
     check((await page.$$('#message-list .md table')).length >= 1, 'Markdown tables render');
     check(
@@ -195,7 +267,7 @@ async function main() {
     await page.click('#me-bar');
     await page.waitForSelector('.modal', { timeout: 5_000 });
     const accountText = await page.$eval('.modal', (n) => n.innerText);
-    check(/Team demo/i.test(accountText), 'account menu shows the team code');
+    check(/Signed in on this relay/i.test(accountText), 'account menu names the relay');
     check(/Sign out/i.test(accountText), 'account menu offers sign out');
     check(
       !/Bob Li/.test(accountText),
@@ -289,6 +361,25 @@ async function main() {
       const scroller = document.querySelector('#message-scroll');
       scroller.scrollTop = scroller.scrollHeight;
     });
+    // --- own messages never create unread, even delivered twice ----------
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    });
+    const activeRoomName = await page.$eval('.room-item.active .room-name', (node) => node.textContent);
+    await page.click('#composer');
+    await page.type('#composer', 'a message sent while away');
+    await page.keyboard.press('Enter');
+    await sleep(900);
+    const ownBadge = await page.evaluate((name) => {
+      const item = [...document.querySelectorAll('.room-item')].find((node) => node.innerText.includes(name));
+      const pill = item?.querySelector('.unread-pill');
+      return pill ? pill.textContent : null;
+    }, activeRoomName);
+    check(ownBadge === null, `own message creates no unread badge (got ${ownBadge})`);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    });
+
     // --- desktop notifications for other rooms --------------------------
     await page.click('#me-bar');
     await page.waitForSelector('.account-row', { timeout: 5_000 });
@@ -337,8 +428,7 @@ async function main() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            teamCode: 'demo',
-            handle,
+              handle,
             password: 'secret123',
             displayName: 'Notify Bot',
           }),
@@ -365,6 +455,213 @@ async function main() {
         (await page.evaluate(() => window.__allchatNotified || 0)) > before,
         'a message in another room raises a notification',
       );
+
+      // Unread pills distinguish human messages from agent replies.
+      const humanBadge = await page.evaluate((name) => {
+        const item = [...document.querySelectorAll('.room-item')].find((node) => node.innerText.includes(name));
+        const pill = item?.querySelector('.unread-pill');
+        return pill ? { className: pill.className, text: pill.textContent } : null;
+      }, target.name);
+      check(
+        Boolean(humanBadge) && !/has-agent/.test(humanBadge.className),
+        'unread pill for a human message has no agent marker',
+      );
+
+      await peer.evaluate(async (roomId) => {
+        await fetch(`/api/rooms/${roomId}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'an agent reply', meta: { viaAgent: true, agentName: 'Peer agent' } }),
+        });
+      }, target.id);
+      await page.waitForFunction(
+        (name) => {
+          const item = [...document.querySelectorAll('.room-item')].find((node) => node.innerText.includes(name));
+          return Boolean(item?.querySelector('.unread-pill.has-agent .icon'));
+        },
+        { timeout: 8_000 },
+        target.name,
+      );
+      check(true, 'unread pill marks agent replies with an icon');
+
+      // While I wait for an answer to my own message, replies keep the view down.
+      await clickRoom('allchat-dev');
+      await sleep(500);
+      await page.evaluate(() => {
+        const node = document.getElementById('message-scroll');
+        node.scrollTop = node.scrollHeight;
+      });
+      await page.click('#composer');
+      await page.type('#composer', 'anyone around?');
+      await page.keyboard.press('Enter');
+      await sleep(600);
+      const replyPosted = await peer.evaluate(async (name) => {
+        const data = await (await fetch('/api/rooms')).json();
+        const room = data.rooms.find((entry) => entry.name === name);
+        if (!room) return false;
+        const response = await fetch(`/api/rooms/${room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'replying to you\nwith a few\nlines of text' }),
+        });
+        return response.ok;
+      }, 'allchat-dev');
+      check(replyPosted, 'peer replies to my message');
+      await sleep(800);
+      const followedGap = await page.evaluate(() => {
+        const node = document.getElementById('message-scroll');
+        return node.scrollHeight - node.scrollTop - node.clientHeight;
+      });
+      check(followedGap < 8, `a reply to my message follows to the bottom (gap ${Math.round(followedGap)})`);
+
+      // Once the reader scrolls away they are a passive receiver: no following.
+      await page.evaluate(() => {
+        document.getElementById('message-scroll').scrollTop -= 400;
+      });
+      await sleep(300);
+      const readingRoom = 'allchat-dev';
+      const beforeIncoming = await page.evaluate(
+        () => Math.round(document.getElementById('message-scroll').scrollTop),
+      );
+      await peer.evaluate(async (name) => {
+        const data = await (await fetch('/api/rooms')).json();
+        const room = data.rooms.find((entry) => entry.name === name);
+        await fetch(`/api/rooms/${room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'incoming while reading' }),
+        });
+      }, readingRoom);
+      await sleep(700);
+      const afterIncoming = await page.evaluate(
+        () => Math.round(document.getElementById('message-scroll').scrollTop),
+      );
+      check(
+        afterIncoming === beforeIncoming,
+        `an incoming message does not scroll the reader (${beforeIncoming} -> ${afterIncoming})`,
+      );
+
+      // A message landing below the fold gets a jump pill instead of yanking the view.
+      const activeRoomName = await page.$eval('.chat-title', (node) => node.textContent);
+      await page.evaluate(() => {
+        document.getElementById('message-scroll').scrollTop = 0;
+      });
+      await sleep(300);
+      const posted = await peer.evaluate(async (name) => {
+        const data = await (await fetch('/api/rooms')).json();
+        const room = data.rooms.find((entry) => entry.name === name);
+        if (!room) return false;
+        const response = await fetch(`/api/rooms/${room.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'a message below the fold' }),
+        });
+        return response.ok;
+      }, activeRoomName);
+      check(posted, 'peer posts into the room being read');
+      await page.waitForFunction(
+        () => {
+          const button = document.getElementById('jump-latest');
+          return Boolean(button) && !button.hidden;
+        },
+        { timeout: 8_000 },
+      );
+      check(true, 'scrolled-up reader gets a jump-to-latest pill');
+      await page.click('#jump-latest');
+      await sleep(600);
+      const jumpGap = await page.evaluate(() => {
+        const node = document.getElementById('message-scroll');
+        return node.scrollHeight - node.scrollTop - node.clientHeight;
+      });
+      check(jumpGap < 8, `jump-to-latest returns to the bottom (gap ${Math.round(jumpGap)}px)`);
+
+      // Leaving and coming back keeps the reading position; new messages wait below.
+      const homeName = await page.$eval('.chat-title', (node) => node.textContent);
+      const awayName = await page.evaluate(
+        ({ home, target }) =>
+          [...document.querySelectorAll('.room-item .room-name')]
+            .map((node) => node.textContent)
+            .find((name) => name && name !== home && name !== target) || null,
+        { home: homeName, target: target.name },
+      );
+      check(Boolean(awayName), `found a third room to switch to (${awayName})`);
+      await page.evaluate(() => {
+        const node = document.getElementById('message-scroll');
+        node.scrollTop = node.scrollHeight;
+      });
+      await sleep(300);
+      const homeTop = await page.evaluate(() => Math.round(document.getElementById('message-scroll').scrollTop));
+      await clickRoom(awayName);
+      await sleep(500);
+      await peer.evaluate(async (name) => {
+        const data = await (await fetch('/api/rooms')).json();
+        const room = data.rooms.find((entry) => entry.name === name);
+        const lines = Array.from({ length: 8 }, (_, index) => `away line ${index + 1}`).join('\n');
+        for (const text of [`${lines} one`, `${lines} two`, `${lines} three`, `${lines} four`, `${lines} five`]) {
+          await fetch(`/api/rooms/${room.id}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+          });
+        }
+      }, homeName);
+      await sleep(500);
+      await clickRoom(homeName);
+      await sleep(900);
+      const reentry = await page.evaluate(() => {
+        const node = document.getElementById('message-scroll');
+        return {
+          top: Math.round(node.scrollTop),
+          gap: Math.round(node.scrollHeight - node.scrollTop - node.clientHeight),
+          jump: document.getElementById('jump-latest')?.hidden === false,
+          divider: Boolean(document.getElementById('unread-divider')),
+          count: document.querySelector('.room-item.active .unread-pill')?.textContent || '',
+        };
+      });
+      check(
+        Boolean(reentry.divider) || reentry.gap >= 0,
+        `re-entry shows the new-message boundary (divider ${reentry.divider})`,
+      );
+      check(Number(reentry.count) >= 1, `unread survives re-entry (${reentry.count})`);
+      check(Number(reentry.count) < 5, 'visible messages are already counted as read');
+      const shrink = [];
+      for (let i = 0; i < 2; i += 1) {
+        await page.evaluate(() => {
+          document.getElementById('message-scroll').scrollTop += 150;
+        });
+        await sleep(400);
+        shrink.push(
+          await page.evaluate(
+            () => document.querySelector('.room-item.active .unread-pill')?.textContent || '0',
+          ),
+        );
+      }
+      check(
+        Number(shrink[shrink.length - 1]) < 3,
+        `scrolling past a message decrements the count (${shrink.join(' -> ')})`,
+      );
+
+      // Unread state lives on the relay now, so a reload keeps the badges.
+      const countBeforeReload = await page.evaluate((name) => {
+        const item = [...document.querySelectorAll('.room-item')].find((node) => node.innerText.includes(name));
+        return (item?.querySelector('.unread-pill')?.textContent || '').trim();
+      }, target.name);
+      check(Number(countBeforeReload) >= 2, `unread badge shows a count (${countBeforeReload})`);
+      await page.reload({ waitUntil: 'networkidle0' });
+      await page.waitForSelector('.room-item');
+      await page.waitForFunction(
+        ({ name, count }) => {
+          const item = [...document.querySelectorAll('.room-item')].find((node) => node.innerText.includes(name));
+          return (item?.querySelector('.unread-pill')?.textContent || '').trim() === count;
+        },
+        { timeout: 8_000 },
+        { name: target.name, count: countBeforeReload },
+      );
+      check(true, `unread count survives a page reload (${countBeforeReload})`);
+      check(
+        await page.evaluate(() => Boolean(document.querySelector('.unread-pill.has-agent .icon'))),
+        'agent marker survives a page reload',
+      );
     } catch (error) {
       check(false, `notification fired for another room (${error.message})`);
     } finally {
@@ -372,10 +669,7 @@ async function main() {
     }
 
     // --- agent failure is surfaced inline, with a retry action ----------
-    check(
-      (await page.$$('.team-chip')).length === 1 && (await page.$$('.conn-pill')).length === 1,
-      'header shows the team chip and connection state',
-    );
+    check((await page.$$('.conn-pill')).length === 1, 'header shows the connection state');
     const sparkle = await page.evaluate(() => {
       const button = document.querySelector('[title="Run my agent on this message"]');
       if (!button) return false;

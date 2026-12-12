@@ -23,7 +23,6 @@ import {
   fmtTime,
   icon,
   iconBtn,
-  isNearBottom,
   openModal,
   previewText,
   startOfDay,
@@ -45,6 +44,7 @@ const state = {
   messages: new Map(),
   hasMore: new Map(),
   unread: new Map(),
+  unreadAgent: new Set(), // rooms whose unread backlog contains an agent reply
   online: new Set(),
   typing: new Map(), // roomId -> Map(userId -> { kind, at })
   deltas: new Map(), // `${userId}:${roomId}` -> { userId, roomId, messageId, text, at }
@@ -62,6 +62,14 @@ let socket = null;
 let runtime = null;
 let renderQueued = false;
 let pendingForceScroll = false;
+// True while the log should stay glued to the newest message (WeChat behaviour).
+// Where each room was left: { top, atBottom }. Entering a room restores it, so
+// new messages wait below until the reader scrolls down (Slack/WeChat behaviour).
+// Per-room read marker (ms); messages after it are unread.
+const readMarkers = new Map();
+// Exact scroll offset per room, so re-entering shows the same place (new messages
+// extend the content below it instead of pulling the view down).
+const scrollMemory = new Map();
 let typingStopTimer = null;
 let lastTypingSent = 0;
 let observedRoomId = null;
@@ -203,6 +211,7 @@ function bindDom() {
   dom.meBar = document.getElementById('me-bar');
   dom.chatHeader = document.getElementById('chat-header');
   dom.chat = document.getElementById('chat');
+  dom.jumpLatest = document.getElementById('jump-latest');
   dom.messageScroll = document.getElementById('message-scroll');
   dom.messageList = document.getElementById('message-list');
   dom.composer = document.getElementById('composer');
@@ -257,6 +266,7 @@ function bindDom() {
     dom.composer.focus();
   });
   dom.agentModeChip.addEventListener('click', openAgentMode);
+  dom.jumpLatest?.addEventListener('click', jumpToLatest);
   dom.meBar.addEventListener('click', openAccountMenu);
   dom.meBar.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') openAccountMenu();
@@ -296,6 +306,7 @@ function bindDom() {
 }
 
 async function boot() {
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   initLocale();
   applyStatic();
   bindDom();
@@ -307,10 +318,17 @@ async function boot() {
     }
     const data = await api('/api/bootstrap');
     for (const user of data.users) state.users.set(user.id, user);
-    for (const room of data.rooms) state.rooms.set(room.id, room);
+    for (const room of data.rooms) {
+      state.rooms.set(room.id, room);
+      if (typeof room.readAt === 'number') readMarkers.set(room.id, room.readAt);
+      if (room.unread) {
+        state.unread.set(room.id, room.unread);
+        if (room.unreadAgent) state.unreadAgent.add(room.id);
+        else state.unreadAgent.delete(room.id);
+      }
+    }
     state.online = new Set(data.online || []);
     state.meId = data.me?.id || null;
-    state.team = data.team || '';
 
     if (!state.activeRoomId || !state.rooms.has(state.activeRoomId)) {
       state.activeRoomId = sortedRooms()[0]?.id || null;
@@ -345,9 +363,14 @@ async function boot() {
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
-        state.unread.set(state.activeRoomId, 0);
+        if (state.activeRoomId && atBottom()) {
+          state.unread.set(state.activeRoomId, 0);
+          state.unreadAgent.delete(state.activeRoomId);
+          markRoomRead(state.activeRoomId, { immediate: true });
+        }
         renderRoomList();
         updateTitle();
+        updateJumpLatest();
       }
     });
 
@@ -387,11 +410,6 @@ function hideNotifyBanner() {
   document.getElementById('notify-banner')?.remove();
 }
 
-/**
- * A one-off, dismissible strip that explains how to get OS notifications.
- * The account menu keeps the switch; this just makes it discoverable, since a
- * `default` permission means Chrome will never show anything.
- */
 function maybeShowNotifyBanner() {
   if (document.getElementById('notify-banner')) return;
   if (!notify.usable() || !notify.enabled()) return;
@@ -425,6 +443,181 @@ function maybeShowNotifyBanner() {
     }, [icon('close', 16)]),
   ]);
   dom.chat.insertBefore(banner, dom.messageScroll);
+}
+
+const readTimers = new Map();
+
+/** Persist "I have read this room up to <at>" so a refresh keeps the badge right. */
+function markRoomRead(roomId, { immediate = false, at = null } = {}) {
+  if (!roomId) return;
+  const stamp = at ?? Date.now();
+  const send = () => {
+    readTimers.delete(roomId);
+    api(`/api/rooms/${encodeURIComponent(roomId)}/read`, {
+      method: 'POST',
+      body: { at: stamp },
+    }).catch(() => {});
+  };
+  if (immediate) {
+    const pending = readTimers.get(roomId);
+    if (pending) clearTimeout(pending);
+    send();
+    return;
+  }
+  if (readTimers.has(roomId)) return;
+  readTimers.set(roomId, setTimeout(send, 500));
+}
+
+/**
+ * Offset that leaves the last read message just above the fold, so unread
+ * messages stay out of view. Returns null when there is no read history.
+ */
+function readBoundaryOffset(roomId) {
+  const marker = readMarkers.get(roomId) || 0;
+  const messages = state.messages.get(roomId) || [];
+  const lastRead = [...messages].reverse().find((message) => message.createdAt <= marker);
+  if (!lastRead) return null;
+  const row = messageRowById(lastRead.id);
+  const scrollEl = dom.messageScroll;
+  if (!row || !scrollEl) return null;
+  scrollEl.scrollTop = 0;
+  const box = scrollEl.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  return Math.max(0, rect.bottom - box.top - scrollEl.clientHeight + 8);
+}
+
+/** Show "new messages" above the first unread bubble, like every chat app. */
+function placeUnreadDivider(room) {
+  document.getElementById('unread-divider')?.remove();
+  if (!room || !dom.messageList) return;
+  const marker = readMarkers.get(room.id) || 0;
+  const first = (state.messages.get(room.id) || []).find(
+    (message) => message.createdAt > marker && message.authorId !== state.meId,
+  );
+  if (!first) return;
+  const row = messageRowById(first.id);
+  if (!row) return;
+  row.before(
+    el('div', { class: 'unread-divider', id: 'unread-divider', text: t('chat.unreadDivider') }),
+  );
+}
+
+function scroller() {
+  return dom.messageScroll;
+}
+
+/** Distance from the bottom, in pixels. */
+function distanceToBottom() {
+  const node = scroller();
+  if (!node) return 0;
+  return node.scrollHeight - node.scrollTop - node.clientHeight;
+}
+
+function atBottom(threshold = 80) {
+  return distanceToBottom() <= threshold;
+}
+
+/** Jump to the newest message; repeated after late layout settles. */
+function scrollToBottom() {
+  const node = scroller();
+  if (!node) return;
+  node.scrollTop = node.scrollHeight;
+  requestAnimationFrame(() => {
+    node.scrollTop = node.scrollHeight;
+  });
+  setTimeout(() => {
+    node.scrollTop = node.scrollHeight;
+  }, 120);
+}
+
+function messageRowById(id) {
+  if (!dom.messageList) return null;
+  return dom.messageList.querySelector(`.msg-row[data-id="${CSS.escape(id)}"]`);
+}
+
+/**
+ * Advance the read marker one message at a time as the reader scrolls down, so
+ * the unread count drops by one per message actually passed.
+ */
+function syncReadProgress(room, atBottom) {
+  if (performance.now() < ignoreReadSyncUntil) return;
+  const messages = state.messages.get(room.id) || [];
+  const marker = readMarkers.get(room.id) || 0;
+
+  if (atBottom) {
+    const stamp = Date.now();
+    readMarkers.set(room.id, stamp);
+    markRoomRead(room.id, { at: stamp });
+    if ((state.unread.get(room.id) || 0) !== 0) {
+      state.unread.set(room.id, 0);
+      state.unreadAgent.delete(room.id);
+      renderRoomList();
+      updateTitle();
+    }
+    placeUnreadDivider(room);
+    updateJumpLatest();
+    return;
+  }
+
+  const box = dom.messageScroll.getBoundingClientRect();
+  let highest = marker;
+  const remaining = [];
+  for (const message of messages) {
+    if (message.authorId === state.meId || message.createdAt <= marker) continue;
+    const row = messageRowById(message.id);
+    // Seen as soon as any part of the bubble is inside the viewport.
+    const seen = row
+      ? row.getBoundingClientRect().bottom > box.top &&
+        row.getBoundingClientRect().top < box.bottom - 4
+      : false;
+    if (seen) highest = Math.max(highest, message.createdAt);
+    else remaining.push(message);
+  }
+
+  if (highest > marker) {
+    readMarkers.set(room.id, highest);
+    markRoomRead(room.id, { at: highest });
+    placeUnreadDivider(room);
+  }
+
+  if ((state.unread.get(room.id) || 0) !== remaining.length) {
+    state.unread.set(room.id, remaining.length);
+    if (remaining.some((message) => message.kind === 'agent')) {
+      state.unreadAgent.add(room.id);
+    } else {
+      state.unreadAgent.delete(room.id);
+    }
+    renderRoomList();
+    updateTitle();
+  }
+  updateJumpLatest();
+}
+
+/** Floating "N new messages" button shown while the reader is scrolled up. */
+function updateJumpLatest() {
+  if (!dom.jumpLatest) return;
+  const room = activeRoom();
+  const count = room ? state.unread.get(room.id) || 0 : 0;
+  const show = Boolean(room) && !atBottom() && count > 0;
+  dom.jumpLatest.hidden = !show;
+  if (!show) return;
+  dom.jumpLatest.textContent = t(count === 1 ? 'chat.newMessage' : 'chat.newMessages', { count });
+  dom.jumpLatest.setAttribute('aria-label', t('chat.jumpToLatest'));
+}
+
+function jumpToLatest() {
+  const room = activeRoom();
+  if (!room) return;
+  state.unread.set(room.id, 0);
+  state.unreadAgent.delete(room.id);
+  readMarkers.set(room.id, Date.now());
+  markRoomRead(room.id, { immediate: true });
+  renderMessageList({});
+  scrollToBottom();
+  renderRoomList();
+  renderHeader();
+  updateTitle();
+  updateJumpLatest();
 }
 
 function announceIncoming(message) {
@@ -600,17 +793,28 @@ function onIncomingMessage(message) {
   }
 
   const active = message.roomId === state.activeRoomId;
-  if (!active || document.hidden) {
+  const visible = active && !document.hidden;
+  // Decide from the position *before* the append: if the reader was at the
+  // bottom they want to see it, otherwise their place is untouched.
+  const wasAtBottom = visible && atBottom();
+  const follow = wasAtBottom;
+
+  if (!exists && message.authorId !== state.meId && !follow) {
     const count = (state.unread.get(message.roomId) || 0) + 1;
     state.unread.set(message.roomId, count);
+    if (message.kind === 'agent') state.unreadAgent.add(message.roomId);
   }
+
   if (active) {
     renderMessageList();
     renderComposer();
+    if (follow) scrollToBottom();
+    if (visible) syncReadProgress(room, follow || atBottom());
   }
   renderRoomList();
   renderHeader();
   updateTitle();
+  if (active) updateJumpLatest();
   announce(message);
 }
 
@@ -719,7 +923,24 @@ function renderRoomList() {
 
     const badges = el('div', { class: 'room-badges' });
     if (hasWorking(room.id)) badges.append(el('span', { class: 'working-dot', title: t('agents.working') }));
-    if (unread > 0) badges.append(el('span', { class: 'unread-pill', text: unread > 99 ? '99+' : String(unread) }));
+    if (unread > 0) {
+      const fromAgent = state.unreadAgent.has(room.id);
+      // One neutral badge; agent replies are marked with a small sparkle glyph
+      // rather than a different colour.
+      badges.append(
+        el(
+          'span',
+          {
+            class: `unread-pill${fromAgent ? ' has-agent' : ''}`,
+            title: fromAgent ? t('unread.agent', { count: unread }) : t('unread.human', { count: unread }),
+          },
+          [
+            fromAgent ? icon('sparkles', 9) : null,
+            el('span', { text: unread > 99 ? '99+' : String(unread) }),
+          ],
+        ),
+      );
+    }
 
     let who = '';
     if (last) {
@@ -942,7 +1163,6 @@ function renderHeader() {
       : el('span', {
           text: `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${t('sidebar.summary', { humans: humans.length, tools: tools.length })}`,
         }),
-    el('span', { class: 'team-chip', title: t('account.teamHint'), text: t('account.teamChip', { team: state.team || '—' }) }),
     state.connected
       ? el('span', { class: 'conn-pill ok', text: t('status.live') })
       : el('span', { class: 'conn-pill warn', text: t('status.reconnectingShort') }),
@@ -1169,42 +1389,19 @@ function buildAgentFailureRow(room, failure) {
   ]);
 }
 
-function renderMessageList({ forceScroll = false } = {}) {
-  if (!dom.messageList) return;
-  const room = activeRoom();
-  if (!room) {
-    dom.messageList.replaceChildren(
-      el('div', { class: 'chat-empty', style: { minHeight: '55vh' } }, [
-        el('div', { class: 'big', text: '💬' }),
-        el('h3', { text: t('chat.pickConversation') }),
-        el('p', { text: t('chat.pickHint') }),
-      ]),
-    );
-    return;
-  }
+const rendered = { roomId: null, ids: [], lastDay: null, transient: '' };
+// Opening a room scrolls programmatically; ignore those scroll events so the
+// unread marker is not advanced just by arriving.
+let ignoreReadSyncUntil = 0;
 
-  const messages = state.messages.get(room.id);
-  const scrollEl = dom.messageScroll;
-  const stick = forceScroll || isNearBottom(scrollEl);
-  const previousTop = scrollEl.scrollTop;
-
-  if (!messages) {
-    dom.messageList.replaceChildren(
-      el('div', { class: 'empty-room' }, [
-        el('div', { class: 'typing-dots' }, [el('i'), el('i'), el('i')]),
-        el('p', { text: t('chat.loading') }),
-      ]),
-    );
-    return;
-  }
-
-  const fragment = document.createDocumentFragment();
-  let currentDay = null;
-
-  for (const message of messages) {
-    const day = startOfDay(message.createdAt);
-    if (day !== currentDay) {
-      currentDay = day;
+/** Append message rows from `start`, inserting day dividers as needed. */
+function appendMessageRows(fragment, messages, start, currentDay) {
+  let day = currentDay;
+  for (let i = start; i < messages.length; i += 1) {
+    const message = messages[i];
+    const messageDay = startOfDay(message.createdAt);
+    if (messageDay !== day) {
+      day = messageDay;
       fragment.append(el('div', { class: 'day-divider', text: fmtDay(message.createdAt) }));
     }
     if (message.kind === 'system') {
@@ -1213,8 +1410,11 @@ function renderMessageList({ forceScroll = false } = {}) {
       fragment.append(buildMessageRow(message));
     }
   }
+  return day;
+}
 
-  const typing = roomTyping(room.id);
+/** Typing rows, the agent failure card and the empty state always sit at the end. */
+function appendTransientRows(fragment, room, typing) {
   for (const [userId, entry] of typing) {
     const user = getUser(userId);
     if (!user) continue;
@@ -1226,6 +1426,7 @@ function renderMessageList({ forceScroll = false } = {}) {
   const failure = state.agentFailure.get(room.id);
   if (failure) fragment.append(buildAgentFailureRow(room, failure));
 
+  const messages = state.messages.get(room.id) || [];
   if (!messages.length && !typing.size) {
     fragment.append(
       el('div', { class: 'empty-room' }, [
@@ -1235,23 +1436,80 @@ function renderMessageList({ forceScroll = false } = {}) {
       ]),
     );
   }
+}
 
-  dom.messageList.replaceChildren(fragment);
+function renderMessageList() {
+  if (!dom.messageList) return;
+  const room = activeRoom();
+  if (!room) {
+    rendered.roomId = null;
+    dom.messageList.replaceChildren(
+      el('div', { class: 'chat-empty', style: { minHeight: '55vh' } }, [
+        el('div', { class: 'big', text: '💬' }),
+        el('h3', { text: t('chat.pickConversation') }),
+        el('p', { text: t('chat.pickHint') }),
+      ]),
+    );
+    return;
+  }
 
-  requestAnimationFrame(() => {
-    if (stick) {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
-    } else {
-      scrollEl.scrollTop = previousTop;
+  const messages = state.messages.get(room.id);
+  if (!messages) {
+    rendered.roomId = null;
+    dom.messageList.replaceChildren(
+      el('div', { class: 'empty-room' }, [
+        el('div', { class: 'typing-dots' }, [el('i'), el('i'), el('i')]),
+        el('p', { text: t('chat.loading') }),
+      ]),
+    );
+    return;
+  }
+
+  const typing = roomTyping(room.id);
+  const transient = JSON.stringify([
+    [...typing.entries()].map(([userId, entry]) => [userId, entry.kind]),
+    state.agentFailure.get(room.id)?.text || '',
+  ]);
+
+  // Same room and messages only appended: insert the new rows instead of
+  // rebuilding the list (rebuilding flashes and loses the scroll position).
+  const prefixMatches =
+    rendered.roomId === room.id &&
+    rendered.ids.length <= messages.length &&
+    rendered.ids.every((id, index) => messages[index]?.id === id);
+
+  if (prefixMatches && rendered.ids.length === messages.length && transient === rendered.transient) {
+    placeUnreadDivider(room);
+    updateJumpLatest();
+    return;
+  }
+
+  if (prefixMatches) {
+    for (const node of dom.messageList.querySelectorAll('.typing-row, .agent-failure, .empty-room')) {
+      node.remove();
     }
-  });
+    const fragment = document.createDocumentFragment();
+    rendered.lastDay = appendMessageRows(fragment, messages, rendered.ids.length, rendered.lastDay);
+    appendTransientRows(fragment, room, typing);
+    if (fragment.childNodes.length) dom.messageList.append(fragment);
+    rendered.ids = messages.map((message) => message.id);
+    rendered.transient = transient;
+  } else {
+    const fragment = document.createDocumentFragment();
+    const lastDay = appendMessageRows(fragment, messages, 0, null);
+    appendTransientRows(fragment, room, typing);
+    dom.messageList.replaceChildren(fragment);
+    rendered.roomId = room.id;
+    rendered.ids = messages.map((message) => message.id);
+    rendered.lastDay = lastDay;
+    rendered.transient = transient;
+  }
 
-  // Lazy-load older messages when the user reaches the top.
+  placeUnreadDivider(room);
+  updateJumpLatest();
+
   if (!observedRoomId || observedRoomId !== room.id) {
     observedRoomId = room.id;
-  }
-  if (state.hasMore.get(room.id)) {
-    // handled by the scroll listener installed once
   }
 }
 
@@ -1413,10 +1671,23 @@ function updateTitle() {
 async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
   const room = getRoom(roomId);
   if (!room) return;
+
+  const previousRoomId = state.activeRoomId;
+  if (previousRoomId && previousRoomId !== roomId && dom.messageScroll) {
+    scrollMemory.set(previousRoomId, { top: dom.messageScroll.scrollTop });
+  }
+  const saved = scrollMemory.get(roomId);
+
   state.activeRoomId = roomId;
+  ignoreReadSyncUntil = performance.now() + 500;
+  // After the opening scroll settles, count only what is actually on screen.
+  setTimeout(() => {
+    if (state.activeRoomId !== roomId) return;
+    ignoreReadSyncUntil = 0;
+    syncReadProgress(room, atBottom());
+  }, 550);
   observedRoomId = null;
   localStorage.setItem(LS_ROOM, roomId);
-  state.unread.set(roomId, 0);
   state.replyTo = null;
   closeSidebar();
   renderRoomList();
@@ -1434,7 +1705,44 @@ async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
     }
   }
 
-  renderMessageList({ forceScroll: true });
+  const marker = readMarkers.get(roomId) || 0;
+  const hasUnread = (state.messages.get(roomId) || []).some(
+    (message) => message.createdAt > marker && message.authorId !== state.meId,
+  );
+  if (!forceScroll && hasUnread) {
+    // Land on the "new messages" divider, the way Slack/Telegram/Discord do.
+    renderMessageList();
+    requestAnimationFrame(() => {
+      const scrollEl = dom.messageScroll;
+      const divider = document.getElementById('unread-divider');
+      if (!scrollEl || !divider) return;
+      const box = scrollEl.getBoundingClientRect();
+      const rect = divider.getBoundingClientRect();
+      scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + (rect.top - box.top) - 16);
+      updateJumpLatest();
+    });
+  } else if (!forceScroll && saved) {
+    // No unread: restore the exact offset the reader left.
+    renderMessageList();
+    requestAnimationFrame(() => {
+      const scrollEl = dom.messageScroll;
+      if (!scrollEl) return;
+      scrollEl.scrollTop = Math.max(
+        0,
+        Math.min(saved.top, scrollEl.scrollHeight - scrollEl.clientHeight),
+      );
+      updateJumpLatest();
+    });
+  } else {
+    state.unread.set(roomId, 0);
+    state.unreadAgent.delete(roomId);
+    readMarkers.set(roomId, Date.now());
+    markRoomRead(roomId, { immediate: true });
+    renderMessageList({});
+    scrollToBottom();
+  }
+
+  updateJumpLatest();
   updateTitle();
   if (window.innerWidth <= 900) closeSidebar();
   if (!load) dom.composer.focus();
@@ -1486,6 +1794,7 @@ async function sendMessage() {
       },
     });
     onIncomingMessage(data.message);
+    scrollToBottom();
     dom.composer.value = '';
     state.replyTo = null;
     autoGrowComposer();
@@ -1758,7 +2067,7 @@ function openAccountMenu() {
   if (!me) return;
   const modal = openModal({
     title: t('account.title'),
-    subtitle: t('account.subtitle', { team: state.team || '—' }),
+    subtitle: t('account.subtitle'),
     body: el('div', {}, [
       el('div', { class: 'list-row', style: { borderRadius: '7px', padding: '8px', border: '0' } }, [
         avatarEl(me, { size: 44, showStatus: true, online: true }),
@@ -1767,7 +2076,6 @@ function openAccountMenu() {
           el('div', { class: 'list-sub', text: `${me.role || t('common.memberFallback')} · @${me.handle}` }),
         ]),
       ]),
-      el('div', { class: 'hint', style: { margin: '10px 2px 0', lineHeight: '1.5' }, text: t('account.teamHint') }),
       el('div', { class: 'account-row' }, [
         el('div', {}, [
           el('div', { class: 'account-row-title', text: t('notify.title') }),
@@ -2164,10 +2472,6 @@ function openUserEditor(userId, { onSaved } = {}) {
         passwordInput,
         el('div', { class: 'hint', text: t('profile.passwordHint') }),
       ]),
-      el('div', { class: 'field full' }, [
-        el('label', { text: t('profile.teamCode') }),
-        el('div', { class: 'hint', style: { fontSize: '13px' }, text: state.team || '—' }),
-      ]),
     );
   }
 
@@ -2474,9 +2778,18 @@ function populateAgents(select, agents) {
 // Scroll pagination + start
 // ---------------------------------------------------------------------------
 
+const messageScroller = document.getElementById('message-scroll');
 document.getElementById('message-scroll')?.addEventListener('scroll', debounce(() => {
   const scrollEl = dom.messageScroll;
+  if (!scrollEl) return;
+  const room = activeRoom();
+  const nearBottom = atBottom();
+  if (room) {
+    scrollMemory.set(room.id, { top: scrollEl.scrollTop });
+    syncReadProgress(room, nearBottom);
+  }
   if (scrollEl.scrollTop < 40) void loadOlder();
-}, 120));
+}, 60));
+
 
 boot();

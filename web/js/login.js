@@ -118,7 +118,6 @@ registerForm.addEventListener('submit', async (event) => {
     return;
   }
   const body = {
-    teamCode: document.getElementById('reg-team').value.trim().toLowerCase(),
     displayName: document.getElementById('reg-name').value.trim(),
     handle,
     password,

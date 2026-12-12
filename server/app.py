@@ -49,9 +49,7 @@ from shared.util import (
     hash_password,
     is_safe_agent_url,
     is_valid_handle,
-    is_valid_team_code,
     new_id,
-    normalize_team_code,
     now_ms,
     sanitize_user,
     sanitize_users,
@@ -69,41 +67,56 @@ def _room_payload(store: Store, room: dict) -> dict:
     return {**room, "lastMessage": store.last_message(room["id"])}
 
 
+def _room_payload_for(store: Store, room: dict, user: dict) -> dict:
+    """Room payload plus this user's unread count.
+
+    Read state is a timestamp per room on the user, so it survives refreshes and
+    other devices instead of living in a browser tab.
+    """
+    payload = _room_payload(store, room)
+    since = (user.get("reads") or {}).get(room["id"], 0)
+    count = 0
+    from_agent = False
+    for message in store.messages_for(room["id"]):
+        if message.get("createdAt", 0) > since and message.get("authorId") != user["id"]:
+            count += 1
+            if message.get("kind") == "agent":
+                from_agent = True
+    payload["unread"] = count
+    payload["unreadAgent"] = from_agent
+    payload["readAt"] = since
+    return payload
+
+
 class Hub:
-    """Team-scoped WebSocket fan-out. Delivery failures never take the relay down."""
+    """WebSocket fan-out. Delivery failures never take the relay down."""
 
     def __init__(self) -> None:
         self._clients: dict[int, tuple[WebSocket, dict]] = {}
 
     def add(self, ws: WebSocket) -> None:
-        self._clients[id(ws)] = (ws, {"userId": None, "team": None})
+        self._clients[id(ws)] = (ws, {"userId": None})
 
     def set_identity(self, ws: WebSocket, user: dict) -> None:
         entry = self._clients.get(id(ws))
         if entry:
             entry[1]["userId"] = user["id"]
-            entry[1]["team"] = user.get("teamCode")
 
     def remove(self, ws: WebSocket) -> dict:
         entry = self._clients.pop(id(ws), None)
         return entry[1] if entry else {}
 
-    def online_user_ids(self, team: str | None = None) -> list[str]:
+    def online_user_ids(self) -> list[str]:
         seen: list[str] = []
         for _, meta in self._clients.values():
             user_id = meta.get("userId")
-            if not user_id or user_id in seen:
-                continue
-            if team is not None and meta.get("team") != team:
-                continue
-            seen.append(user_id)
+            if user_id and user_id not in seen:
+                seen.append(user_id)
         return seen
 
-    async def broadcast(self, event: dict, team: str | None = None) -> None:
+    async def broadcast(self, event: dict) -> None:
         payload = None
-        for ws, meta in list(self._clients.values()):
-            if team is not None and meta.get("team") != team:
-                continue
+        for ws, _meta in list(self._clients.values()):
             try:
                 if payload is None:
                     payload = event
@@ -269,9 +282,6 @@ def create_app(
     def actor(request: Request) -> dict:
         return request.state.user
 
-    def team_of(request: Request) -> str:
-        return request.state.user.get("teamCode") or ""
-
     def set_session_cookie(response, token: str, request: Request) -> None:
         response.set_cookie(
             SESSION_COOKIE,
@@ -301,13 +311,12 @@ def create_app(
             "depth": parent["depth"] + 1 if parent else 0,
             "chainId": chain_id,
             "responders": responders,
-            "teamCode": room.get("teamCode"),
             "meta": meta or {},
         }
 
     async def post_message(store: Store, message: dict) -> dict:
         store.add_message(message)
-        await hub.broadcast({"type": "message", "message": message}, team=message.get("teamCode"))
+        await hub.broadcast({"type": "message", "message": message})
         return message
 
     async def enqueue_agent_job(*, user: dict, room: dict, message: dict, reason: str) -> dict:
@@ -344,7 +353,7 @@ def create_app(
         plan = plan_dispatch(
             message=message,
             room=room,
-            users=store.team_users(room.get("teamCode") or ""),
+            users=store.users,
             parent=parent,
             max_hops=MAX_HOPS,
         )
@@ -359,7 +368,6 @@ def create_app(
                     "params": {"max": MAX_HOPS},
                     "message": f"Chain stopped: reached the {MAX_HOPS}-message hop limit.",
                 },
-                team=room.get("teamCode"),
             )
             return
         for job in plan["agentJobs"]:
@@ -375,11 +383,10 @@ def create_app(
 
         author = store.user_by_id(message.get("authorId"))
         command_text = strip_mentions(
-            message.get("text"), store.team_users(room.get("teamCode") or "")
+            message.get("text"), store.users
         )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "start", "kind": "tool"},
-            team=room.get("teamCode"),
         )
 
         result = await run_tool_script(
@@ -392,7 +399,6 @@ def create_app(
         )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "stop", "kind": "tool"},
-            team=room.get("teamCode"),
         )
 
         output = format_tool_output(result)
@@ -437,7 +443,6 @@ def create_app(
         active_invocations[user_id] = {"startedAt": now_ms(), "messageId": message_id}
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "start", "kind": "agent"},
-            team=room.get("teamCode"),
         )
         started_at = now_ms()
 
@@ -448,7 +453,7 @@ def create_app(
         retried = False
 
         async def delta(payload: dict) -> None:
-            await hub.broadcast({"type": "agent:delta", **payload}, team=room.get("teamCode"))
+            await hub.broadcast({"type": "agent:delta", **payload})
 
         async def run() -> dict:
             nonlocal session_id
@@ -483,7 +488,7 @@ def create_app(
             prompt_text = build_agent_prompt(
                 owner=user,
                 room=room,
-                users=store.team_users(room.get("teamCode") or ""),
+                users=store.users,
                 transcript_messages=transcript,
                 message=message,
                 reason="tool-result" if message.get("kind") == "tool" else "mention",
@@ -528,7 +533,6 @@ def create_app(
             active_invocations.pop(user_id, None)
             await hub.broadcast(
                 {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "stop", "kind": "agent"},
-                team=room.get("teamCode"),
             )
 
     # ------------------------------------------------------------------
@@ -551,10 +555,6 @@ def create_app(
         if password_error:
             raise ApiError(password_error)
 
-        team_code = normalize_team_code(body.get("teamCode") or body.get("team"))
-        if not is_valid_team_code(team_code):
-            raise ApiError("Team code must be 2–32 chars: lowercase letters, digits, _ or -.")
-
         avatar = body.get("avatar") or {}
         user = {
             "id": new_id("u"),
@@ -569,7 +569,6 @@ def create_app(
             },
             "status": "online",
             "createdAt": now_ms(),
-            "teamCode": team_code,
             "passwordHash": hash_password(body["password"]),
         }
 
@@ -598,7 +597,7 @@ def create_app(
         general = next(
             (
                 room
-                for room in store.team_rooms(team_code)
+                for room in store.rooms
                 if room.get("type") == "group" and room.get("isGeneral")
             ),
             None,
@@ -606,12 +605,11 @@ def create_app(
         if not general:
             general = {
                 "id": new_id("r"),
-                "name": team_code,
+                "name": "general",
                 "type": "group",
-                "topic": "Team room",
+                "topic": "Everyone on this relay",
                 "isGeneral": True,
-                "teamCode": team_code,
-                "memberIds": [member["id"] for member in store.team_users(team_code)],
+                "memberIds": [member["id"] for member in store.users],
                 "createdBy": user["id"],
                 "createdAt": now_ms(),
                 "updatedAt": now_ms(),
@@ -619,7 +617,7 @@ def create_app(
             store.add_room(general)
 
         changed_rooms = []
-        for room in store.team_rooms(team_code):
+        for room in store.rooms:
             if room.get("type") != "group":
                 continue
             if user["id"] not in room.get("memberIds", []):
@@ -628,11 +626,11 @@ def create_app(
             changed_rooms.append(room)
 
         for room in changed_rooms:
-            await hub.broadcast({"type": "room", "room": _room_payload(store, room)}, team=team_code)
-        await hub.broadcast({"type": "user", "user": sanitize_user(user)}, team=team_code)
+            await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
 
         token = store.create_session(user["id"], SESSION_TTL_MS)
-        response = JSONResponse({"user": sanitize_user(user), "team": team_code})
+        response = JSONResponse({"user": sanitize_user(user)})
         set_session_cookie(response, token, request)
         return response
 
@@ -647,7 +645,7 @@ def create_app(
         user = store.session_user(request.cookies.get(SESSION_COOKIE))
         if not user:
             return {"authenticated": False}
-        return {"authenticated": True, "user": sanitize_user(user), "team": user.get("teamCode")}
+        return {"authenticated": True, "user": sanitize_user(user)}
 
     @app.post("/api/auth/login")
     async def login(request: Request):
@@ -660,7 +658,13 @@ def create_app(
             raise ApiError("Wrong handle or password.", 401, tag="bad-credentials")
         token = store.create_session(user["id"], SESSION_TTL_MS)
         response = JSONResponse(
-            {"user": sanitize_user(user), "team": user.get("teamCode"), "demoPassword": DEMO_PASSWORD if user.get("teamCode") == "demo" else None}
+            {
+                "user": sanitize_user(user),
+                # Only hint the seeded password for accounts that still use it.
+                "demoPassword": DEMO_PASSWORD
+                if verify_password(DEMO_PASSWORD, user.get("passwordHash"))
+                else None,
+            }
         )
         set_session_cookie(response, token, request)
         return response
@@ -676,7 +680,7 @@ def create_app(
     @app.get("/api/auth/me")
     async def auth_me(request: Request):
         user = request.state.user
-        return {"user": sanitize_user(user), "team": user.get("teamCode")}
+        return {"user": sanitize_user(user)}
 
     @app.get("/api/health")
     async def health(request: Request) -> dict:
@@ -695,13 +699,11 @@ def create_app(
         store = store_of(request)
         detected = request.app.state.detected
         me = actor(request)
-        team = team_of(request)
         return {
             "me": sanitize_user(me),
-            "team": team,
-            "users": sanitize_users(store.team_users(team)),
-            "rooms": [_room_payload(store, room) for room in store.team_rooms(team)],
-            "online": hub.online_user_ids(team),
+            "users": sanitize_users(store.users),
+            "rooms": [_room_payload_for(store, room, me) for room in store.rooms],
+            "online": hub.online_user_ids(),
             "settings": {"maxHops": MAX_HOPS, "version": VERSION},
             "defaults": {
                 "opencode": {
@@ -716,7 +718,7 @@ def create_app(
 
     @app.get("/api/users")
     async def list_users(request: Request) -> dict:
-        return {"users": sanitize_users(store_of(request).team_users(team_of(request)))}
+        return {"users": sanitize_users(store_of(request).users)}
 
     @app.post("/api/users", status_code=201)
     async def create_user(request: Request) -> dict:
@@ -757,17 +759,16 @@ def create_app(
             "timeoutMs": min(max(int(tool.get("timeoutMs") or 20_000), 1_000), 120_000),
             "description": as_string(tool.get("description"), 400),
         }
-        user["teamCode"] = team_of(request)
 
         store.add_user(user)
-        await hub.broadcast({"type": "user", "user": sanitize_user(user)}, team=team_of(request))
+        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
         return {"user": sanitize_user(user)}
 
     @app.patch("/api/users/{user_id}")
     async def patch_user(user_id: str, request: Request) -> dict:
         store = store_of(request)
         user = store.user_by_id(user_id)
-        if not user or user.get("teamCode") != team_of(request):
+        if not user:
             raise ApiError("Unknown participant.", 404)
         me = actor(request)
         if user["id"] != me["id"] and user.get("kind") != "tool":
@@ -870,26 +871,31 @@ def create_app(
                     store.data["sessions"].pop(token, None)
 
         store.save()
-        await hub.broadcast({"type": "user", "user": sanitize_user(user)}, team=team_of(request))
+        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
         return {"user": sanitize_user(user)}
 
     @app.delete("/api/users/{user_id}")
     async def delete_user(user_id: str, request: Request) -> dict:
         store = store_of(request)
         user = store.user_by_id(user_id)
-        if not user or user.get("teamCode") != team_of(request):
+        if not user:
             raise ApiError("Unknown participant.", 404)
         me = actor(request)
         if user.get("kind") == "human" and user["id"] != me["id"]:
             raise ApiError("You can only remove your own account.", 403)
         store.remove_user(user_id)
-        await hub.broadcast({"type": "user:removed", "userId": user_id}, team=team_of(request))
+        await hub.broadcast({"type": "user:removed", "userId": user_id})
         return {"ok": True}
 
     @app.get("/api/rooms")
     async def list_rooms(request: Request) -> dict:
         store = store_of(request)
-        return {"rooms": [_room_payload(store, room) for room in store.team_rooms(team_of(request))]}
+        user = actor(request)
+        return {
+            "rooms": [
+                _room_payload_for(store, room, user) for room in store.rooms
+            ]
+        }
 
     @app.post("/api/rooms", status_code=201)
     async def create_room(request: Request) -> dict:
@@ -900,7 +906,7 @@ def create_app(
         member_ids: list[str] = []
         for member in raw_members:
             candidate = store.user_by_id(member)
-            if candidate and candidate.get("teamCode") == team_of(request) and member not in member_ids:
+            if candidate and member not in member_ids:
                 member_ids.append(member)
         created_by = actor(request)["id"]
         me_id = created_by
@@ -930,21 +936,20 @@ def create_app(
             "name": " & ".join(u["displayName"] for u in member_users if u) if room_type == "dm" else name,
             "type": room_type,
             "topic": as_string(body.get("topic"), 200) or ("Direct message" if room_type == "dm" else ""),
-            "teamCode": team_of(request),
             "memberIds": member_ids,
             "createdBy": created_by,
             "createdAt": now_ms(),
             "updatedAt": now_ms(),
         }
         store.add_room(room)
-        await hub.broadcast({"type": "room", "room": _room_payload(store, room)}, team=team_of(request))
+        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
         return {"room": _room_payload(store, room)}
 
     @app.patch("/api/rooms/{room_id}")
     async def patch_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
         room = store.room_by_id(room_id)
-        if not room or room.get("teamCode") != team_of(request):
+        if not room:
             raise ApiError("Unknown room.", 404)
         body = await _read_json(request)
         if body.get("name") is not None and room.get("type") == "group":
@@ -955,7 +960,7 @@ def create_app(
             members: list[str] = []
             for member in body["memberIds"]:
                 candidate = store.user_by_id(member)
-                if candidate and candidate.get("teamCode") == team_of(request) and member not in members:
+                if candidate and member not in members:
                     members.append(member)
             if room.get("type") == "dm" and len(members) != 2:
                 raise ApiError("A DM keeps exactly two members.")
@@ -963,14 +968,14 @@ def create_app(
                 raise ApiError("A group needs two members.")
             room["memberIds"] = members
         store.update_room(room_id, {})
-        await hub.broadcast({"type": "room", "room": _room_payload(store, room)}, team=team_of(request))
+        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
         return {"room": _room_payload(store, room)}
 
     @app.get("/api/rooms/{room_id}/messages")
     async def list_messages(room_id: str, request: Request) -> dict:
         store = store_of(request)
         room = store.room_by_id(room_id)
-        if not room or room.get("teamCode") != team_of(request):
+        if not room:
             raise ApiError("Unknown room.", 404)
         try:
             limit = int(request.query_params.get("limit") or 80)
@@ -985,11 +990,31 @@ def create_app(
         slice_ = available[-limit:]
         return {"messages": slice_, "hasMore": len(available) > len(slice_)}
 
+    @app.post("/api/rooms/{room_id}/read")
+    async def mark_read(room_id: str, request: Request) -> dict:
+        store = store_of(request)
+        room = store.room_by_id(room_id)
+        if not room:
+            raise ApiError("Unknown room.", 404)
+        body = await _read_json(request)
+        try:
+            at = int(body.get("at") or now_ms())
+        except (TypeError, ValueError):
+            at = now_ms()
+        # A browser clock ahead of the relay must not mark future messages read.
+        at = min(at, now_ms())
+        user = actor(request)
+        reads = user.setdefault("reads", {})
+        if at > reads.get(room_id, 0):
+            reads[room_id] = at
+            store.save()
+        return {"ok": True, "at": reads.get(room_id, 0)}
+
     @app.post("/api/rooms/{room_id}/messages", status_code=201)
     async def post_to_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
         room = store.room_by_id(room_id)
-        if not room or room.get("teamCode") != team_of(request):
+        if not room:
             raise ApiError("Unknown room.", 404)
         body = await _read_json(request)
         # The author is the signed-in user. A body-supplied authorId would let a
@@ -1041,7 +1066,7 @@ def create_app(
             kind="agent" if via_agent else "human",
             text=text,
             parent=parent,
-            mentions=extract_mentions(text, store.team_users(team_of(request)))["mentionedIds"],
+            mentions=extract_mentions(text, store.users)["mentionedIds"],
             meta=meta,
         )
         await post_message(store, message)
@@ -1059,7 +1084,7 @@ def create_app(
         if not room_id or not message_id:
             raise ApiError("roomId and messageId are required.")
         room = store.room_by_id(room_id)
-        if not room or room.get("teamCode") != team_of(request):
+        if not room:
             raise ApiError("Unknown room.", 404)
 
         job = None
@@ -1127,13 +1152,13 @@ def create_app(
     async def tool_test(tool_id: str, request: Request) -> dict:
         store = store_of(request)
         tool = store.user_by_id(as_string(tool_id, 80))
-        if not tool or tool.get("kind") != "tool" or tool.get("teamCode") != team_of(request):
+        if not tool or tool.get("kind") != "tool":
             raise ApiError("Unknown tool.", 404)
         body = await _read_json(request)
         text = as_string(body.get("text"), 2000) or "help"
         result = await run_tool_script(
             tool_user=tool,
-            command_text=strip_mentions(text, store.team_users(team_of(request))),
+            command_text=strip_mentions(text, store.users),
             full_message=text,
             room={"id": "test", "name": "tool-test"},
             from_user={"id": "u_tester", "handle": "tester"},
@@ -1147,7 +1172,7 @@ def create_app(
         body = await _read_json(request)
         user = actor(request)
         room = store.room_by_id(as_string(body.get("roomId"), 80))
-        if not room or room.get("teamCode") != team_of(request):
+        if not room:
             raise ApiError("Unknown room.", 404)
         await hub.broadcast(
             {
@@ -1155,8 +1180,7 @@ def create_app(
                 "roomId": room["id"],
                 "userId": user["id"],
                 "state": "stop" if body.get("state") == "stop" else "start",
-            },
-            team=team_of(request),
+            }
         )
         return {"ok": True}
 
@@ -1185,18 +1209,16 @@ def create_app(
                     continue
                 if event.get("type") == "hello":
                     hub.set_identity(ws, user)
-                    team = user.get("teamCode")
                     await ws.send_json(
-                        {"type": "hello", "userId": user["id"], "online": hub.online_user_ids(team)}
+                        {"type": "hello", "userId": user["id"], "online": hub.online_user_ids()}
                     )
                     await hub.broadcast(
                         {
                             "type": "presence",
                             "userId": user["id"],
                             "online": True,
-                            "users": hub.online_user_ids(team),
-                        },
-                        team=team,
+                            "users": hub.online_user_ids(),
+                        }
                     )
                 elif event.get("type") == "ping":
                     await ws.send_json({"type": "pong", "t": now_ms()})
@@ -1207,16 +1229,14 @@ def create_app(
         finally:
             meta = hub.remove(ws)
             if meta.get("userId"):
-                team = meta.get("team")
                 with contextlib.suppress(Exception):
                     await hub.broadcast(
                         {
                             "type": "presence",
                             "userId": meta["userId"],
                             "online": False,
-                            "users": hub.online_user_ids(team),
-                        },
-                        team=team,
+                            "users": hub.online_user_ids(),
+                        }
                     )
 
     # ------------------------------------------------------------------

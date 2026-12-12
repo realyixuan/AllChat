@@ -163,8 +163,8 @@ never depends on a user's shell `PATH`.
 
 - Registration is open by default; anyone who can reach the client node can create
   an account. Restrict the network if that is not what you want.
-- A **team code** partitions the workspace: same code, same rooms. Codes are chosen
-  by whoever registers first, so keep them unguessable if the service is exposed.
+- Registration is open and shared: every account joins one workspace and can see
+  every participant and room. Restrict network access if the deployment is exposed.
 - Sessions are `HttpOnly`, `SameSite=Lax` cookies, `Secure` only over HTTPS.
   **Terminate TLS in front of the client node** (Caddy/nginx) for anything beyond a
   trusted LAN, otherwise cookies travel in clear text.

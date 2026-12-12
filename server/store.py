@@ -80,27 +80,29 @@ class Store:
         return changed
 
     def _migrate_tenancy(self) -> bool:
-        """Give pre-login stores a team code and demo credentials.
+        """Normalise older stores: drop the retired team code, seed credentials.
 
-        Older data had no authentication, so it is folded into the demo team and
-        every seeded human gets the documented demo password.
+        The relay used to partition participants by team code. That model is gone:
+        every account shares one workspace, so the field is removed on load.
         """
         changed = False
         for user in self.data.get("users", []):
-            if "teamCode" not in user:
-                user["teamCode"] = "demo"
+            if "teamCode" in user:
+                user.pop("teamCode", None)
                 changed = True
             if user.get("kind") == "human" and "passwordHash" not in user:
                 user["passwordHash"] = hash_password("allchat")
                 changed = True
         for room in self.data.get("rooms", []):
-            if "teamCode" not in room:
-                room["teamCode"] = "demo"
+            if "teamCode" in room:
+                room.pop("teamCode", None)
                 changed = True
-        for message in self.data.get("messages", {}).values():
-            if isinstance(message, list):
-                for item in message:
-                    item.setdefault("teamCode", "demo")
+        for messages in self.data.get("messages", {}).values():
+            if isinstance(messages, list):
+                for item in messages:
+                    if "teamCode" in item:
+                        item.pop("teamCode", None)
+                        changed = True
         return changed
 
     async def reset(self) -> None:
@@ -237,13 +239,6 @@ class Store:
         for token in stale:
             self.data["sessions"].pop(token, None)
         return len(stale)
-
-    # -- team helpers -----------------------------------------------------
-    def team_users(self, team_code: str) -> list[dict]:
-        return [user for user in self.users if user.get("teamCode") == team_code]
-
-    def team_rooms(self, team_code: str) -> list[dict]:
-        return [room for room in self.rooms if room.get("teamCode") == team_code]
 
     # -- persistence ------------------------------------------------------
     def save(self) -> None:

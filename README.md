@@ -16,9 +16,9 @@ npm run dev          # relay :8899 + client :8900
 The relay switches messages and serves **no UI**. Every host runs a client node
 that serves the web app and proxies the relay — so that is the address you open.
 
-Accounts are per team: register with a **team code** and everyone who uses the
-same code shares one workspace. The seeded demo team is `demo` (handle `alice`,
-password `allchat`).
+Registration is open and shared: every account joins the same workspace, so all
+participants and rooms are visible to everyone. The seeded demo account is
+`alice` with password `allchat`.
 
 New messages in other rooms can raise an **OS notification** (Chrome → system
 notification centre) — enable it in the account menu (top left avatar). Browsers

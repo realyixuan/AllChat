@@ -74,7 +74,7 @@ class RelayTest(unittest.TestCase):
         try:
             status, body, _ = anon.post(
                 "/api/auth/register",
-                json={"teamCode": "alpha", "handle": "alphaalice", "password": DEMO_PASSWORD},
+                json={"handle": "alphaalice", "password": DEMO_PASSWORD},
             )
             self.assertEqual(status, 409)
         finally:
@@ -85,21 +85,20 @@ class RelayTest(unittest.TestCase):
         try:
             status, _, _ = anon.post(
                 "/api/auth/register",
-                json={"teamCode": "alpha", "handle": "shorty", "password": "abc"},
+                json={"handle": "shorty", "password": "abc"},
             )
             self.assertEqual(status, 400)
         finally:
             anon.close()
 
     # -- identity -------------------------------------------------------
-    def test_bootstrap_is_scoped_to_the_team(self):
+    def test_bootstrap_lists_every_user(self):
         status, body, _ = self.api.get("/api/bootstrap")
         self.assertEqual(status, 200)
         self.assertEqual(body["me"]["handle"], "alphaalice")
-        self.assertEqual(body["team"], "alpha")
         handles = {user["handle"] for user in body["users"]}
         self.assertIn("alphaalice", handles)
-        self.assertNotIn("betabob", handles)
+        self.assertIn("betabob", handles)
         self.assertNotIn("passwordHash", json.dumps(body))
 
     def test_author_comes_from_the_session(self):
@@ -113,22 +112,20 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(body["message"]["authorId"], self.api.user["id"])
 
-    def test_other_team_cannot_read_a_room(self):
+    def test_anyone_can_read_a_shared_room(self):
         _, rooms, _ = self.api.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]
-        self.assertEqual(self.other.get(f"/api/rooms/{room_id}/messages")[0], 404)
-        self.assertEqual(
-            self.other.post(f"/api/rooms/{room_id}/messages", json={"text": "nope"})[0], 404
-        )
+        status, body, _ = self.other.get(f"/api/rooms/{room_id}/messages")
+        self.assertEqual(status, 200)
+        self.assertIn("messages", body)
 
-    def test_team_code_groups_people(self):
+    def test_registration_joins_the_shared_room(self):
         teammate = Api(self.base)
         try:
-            teammate.register(team="alpha", handle="alphacarol")
+            teammate.register(handle="sharedcarol")
             _, body, _ = self.api.get("/api/bootstrap")
             handles = {user["handle"] for user in body["users"]}
-            self.assertIn("alphacarol", handles)
-            # The shared room is the same one, and the newcomer joined it.
+            self.assertIn("sharedcarol", handles)
             rooms = {room["id"]: room for room in body["rooms"]}
             general = next(room for room in rooms.values() if room.get("isGeneral"))
             self.assertIn(teammate.user["id"], general["memberIds"])
@@ -154,8 +151,8 @@ class RelayTest(unittest.TestCase):
             f"/api/rooms/{room_id}/messages", json={"text": "@betabob ping @ghost"}
         )
         self.assertEqual(status, 201)
-        # bob is in another team, so only unknown handles are ignored.
-        self.assertEqual(body["message"]["mentions"], [])
+        # Everyone shares one workspace, so the teammate resolves.
+        self.assertEqual(body["message"]["mentions"], [self.other.user["id"]])
 
     def test_client_id_dedupes(self):
         _, rooms, _ = self.api.get("/api/rooms")
@@ -232,7 +229,7 @@ class RelayTest(unittest.TestCase):
         with self.assertRaises(websockets.exceptions.InvalidStatus):
             asyncio.run(scenario())
 
-    def test_websocket_broadcast_is_team_scoped(self):
+    def test_websocket_broadcasts_messages(self):
         token = self.api.session_token()
 
         async def scenario():
@@ -256,11 +253,6 @@ class RelayTest(unittest.TestCase):
 
         event = asyncio.run(scenario())
         self.assertEqual(event["message"]["authorId"], self.api.user["id"])
-        self.assertEqual(event["message"]["teamCode"], "alpha")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class RelayTokenTest(unittest.TestCase):
@@ -392,3 +384,91 @@ class AgentJobScopeTest(unittest.TestCase):
         )
         self.assertIn(status, (400, 404))
         self.assertNotEqual(body.get("error", {}).get("tag"), "claimed")
+
+
+class ReadStateTest(unittest.TestCase):
+    """Unread counts are stored server-side, so a refresh keeps them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.relay = start_relay(port=cls.port, data_dir=pathlib.Path(cls.tmp.name))
+        wait_health(cls.base)
+        cls.alice = Api(cls.base)
+        cls.alice.register(team="reads", handle="readalice")
+        cls.bob = Api(cls.base)
+        cls.bob.register(team="reads", handle="readbob")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.alice.close()
+        cls.bob.close()
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def new_room(self, name: str) -> str:
+        """A dedicated room per test, so read markers never leak between tests."""
+        status, body, _ = self.alice.post(
+            "/api/rooms",
+            json={"name": name, "memberIds": [self.alice.user["id"], self.bob.user["id"]]},
+        )
+        self.assertEqual(status, 201, body)
+        return body["room"]["id"]
+
+    def view_of(self, client: Api, room_id: str) -> dict:
+        _, body, _ = client.get("/api/bootstrap")
+        return next(room for room in body["rooms"] if room["id"] == room_id)
+
+    def test_unread_survives_a_new_session(self):
+        room_id = self.new_room("read-room")
+        self.bob.post(f"/api/rooms/{room_id}/messages", json={"text": "hello"})
+        self.bob.post(
+            f"/api/rooms/{room_id}/messages",
+            json={"text": "agent answer", "meta": {"viaAgent": True}},
+        )
+
+        fresh = Api(self.base)
+        try:
+            fresh.login("readalice")
+            view = self.view_of(fresh, room_id)
+            self.assertEqual(view["unread"], 2)
+            self.assertTrue(view["unreadAgent"])
+        finally:
+            fresh.close()
+
+    def test_own_messages_are_not_unread(self):
+        room_id = self.new_room("own-room")
+        self.bob.post(f"/api/rooms/{room_id}/messages", json={"text": "from bob"})
+        before = self.view_of(self.alice, room_id)["unread"]
+        self.alice.post(f"/api/rooms/{room_id}/messages", json={"text": "from alice"})
+        self.assertEqual(self.view_of(self.alice, room_id)["unread"], before)
+
+    def test_marking_read_clears_the_count(self):
+        room_id = self.new_room("clear-room")
+        self.bob.post(f"/api/rooms/{room_id}/messages", json={"text": "unread"})
+        self.assertGreater(self.view_of(self.alice, room_id)["unread"], 0)
+
+        status, body, _ = self.alice.post(
+            f"/api/rooms/{room_id}/read", json={"at": int(time.time() * 1000)}
+        )
+        self.assertEqual(status, 200)
+        view = self.view_of(self.alice, room_id)
+        self.assertEqual(view["unread"], 0)
+        self.assertFalse(view["unreadAgent"])
+
+    def test_future_read_marker_is_clamped(self):
+        room_id = self.new_room("clamp-room")
+        self.alice.post(
+            f"/api/rooms/{room_id}/read", json={"at": int(time.time() * 1000) + 3_600_000}
+        )
+        self.bob.post(f"/api/rooms/{room_id}/messages", json={"text": "still unread"})
+        self.assertEqual(self.view_of(self.alice, room_id)["unread"], 1)
+
+    def test_read_marker_rejects_an_unknown_room(self):
+        status, _, _ = self.alice.post("/api/rooms/r_missing/read", json={"at": 1})
+        self.assertEqual(status, 404)
+
+if __name__ == "__main__":
+    unittest.main()

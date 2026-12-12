@@ -90,9 +90,9 @@ deploy/deb/             unit/default/postinst files used by the package
 - Every new message kind or meta field must be reflected in the data model and UI spec.
 - **Identity comes from the session.** Never accept an author/actor id from a request
   body for authorization; use `request.state.user` (HTTP) or the session-bound socket.
-  Scope every read and write by `teamCode`, and keep broadcast events team-filtered.
+  There is one shared workspace: do not reintroduce per-team partitioning.
 - **Credentials stay server-side.** Passwords are scrypt hashes; never return them or
-  log them. New auth logic needs tests for the 401 path and for cross-team access.
+  log them. New auth logic needs tests for the 401 path and for authorisation failures.
 
 - **Notifications are opt-in.** `web/js/notify.js` owns permission and preferences; never prompt on load, and never notify for the user's own messages or the room they are reading.
 - **UI strings go through i18n.** Import `t()` from `web/js/i18n.js`; never hardcode

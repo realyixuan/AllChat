@@ -179,11 +179,11 @@ class Api:
     def delete(self, path, **kwargs):
         return self.request("DELETE", path, **kwargs)
 
-    def register(self, *, team: str, handle: str, password: str = DEMO_PASSWORD, **extra) -> dict:
+    def register(self, *, handle: str, password: str = DEMO_PASSWORD, team: str | None = None, **extra) -> dict:
+        # `team` is accepted for older call sites; the relay has no teams any more.
         status, body, _ = self.post(
             "/api/auth/register",
             json={
-                "teamCode": team,
                 "handle": handle,
                 "password": password,
                 "displayName": extra.pop("displayName", handle.title()),

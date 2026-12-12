@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.14.5 · **Status:** Implemented (v0.6.5, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.16 · **Status:** Implemented (v0.8.0, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -26,10 +26,10 @@ Deployments are split: the relay only switches messages, and each host runs a
 browser only ever talks to a machine on its own network. The relay deliberately
 serves no web UI at all — it is infrastructure, not an end-user surface.
 
-People sign up with a **team code**: everyone who registers with the same code
-shares one workspace (participants, rooms, messages), and teams cannot see each
-other. Signing in is required for every API call and WebSocket; identity always
-comes from the session cookie, never from the request body.
+Registration is open: every account lands in **one shared workspace**, so all
+participants, rooms and messages are visible to everyone on the relay. Signing in
+is required for every API call and WebSocket; identity always comes from the
+session cookie, never from the request body.
 
 ```text
 ┌────────────┐   http://this-host:8900  ┌──────────────────┐
@@ -416,6 +416,7 @@ User {
     trigger: "mention"|"all"|"off",
     sessions: { [roomId]: sessionId }
   },
+  reads?: { [roomId]: timestamp } // how far this user has read each room
   tool?: {                        // tools only
     command, cwd, timeoutMs, description
   }
@@ -447,11 +448,11 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 |--------|------|---------|
 | GET | `/api/health` | liveness + version (public) |
 | GET | `/api/auth/session` | session probe: `{authenticated, user?, team?}` (public, always 200) |
-| POST | `/api/auth/register` | create an account (team code, handler, password, agent) and sign in |
+| POST | `/api/auth/register` | create an account (handle, password, profile, agent) and sign in |
 | POST | `/api/auth/login` | handle + password → session cookie |
 | POST | `/api/auth/logout` | clear the session |
 | GET | `/api/auth/me` | the signed-in user |
-| GET | `/api/bootstrap` | me, team, team-scoped users/rooms, settings, agent defaults |
+| GET | `/api/bootstrap` | me, users, rooms (with unread), settings, agent defaults |
 | GET | `/api/users` | sanitized participants of my team |
 | POST | `/api/users` | create a **tool** in my team (people register instead) |
 | PATCH | `/api/users/:id` | edit my profile/agent, or a tool in my team; `password` changes mine |
@@ -461,6 +462,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | PATCH | `/api/rooms/:id` | rename, change members |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | POST | `/api/rooms/:id/messages` | send message (triggers routing) |
+| POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/agent/invoke` | run a user's agent for one message |
 | GET | `/api/opencode/capabilities?userId=` | proxy: models + agents |
 | POST | `/api/opencode/detect` | discover local OpenCode URL/password |
@@ -479,6 +481,42 @@ team; presence lists only show teammates.
 
 - **Palette**: WeChat light — background `#f5f5f5`, sidebar `#ededed`, self bubble
   `#95ec69`, accent `#07c160`, text `#111`, secondary `#888`.
+- **Instant jump**: the log uses `scroll-behavior: auto`, so the newest message
+  appears immediately when sending instead of animating through the backlog.
+- **Incremental rendering**: the message list is appended to, not rebuilt. A send
+  inserts one row (typing rows and the failure card are the only transient nodes),
+  which removes the flash caused by re-creating every bubble and avatar.
+- **Returning to a chat** restores the exact offset where it was left, capped at the
+  read boundary (the last read message stays just above the fold), so messages that
+  arrived meanwhile wait below instead of being shown immediately. While scrolled
+  up, those messages still count as unread and a floating **“N new messages”** pill
+  jumps to the bottom. The read marker advances **per message** as each one is
+  scrolled past, so the badge counts down 3 → 2 → 1 rather than clearing all at
+  once; reaching the bottom clears the rest. Sending always jumps to the bottom.
+  `history.scrollRestoration = 'manual'` stops the browser restoring a stale offset
+  on reload.
+- **Scroll policy** (the model every mainstream chat client uses):
+  - The view follows new messages **only while it is at the bottom**; a reader who
+    has scrolled up is never moved.
+  - Sending a message always jumps to the newest.
+  - Opening a chat with unread lands on a **“New messages” divider** placed before
+    the first unread bubble. If the unread block is shorter than the viewport the
+    divider clamps to the bottom — content that fits on screen cannot be hidden, and
+    those messages count as read.
+  - Scrolling up surfaces a floating `N new messages` pill that jumps to the bottom.
+  - Late layout never re-pins: the position only changes through those actions.
+- **Read progress** advances per message, and only for messages the user can see:
+  a bubble that becomes (partly) visible counts as seen and decrements the badge by
+  one; messages outside the viewport stay unread, and reaching the bottom clears the
+  rest.
+- **Unread state**: computed by the relay from a per-user read marker
+  (`user.reads[roomId]`), so badges survive a refresh and follow the account across
+  devices. Opening a room, returning to the tab, or a message arriving in the room
+  you are reading advances the marker. Only messages from other authors count.
+- **Unread badges**: one neutral grey pill for every room. When the unread backlog
+  contains an agent reply, a small sparkle glyph is shown inside the pill and the
+  tooltip says so; colour is not used to carry that meaning. Opening the room clears
+  both the count and the marker.
 - **Sidebar (280–320 px)**: brand row, search, room list with 44 px avatars, name,
   relative timestamp, one-line preview (`Alice: …`), green unread pill, agent
   working dot. Bottom: identity chip (opens profile) + settings.
@@ -530,15 +568,16 @@ team; presence lists only show teammates.
 AllChat is designed for a trusted network, but it now has real accounts.
 
 - **Accounts.** Registration is open: a handle, a password (≥ 8 chars, scrypt with
-  a per-password salt) and a team code. Passwords are never returned by any API.
+  a per-password salt). Passwords are never returned by any API.
 - **Sessions.** Login issues an opaque random token stored server-side and sent as
   an `HttpOnly`, `SameSite=Lax` cookie (7 days). Logout and password changes revoke
   it; changing the password signs out every other session.
 - **Identity is server-side.** Every request and WebSocket derives the actor from
   the session. `authorId`/`userId` in a request body are ignored, so a client cannot
   post or invoke an agent as someone else.
-- **Tenancy.** Users, rooms, messages, tools, presence and WebSocket events are
-  filtered by `teamCode`. A room id from another team answers `404`, not `403`.
+- **One workspace.** There is no team partitioning: every registered account can
+  list all participants and rooms, and every WebSocket event is broadcast to all
+  connected clients. Registration joins the shared `general` room.
 - **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
   TLS at the client node or in front of it. Without TLS, session cookies travel in
   clear text — keep the network trusted.
@@ -634,9 +673,9 @@ Node.js is only needed for the optional browser smoke test.
    ANSI stripping and truncation.
 3. **Relay** — boot a real relay subprocess with a temp data dir; registration,
    login/logout, session enforcement (401 without a cookie), team isolation (a
-   second team cannot read a room; identities are grouped by team code), author
+   everyone sees every participant and room), author
    identity taken from the session rather than the body, message post/read, mention
-   resolution, client-id dedupe, tool execution, JSON 404s, a team-scoped WebSocket
+   resolution, client-id dedupe, tool execution, JSON 404s, a WebSocket
    broadcast, that no web UI is served, and that a client token rejects callers
    while accepting a node that presents it.
 4. **Client node** — boot a real relay and client node on free ports; the node serves
@@ -672,6 +711,18 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.16 | 2026-12-12 | Removed the team-code model: registration no longer asks for a code, every account shares one workspace, and users/rooms/messages/presence/WebSocket events are no longer partitioned. Existing stores drop their `teamCode` fields on load; registration joins the shared `general` room. Version 0.8.0. |
+| 1.14.16 | 2026-12-12 | Scroll following is tied to intent: replies are followed only while the user is waiting for an answer to a message they sent (scrolling away stops it), otherwise incoming messages never move the view. Unread counts decrement only when a message becomes visible on screen, one per bubble. Version 0.6.16. |
+| 1.14.15 | 2026-12-12 | Incoming messages no longer scroll the view (previously a reader at the bottom was dragged to every new message, and a ResizeObserver re-pinned on layout): only sending, opening a room without history, or the “N new messages” pill moves it. Version 0.6.15. |
+| 1.14.14 | 2026-12-12 | Re-entering a chat restores the exact reading position (capped at the read boundary) so unseen messages stay below the fold, and unread counts now decrement per message as the reader scrolls past them (and clear on reaching the bottom). Version 0.6.14. |
+| 1.14.13 | 2026-12-12 | Entering a chat restores the last reading position instead of jumping to the bottom; messages that arrive below the fold stay unread and surface a floating “N new messages” pill, and the read marker advances only at the bottom. Sending still jumps to the newest message. Version 0.6.13. |
+| 1.14.12 | 2026-12-12 | The message list now appends new messages instead of calling `replaceChildren` on every render (one node added per send, no flash), typing/failure rows are the only transient nodes, rooms always open at the newest message, and browser scroll restoration is disabled. Version 0.6.12. |
+| 1.14.11 | 2026-12-12 | Unread counts are now server-side: `POST /api/rooms/:id/read` stores a per-user read timestamp, bootstrap/list rooms return `unread` and `unreadAgent`, and the client advances the marker on open/focus/new message. A refresh no longer loses the badges; read markers are clamped to the relay clock. Version 0.6.11. |
+| 1.14.10 | 2026-12-12 | The message log no longer animates: `scroll-behavior: smooth` made every programmatic scroll animate; it is now `auto`, so sending reveals the newest message immediately. Version 0.6.10. |
+| 1.14.9 | 2026-12-12 | Chat log follows the newest message like WeChat: an explicit pinned state, scroll-on-send even when scrolled up, a second scroll after paint, and a ResizeObserver that keeps it pinned while content grows. Version 0.6.9. |
+| 1.14.8 | 2026-12-12 | Fix inflated unread counts: the counter ran outside the message dedupe and counted the local POST echo plus the WebSocket echo plus any tool reply. Only genuinely new messages from other authors now increment, so one sent message adds zero. Version 0.6.8. |
+| 1.14.7 | 2026-12-12 | Unread badge restyled to a neutral grey pill; agent replies are marked with a sparkle glyph inside the badge (and a tooltip) instead of a different colour. Version 0.6.7. |
+| 1.14.6 | 2026-12-12 | Unread pills now distinguish agent replies from human messages: violet with a soft ring when the unread backlog contains an agent message, green otherwise, with a descriptive tooltip. Version 0.6.6. |
 | 1.14.5 | 2026-12-12 | The account menu now reports notification diagnostics — browser permission, secure-context state, and either the last time a notification was sent or why the last message was skipped (`own-message`, `active-room`, `permission:default`, …). Version 0.6.5. |
 | 1.14.4 | 2026-12-12 | Notification onboarding: a dismissible banner under the header offers *Enable* while permission is `default`, because Chrome never notifies without a recorded grant (the seed profile had zero notification permissions). Version 0.6.4. |
 | 1.14.3 | 2026-12-12 | Notification diagnostics: the account menu gained *Send test* (checks the OS path independently of message flow) and sending a message now offers permission once, from a user gesture. Docs list the exact reasons a notification may not appear. Version 0.6.3. |
