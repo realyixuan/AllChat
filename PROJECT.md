@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.23 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.25 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -29,7 +29,8 @@ serves no web UI at all — it is infrastructure, not an end-user surface.
 
 Registration is open: every account lands in **one shared workspace**, so all
 participants are visible to everyone on the relay. Rooms are scoped to their
-members — groups include everyone, while DMs and self-chats are private. Signing in
+members — the shared general room includes everyone, other groups are by invitation,
+and DMs/self-chats are private. Signing in
 is required for every API call and WebSocket; identity always comes from the
 session cookie, never from the request body.
 
@@ -628,8 +629,12 @@ AllChat is designed for a trusted network, but it now has real accounts.
 - **One workspace, private rooms.** There is no team partitioning: every
   registered account can list all participants. Room lists and message endpoints
   are scoped to room members, so DMs and self-chats are not listed or readable by
-  outsiders (they get `404`). Registration joins the existing group rooms; there is
-  no implicit `general` room created on sign-up.
+  outsiders (they get `404`). Registration joins the shared general room when one
+  exists; other groups are invitation-only and no general room is created implicitly.
+  Live WebSocket events are room-scoped too: **a DM message reaches only its two
+  members**, **a group message reaches every member of that group**, and room
+  updates, typing and agent deltas follow the same audience. The client discards
+  events for rooms it is not in.
 - **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
   TLS at the client node or in front of it. Without TLS, session cookies travel in
   clear text — keep the network trusted.
@@ -765,7 +770,9 @@ Node.js is only needed for the optional browser smoke test.
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
 | 1.23 | 2026-12-12 | Avatar tiles are uniformly white in the chat, rail, lists and profile editor. The per-user colour tint was removed (the purple seen in a DM was the other participant's stored colour; the profile showed your own); without a colour picker the stored colour is no longer rendered. |
 | 1.22 | 2026-12-12 | Profile editor: the modal is narrower (520 px) with a single-column form; the avatar emoji tile sits at the very top-left of the modal header; the colour swatches were removed and saving omits `color`, so the relay keeps the existing value. |
-| 1.21 | 2026-12-12 | Workspace cleanup: removed the remaining demo account (New Bie) and the default `team` room from this workspace. Registration no longer creates an implicit general room; newcomers join the existing group rooms. The horizontal three-dot conversation config moved to the right side of the chat header. |
+| 1.25 | 2026-12-12 | Room-scoped WebSocket fan-out: a DM message reaches only its two members, a group message reaches every member of that group, and room updates, typing and agent deltas follow the same audience; the client ignores events for rooms it does not belong to. Fixes a DM leaking into another account's tab. |
+| 1.24 | 2026-12-12 | Registration now joins only the shared general room when one exists; other group rooms are invitation-only and no general room is created implicitly. Removed the demo `allchat-dev` / `release-room` groups from this workspace (they were rooms, not users). |
+| 1.21 | 2026-12-12 | Workspace cleanup: removed the remaining demo account (New Bie) and the default `team` room from this workspace. Registration no longer creates an implicit general room. The horizontal three-dot conversation config moved to the right side of the chat header. |
 | 1.20 | 2026-12-12 | Conversation UI cleanup: a 1:1 DM is displayed with the other participant's name (the stored "A & B" name is only a fallback); the chat header replaced the separate members/info buttons with one three-dot conversation config (opens the room drawer). The seeded demo people were removed from this workspace (tools kept). |
 | 1.19 | 2026-12-12 | Settings cleanup: the app icon now sits at the top-left of the Settings card; the user identity row and the Edit my profile button were removed (the rail avatar opens your profile). Settings keeps language, notifications, sign out and the app info. |
 | 1.18 | 2026-12-12 | Sidebar restructure: the brand bar, bottom Chats/Contacts tabs and bottom identity bar were replaced by a 56 px left rail (avatar → profile, Conversations, Contacts, New conversation, Settings at the bottom). Both search boxes were removed. Settings now carries the app info (AllChat, tagline, version). Contacts: clicking a person opens the DM (your own row opens the self-chat); the per-row action buttons were removed; right-click offers a single `View profile` item (your own profile/tool editor, or a read-only card for another person). Human profiles remain self-editable only. |

@@ -122,9 +122,12 @@ class Hub:
                 seen.append(user_id)
         return seen
 
-    async def broadcast(self, event: dict) -> None:
+    async def broadcast(self, event: dict, user_ids: list[str] | None = None) -> None:
         payload = None
-        for ws, _meta in list(self._clients.values()):
+        allowed = None if user_ids is None else set(user_ids)
+        for ws, meta in list(self._clients.values()):
+            if allowed is not None and meta.get("userId") not in allowed:
+                continue
             try:
                 if payload is None:
                     payload = event
@@ -324,7 +327,9 @@ def create_app(
 
     async def post_message(store: Store, message: dict) -> dict:
         store.add_message(message)
-        await hub.broadcast({"type": "message", "message": message})
+        room = store.room_by_id(message.get("roomId"))
+        audience = (room.get("memberIds") or []) if room else None
+        await hub.broadcast({"type": "message", "message": message}, user_ids=audience)
         return message
 
     async def enqueue_agent_job(*, user: dict, room: dict, message: dict, reason: str) -> dict:
@@ -376,6 +381,7 @@ def create_app(
                     "params": {"max": MAX_HOPS},
                     "message": f"Chain stopped: reached the {MAX_HOPS}-message hop limit.",
                 },
+                user_ids=room.get("memberIds") or [],
             )
             return
         for job in plan["agentJobs"]:
@@ -395,6 +401,7 @@ def create_app(
         )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "start", "kind": "tool"},
+            user_ids=room.get("memberIds") or [],
         )
 
         result = await run_tool_script(
@@ -407,6 +414,7 @@ def create_app(
         )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "stop", "kind": "tool"},
+            user_ids=room.get("memberIds") or [],
         )
 
         output = format_tool_output(result)
@@ -471,6 +479,7 @@ def create_app(
         active_invocations[user_id] = {"startedAt": now_ms(), "messageId": message_id}
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "start", "kind": "agent"},
+            user_ids=room.get("memberIds") or [],
         )
         started_at = now_ms()
 
@@ -481,7 +490,9 @@ def create_app(
         retried = False
 
         async def delta(payload: dict) -> None:
-            await hub.broadcast({"type": "agent:delta", **payload})
+            await hub.broadcast(
+                {"type": "agent:delta", **payload}, user_ids=room.get("memberIds") or []
+            )
 
         async def run() -> dict:
             nonlocal session_id
@@ -583,6 +594,7 @@ def create_app(
             active_invocations.pop(user_id, None)
             await hub.broadcast(
                 {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "stop", "kind": "agent"},
+                user_ids=room.get("memberIds") or [],
             )
 
     # ------------------------------------------------------------------
@@ -642,19 +654,28 @@ def create_app(
 
         store.add_user(user)
 
-        # A newcomer joins the existing group rooms. There is no implicit
-        # "general"/"team" room created on registration; DMs stay private.
+        # A newcomer joins the shared general room when one exists. Other group
+        # rooms are joined only by invitation, and DMs stay private. No general
+        # room is created implicitly.
+        general = next(
+            (
+                room
+                for room in store.rooms
+                if room.get("type") == "group" and room.get("isGeneral")
+            ),
+            None,
+        )
         changed_rooms = []
-        for room in store.rooms:
-            if room.get("type") != "group":
-                continue
-            if user["id"] not in room.get("memberIds", []):
-                room.setdefault("memberIds", []).append(user["id"])
-                store.update_room(room["id"], {})
-            changed_rooms.append(room)
+        if general and user["id"] not in general.get("memberIds", []):
+            general.setdefault("memberIds", []).append(user["id"])
+            store.update_room(general["id"], {})
+            changed_rooms.append(general)
 
         for room in changed_rooms:
-            await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+            await hub.broadcast(
+                {"type": "room", "room": _room_payload(store, room)},
+                user_ids=room.get("memberIds") or [],
+            )
         await hub.broadcast({"type": "user", "user": sanitize_user(user)})
 
         token = store.create_session(user["id"], SESSION_TTL_MS)
@@ -989,7 +1010,10 @@ def create_app(
             "updatedAt": now_ms(),
         }
         store.add_room(room)
-        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+        await hub.broadcast(
+            {"type": "room", "room": _room_payload(store, room)},
+            user_ids=room.get("memberIds") or [],
+        )
         return {"room": _room_payload(store, room)}
 
     @app.patch("/api/rooms/{room_id}")
@@ -1013,7 +1037,10 @@ def create_app(
                 raise ApiError("A group needs two members.")
             room["memberIds"] = members
         store.update_room(room_id, {})
-        await hub.broadcast({"type": "room", "room": _room_payload(store, room)})
+        await hub.broadcast(
+            {"type": "room", "room": _room_payload(store, room)},
+            user_ids=room.get("memberIds") or [],
+        )
         return {"room": _room_payload(store, room)}
 
     @app.get("/api/rooms/{room_id}/messages")
@@ -1232,7 +1259,8 @@ def create_app(
                 "roomId": room["id"],
                 "userId": user["id"],
                 "state": "stop" if body.get("state") == "stop" else "start",
-            }
+            },
+            user_ids=room.get("memberIds") or [],
         )
         return {"ok": True}
 

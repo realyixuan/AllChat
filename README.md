@@ -17,8 +17,9 @@ The relay switches messages and serves **no UI**. Every host runs a client node
 that serves the web app and proxies the relay — so that is the address you open.
 
 Registration is open and shared: every account joins the same workspace, so all
-participants are visible to everyone. Rooms are scoped to their members — groups
-include everyone, while DMs and self-chats stay private. The seeded demo account
+participants are visible to everyone. Rooms are scoped to their members — the
+shared general room includes everyone, other groups are by invitation, and DMs/
+self-chats stay private. The seeded demo account
 is `alice` with password `allchat`.
 
 New messages in other rooms can raise an **OS notification** (Chrome → system

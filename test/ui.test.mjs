@@ -437,7 +437,11 @@ async function main() {
     await sleep(200);
 
     // A teammate in an isolated browser context posts into their room; this tab
-    // must raise a notification because it is looking at a different room.
+    // must raise a notification because it is looking at a different room. New
+    // accounts join the shared general room; also give the peer a room of its own
+    // so the unread badge there is never cleared by this tab's reading tests.
+    await clickRoom('allchat-dev');
+    await sleep(400);
     const peerContext = await browser.createBrowserContext();
     try {
       const peer = await peerContext.newPage();
@@ -454,6 +458,19 @@ async function main() {
           }),
         });
         const data = await response.json();
+        // A group we create with Alice, separate from the room this tab reads.
+        const users = await (await fetch('/api/users')).json();
+        const alice = users.users.find((user) => user.handle === 'alice');
+        const groupName = `notify-room-${Date.now().toString(36)}`;
+        await fetch('/api/rooms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'group',
+            name: groupName,
+            memberIds: [data.user.id, alice?.id].filter(Boolean),
+          }),
+        });
         const rooms = await (await fetch('/api/rooms')).json();
         const mine = rooms.rooms.filter((room) => room.memberIds.includes(data.user.id));
         return { handle, rooms: mine.map((room) => ({ id: room.id, name: room.name })) };

@@ -178,6 +178,136 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(again["room"]["id"], room["id"])
         self.assertTrue(again.get("existing"))
 
+    def test_dm_message_reaches_its_members(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [self.api.user["id"], self.other.user["id"]]},
+        )
+        self.assertIn(status, (200, 201))
+        dm_id = body["room"]["id"]
+        probe = f"dm-probe-{time.time_ns()}"
+        token = self.other.session_token()
+
+        async def scenario():
+            async with websockets.connect(
+                f"ws://127.0.0.1:{self.port}/ws",
+                additional_headers={"Cookie": f"allchat_session={token}"},
+            ) as ws:
+                await ws.send(json.dumps({"type": "hello"}))
+                await asyncio.wait_for(ws.recv(), 5)
+                self.api.post(f"/api/rooms/{dm_id}/messages", json={"text": probe})
+                for _ in range(12):
+                    try:
+                        event = json.loads(await asyncio.wait_for(ws.recv(), 1))
+                    except asyncio.TimeoutError:
+                        return False
+                    if (
+                        event.get("type") == "message"
+                        and (event.get("message") or {}).get("text") == probe
+                    ):
+                        return True
+                return False
+
+        self.assertTrue(asyncio.run(scenario()))
+
+    def test_group_message_reaches_every_member(self):
+        third = Api(self.base)
+        try:
+            third.register(handle="groupmember")
+            ids = [self.api.user["id"], self.other.user["id"], third.user["id"]]
+            status, body, _ = self.api.post(
+                "/api/rooms",
+                json={"type": "group", "name": f"group-{time.time_ns()}", "memberIds": ids},
+            )
+            self.assertEqual(status, 201)
+            room_id = body["room"]["id"]
+            probe = f"group-probe-{time.time_ns()}"
+            tokens = [api.session_token() for api in (self.api, self.other, third)]
+
+            async def scenario():
+                sockets = []
+                try:
+                    for token in tokens:
+                        ws = await websockets.connect(
+                            f"ws://127.0.0.1:{self.port}/ws",
+                            additional_headers={"Cookie": f"allchat_session={token}"},
+                        )
+                        sockets.append(ws)
+                        await ws.send(json.dumps({"type": "hello"}))
+                        await asyncio.wait_for(ws.recv(), 5)
+                    self.api.post(f"/api/rooms/{room_id}/messages", json={"text": probe})
+                    results = []
+                    for ws in sockets:
+                        found = False
+                        for _ in range(12):
+                            try:
+                                event = json.loads(await asyncio.wait_for(ws.recv(), 1))
+                            except asyncio.TimeoutError:
+                                break
+                            if (
+                                event.get("type") == "message"
+                                and (event.get("message") or {}).get("text") == probe
+                            ):
+                                found = True
+                                break
+                        results.append(found)
+                    return results
+                finally:
+                    for ws in sockets:
+                        await ws.close()
+
+            self.assertEqual(asyncio.run(scenario()), [True, True, True])
+        finally:
+            third.close()
+
+    def test_dm_events_are_not_sent_to_outsiders(self):
+        outsider = Api(self.base)
+        try:
+            outsider.register(handle="wsoutsider")
+            token = outsider.session_token()
+            status, body, _ = self.api.post(
+                "/api/rooms",
+                json={
+                    "type": "dm",
+                    "memberIds": [self.api.user["id"], self.other.user["id"]],
+                },
+            )
+            self.assertIn(status, (200, 201))
+            dm_id = body["room"]["id"]
+            probe = f"private-{time.time_ns()}"
+
+            async def scenario():
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+                    status, _, _ = self.api.post(
+                        f"/api/rooms/{dm_id}/messages", json={"text": probe}
+                    )
+                    self.assertEqual(status, 201)
+                    deadline = time.monotonic() + 1.2
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return True
+                        try:
+                            event = json.loads(await asyncio.wait_for(ws.recv(), remaining))
+                        except asyncio.TimeoutError:
+                            return True
+                        if event.get("type") == "room" and (event.get("room") or {}).get("id") == dm_id:
+                            return False
+                        if (
+                            event.get("type") == "message"
+                            and (event.get("message") or {}).get("text") == probe
+                        ):
+                            return False
+
+            self.assertTrue(asyncio.run(scenario()))
+        finally:
+            outsider.close()
+
     # -- messages -------------------------------------------------------
     def test_post_and_read_message(self):
         _, rooms, _ = self.api.get("/api/rooms")

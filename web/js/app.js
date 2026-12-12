@@ -609,18 +609,25 @@ function handleSocketEvent(event) {
       renderHeader();
       renderDrawer();
       break;
-    case 'message':
-      announceIncoming(event.message);
-      onIncomingMessage(event.message);
+    case 'message': {
+      const message = event.message;
+      const room = getRoom(message?.roomId);
+      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      announceIncoming(message);
+      onIncomingMessage(message);
       break;
-    case 'room':
-      state.rooms.set(event.room.id, event.room);
+    }
+    case 'room': {
+      const room = event.room;
+      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      state.rooms.set(room.id, room);
       renderRoomList();
-      if (event.room.id === state.activeRoomId) {
+      if (room.id === state.activeRoomId) {
         renderHeader();
         renderDrawer();
       }
       break;
+    }
     case 'user':
       state.users.set(event.user.id, event.user);
       if (event.user.id === state.meId) {
@@ -637,7 +644,9 @@ function handleSocketEvent(event) {
     case 'agent:job':
       runtime?.handleJob(event);
       break;
-    case 'agent:delta':
+    case 'agent:delta': {
+      const room = getRoom(event.roomId);
+      if (!room || !(room.memberIds || []).includes(state.meId)) break;
       if (event.text) {
         state.deltas.set(`${event.userId}:${event.roomId}`, {
           userId: event.userId,
@@ -651,12 +660,14 @@ function handleSocketEvent(event) {
         if (event.roomId !== state.activeRoomId) renderRoomList();
       }
       break;
+    }
     case 'agent:typing':
-      setTyping(event.roomId, event.userId, event.kind || 'agent', event.state === 'start');
+    case 'typing': {
+      const room = getRoom(event.roomId);
+      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      setTyping(event.roomId, event.userId, event.type === 'typing' ? 'human' : event.kind || 'agent', event.state === 'start');
       break;
-    case 'typing':
-      setTyping(event.roomId, event.userId, 'human', event.state === 'start');
-      break;
+    }
     case 'toast':
       toast(event.code ? t(event.code, event.params || {}) : event.message, event.level || 'info');
       break;
@@ -716,6 +727,8 @@ function tickEphemeral() {
 
 function onIncomingMessage(message) {
   const room = getRoom(message.roomId);
+  // Live events and POST responses can only touch rooms this user belongs to.
+  if (!room || !(room.memberIds || []).includes(state.meId)) return;
   const list = state.messages.get(message.roomId);
   const exists = (list || []).some(
     (m) =>
