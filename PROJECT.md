@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.22 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.23 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -109,7 +109,7 @@ AllChat closes that gap by making agents and tools first-class room participants
 ### FR-1 Participants
 
 - **Human**: handle, display name, role (free text: Frontend Engineer, QA, Team
-  Lead, IT Ops, …), an optional emoji avatar on a soft colour tint, and an
+  Lead, IT Ops, …), an optional emoji avatar on a neutral white tile, and an
   optional agent attachment. Participants without an emoji fall back to a
   monogram derived from the display name.
 - **Tool**: handle, description, execution config (command template, cwd,
@@ -228,7 +228,7 @@ Safety rules:
   system events are centred.
 - Visual system: white surfaces, `#f2f2f3` chat canvas, `#f6f8fa` chrome,
   `#d8dee6` hairlines, a single blue accent (`#2f6fed`), 6–8 px radii, 13 px body
-  text, no shadows or tails on bubbles. Emoji avatars sit on a 16 % colour tint
+  text, no shadows or tails on bubbles. Emoji avatars sit on neutral white tiles
   (tools warm grey); a monogram is used when no emoji is set.
 - Markdown: headings, lists, tables, blockquotes, links, inline code and fenced
   code with a copy button. HTML is sanitised (DOMPurify).
@@ -435,7 +435,7 @@ Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
 User {
   id, handle, displayName, kind: "human"|"tool",
   role, description, status: "online"|"away"|"offline",
-  avatar: { emoji, color },          // emoji on a soft tint; monogram fallback
+  avatar: { emoji, color },          // emoji; color stored but not rendered
   createdAt,
   agent?: {                       // humans only
     enabled, url, username, password,            // password never serialized to clients
@@ -763,6 +763,7 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.23 | 2026-12-12 | Avatar tiles are uniformly white in the chat, rail, lists and profile editor. The per-user colour tint was removed (the purple seen in a DM was the other participant's stored colour; the profile showed your own); without a colour picker the stored colour is no longer rendered. |
 | 1.22 | 2026-12-12 | Profile editor: the modal is narrower (520 px) with a single-column form; the avatar emoji tile sits at the very top-left of the modal header; the colour swatches were removed and saving omits `color`, so the relay keeps the existing value. |
 | 1.21 | 2026-12-12 | Workspace cleanup: removed the remaining demo account (New Bie) and the default `team` room from this workspace. Registration no longer creates an implicit general room; newcomers join the existing group rooms. The horizontal three-dot conversation config moved to the right side of the chat header. |
 | 1.20 | 2026-12-12 | Conversation UI cleanup: a 1:1 DM is displayed with the other participant's name (the stored "A & B" name is only a fallback); the chat header replaced the separate members/info buttons with one three-dot conversation config (opens the room drawer). The seeded demo people were removed from this workspace (tools kept). |

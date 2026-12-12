@@ -89,10 +89,7 @@ export function avatarEl(user, { size = 40, online = false, showStatus = false }
   const emoji = user?.avatar?.emoji || '';
   const node = el('div', {
     class: `avatar${user?.kind === 'tool' ? ' tool' : ''}${emoji ? ' emoji' : ''}`,
-    style: {
-      '--size': `${size}px`,
-      '--avatar-color': user?.avatar?.color || '#7c5cff',
-    },
+    style: { '--size': `${size}px` },
     'aria-hidden': 'true',
   });
   // Emoji avatar when the participant chose one, otherwise a monogram.

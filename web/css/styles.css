@@ -3713,3 +3713,26 @@ body[data-auth-tab="login"] .auth-card {
 .profile-modal .modal-head .profile-avatar-head .emoji-input {
   margin: 0;
 }
+
+/* Avatar tiles are uniformly white; the stored avatar colour is no longer
+   rendered (and is no longer editable in the UI). */
+.avatar,
+.sidebar .avatar,
+.avatar.tool,
+.sidebar .avatar.tool {
+  background: #ffffff;
+}
+
+.avatar::after {
+  display: none;
+}
+
+.avatar.tool {
+  color: #6f5d1e;
+  box-shadow: inset 0 0 0 1px rgba(31, 35, 40, 0.06);
+}
+
+.field input.emoji-input,
+.field input.emoji-input.is-empty {
+  background: #ffffff;
+}

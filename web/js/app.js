@@ -2585,8 +2585,6 @@ function openUserEditor(userId, { onSaved } = {}) {
     'aria-label': t('profile.avatar'),
     title: t('profile.avatar'),
   });
-  emojiInput.style.setProperty('--avatar-color', user.avatar?.color || (isTool ? '#4f4f4f' : '#7c5cff'));
-
   // The emoji input doubles as the live preview: one tile, no duplicate avatar.
   const refreshPreview = () => {
     emojiInput.classList.toggle('is-empty', !emojiInput.value.trim());
