@@ -3060,6 +3060,69 @@ body {
   color: var(--text-soft);
 }
 
+/* Waiting zone: agents triaging an unaddressed group message. */
+.triage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 1080px;
+  margin: 0 auto 6px;
+  padding: 0 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.triage-bar[hidden] {
+  display: none;
+}
+
+.triage-label {
+  color: var(--muted);
+  margin-right: 2px;
+}
+
+.triage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px 2px 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text-soft);
+  line-height: 1.4;
+}
+
+.triage-chip .avatar {
+  --size: 18px;
+  border-radius: 50%;
+  font-size: 10px;
+}
+
+.triage-name {
+  font-weight: 550;
+  color: var(--text);
+}
+
+.triage-state {
+  color: var(--muted);
+}
+
+.triage-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-left: 1px;
+  animation: pulse 1.4s infinite ease-in-out;
+}
+
+.triage-chip:not(.thinking) .triage-pulse {
+  background: #c9ced6;
+  animation: none;
+}
+
 /* Buttons, inputs, modals --------------------------------------------- */
 
 .btn {

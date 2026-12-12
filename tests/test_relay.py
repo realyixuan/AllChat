@@ -334,6 +334,114 @@ class RelayTest(unittest.TestCase):
         finally:
             third.close()
 
+    def test_group_triage_notifies_only_online_agents(self):
+        online = Api(self.base)
+        offline = Api(self.base)
+        try:
+            online.register(
+                handle=f"onlineagent{time.time_ns() % 100000}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9"},
+            )
+            offline.register(
+                handle=f"offlineagent{time.time_ns() % 100000}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9"},
+            )
+            ids = [self.api.user["id"], online.user["id"], offline.user["id"]]
+            status, body, _ = self.api.post(
+                "/api/rooms",
+                json={"type": "group", "name": f"triage-{time.time_ns()}", "memberIds": ids},
+            )
+            self.assertEqual(status, 201)
+            room_id = body["room"]["id"]
+            probe = f"triage-probe-{time.time_ns()}"
+            token = online.session_token()
+
+            async def scenario():
+                events = []
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+                    self.api.post(f"/api/rooms/{room_id}/messages", json={"text": probe})
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        try:
+                            event = json.loads(await asyncio.wait_for(ws.recv(), 1))
+                        except asyncio.TimeoutError:
+                            break
+                        events.append(event)
+                        if event.get("type") == "triage:done":
+                            break
+                        if event.get("type") == "agent:job":
+                            return events, event
+                    return events, None
+
+            events, job = asyncio.run(scenario())
+            self.assertIsNotNone(job, events)
+            self.assertEqual(job["reason"], "triage")
+            starts = [event for event in events if event.get("type") == "triage:start"]
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(starts[0]["userIds"], [online.user["id"]])
+            self.assertNotIn(offline.user["id"], starts[0]["userIds"])
+        finally:
+            online.close()
+            offline.close()
+
+    def test_triage_done_is_broadcast_even_when_the_agent_fails(self):
+        agent_api = Api(self.base)
+        try:
+            agent_api.register(
+                handle=f"failagent{time.time_ns() % 100000}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9"},
+            )
+            ids = [self.api.user["id"], agent_api.user["id"]]
+            status, body, _ = self.api.post(
+                "/api/rooms",
+                json={"type": "group", "name": f"triage-done-{time.time_ns()}", "memberIds": ids},
+            )
+            self.assertEqual(status, 201)
+            room_id = body["room"]["id"]
+            probe = f"triage-{time.time_ns()}"
+            token = agent_api.session_token()
+
+            async def scenario():
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+                    self.api.post(f"/api/rooms/{room_id}/messages", json={"text": probe})
+                    job = None
+                    while job is None:
+                        event = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                        if event.get("type") == "agent:job":
+                            job = event
+                    # The OpenCode URL points at a closed port, so the turn
+                    # fails; the waiting zone must still be cleared.
+                    agent_api.post(
+                        "/api/agent/invoke",
+                        json={
+                            "jobId": job["jobId"],
+                            "userId": job["userId"],
+                            "roomId": job["roomId"],
+                            "messageId": job["messageId"],
+                        },
+                    )
+                    while True:
+                        event = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                        if event.get("type") == "triage:done":
+                            return event
+
+            done = asyncio.run(scenario())
+            self.assertEqual(done["roomId"], room_id)
+            self.assertEqual(done["userId"], agent_api.user["id"])
+            self.assertFalse(done["replied"])
+        finally:
+            agent_api.close()
+
     def test_dm_events_are_not_sent_to_outsiders(self):
         outsider = Api(self.base)
         try:

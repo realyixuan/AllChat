@@ -147,13 +147,6 @@ def plan_dispatch(
             not explicit
             and message.get("kind") == "human"
             and room.get("type") == "group"
-            and (member.get("agent") or {}).get("trigger") == "all"
-        ):
-            reason = "trigger-all"
-        elif (
-            not explicit
-            and message.get("kind") == "human"
-            and room.get("type") == "group"
             and (member.get("agent") or {}).get("url")
         ):
             # No one was addressed: let every reachable agent read the message and

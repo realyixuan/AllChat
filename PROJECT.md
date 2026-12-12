@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.28 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.30 · **Status:** Implemented (v0.8.3, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -184,14 +184,27 @@ Each human's agent has a trigger:
 | Trigger   | Reacts to                                                          |
 |-----------|--------------------------------------------------------------------|
 | `mention` | default — when the owner is `@mentioned`, in a DM, or (in a group with no @mention and an OpenCode URL) to **triage** the message and answer only if relevant |
-| `all`     | every human message in a room the owner belongs to                |
 | `off`     | never automatically (you can still ask your agent from a teammate's message menu or with `/agent <question>`) |
 
-Group triage sends the message to every enabled agent with a URL. The prompt asks
-the agent to answer only if it has something useful; otherwise it replies with
-`NO_REPLY`, which the relay drops (no message, no failure card). Decorated forms
-(`**NO_REPLY**`, `No_Reply.`, `NO REPLY`) are recognised too. Triage failures are
-silent. Agents run in their owner's browser, so an offline owner cannot triage.
+There is no "answer every message" trigger: every eligible agent reads an
+unaddressed group message and decides for itself whether to reply. Accounts saved
+with the old `all` value are treated as `mention` (their next save normalises the
+stored value).
+
+Group triage sends the message to every enabled agent with a URL **whose owner has
+an open WebSocket**. The prompt asks the agent to answer only if it has something
+useful; otherwise it replies with `NO_REPLY`, which the relay drops (no message, no
+failure card). Decorated forms (`**NO_REPLY**`, `No_Reply.`, `NO REPLY`) are
+recognised too. Triage failures are silent. Agents run in their owner's browser, so
+offline owners are simply not part of the triage round.
+
+While those agents decide, the client shows a **waiting zone** above the composer:
+one chip per online agent, with its avatar and name, marked *queued* until the agent
+starts and *considering…* while it runs. The tray is not part of the message
+history and stores nothing. When an agent answers, its normal agent message
+appears; when it returns `NO_REPLY`, its chip disappears silently. A chip also
+expires after 45 s if the runtime never picks the job up, so a stale "considering"
+state never sticks.
 
 Safety rules:
 
@@ -330,9 +343,19 @@ Server → client WebSocket event:
   "userId": "u_alice",
   "roomId": "r_dev",
   "messageId": "m_…",
-  "reason": "mention" | "trigger-all" | "dm" | "tool-result" | "triage",
+  "reason": "mention" | "dm" | "tool-result" | "triage",
   "depth": 1
 }
+```
+
+Triage also emits two room-scoped events. `triage:start` lists only the agent
+owners that are actually online; `agent:typing` carries `"triage": true` so the
+client keeps the event in the waiting zone instead of creating a typing row; and
+`triage:done` clears the chip whether the agent answered, stayed silent, or failed.
+
+```json
+{ "type": "triage:start", "roomId": "r_dev", "messageId": "m_…", "userIds": ["u_alice"] }
+{ "type": "triage:done", "roomId": "r_dev", "userId": "u_alice", "replied": true }
 ```
 
 Client → server REST:
@@ -465,7 +488,7 @@ User {
     model: { providerID, modelID } | null,
     agentID: string | null,
     directory: string | null,
-    trigger: "mention"|"all"|"off",
+    trigger: "mention"|"off",             // legacy "all" is read as mention
     sessions: { [roomId]: sessionId }
   },
   reads?: { [roomId]: timestamp } // how far this user has read each room
@@ -599,6 +622,12 @@ team; presence lists only show teammates.
   card with the question in a tinted section above the answer. The tip line
   carries the keyboard hint and the agent-mode chip; the mention popup opens above
   the caret with avatar + role.
+- **Waiting zone**: an unaddressed group message that several agents are triaging
+  shows a thin row of chips directly above the composer (below the reply bar),
+  each with an 18 px avatar, the owner's name, a state word (*queued* /
+  *considering…*) and a pulsing dot. It never becomes a message, creates no typing
+  row, and disappears chip-by-chip as each agent decides; it is per-room, so
+  switching conversations shows the other room's batch.
 - **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
 - **Settings**: the account menu carries the language picker (English / 中文) and
   the desktop-notification control; a language change applies immediately and is
@@ -785,6 +814,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.30 | 2026-12-12 | Group triage has its own **waiting zone** above the composer: chips with the online agents that are deciding whether an unaddressed group message needs an answer (*queued* → *considering…*), cleared as each agent replies or stays silent. Only agents with a live WebSocket are dispatched, so nobody waits on an offline owner; a chip expires after 45 s if the runtime never picks it up. `triage:start` / `triage:done` are new room-scoped events and `agent:typing` carries `triage: true`. The `all` trigger was removed (the agent always decides); legacy `all` accounts behave as `mention`. Version 0.8.3. |
 | 1.29 | 2026-12-12 | Agent replies can no longer vanish: an empty agent turn is always a no-op (`suppressed: true`, parent echoed) even when an old client omits `meta.viaAgent`; the client ignores malformed/empty invoke results and never POSTs a blank body; a failed reply POST is retried once (idempotent `clientId`) and, if it still fails, the generated answer is kept in an inline card with **Post reply** so it can be delivered without re-running the agent. `NO_REPLY` triage detection now accepts decorated forms (`**NO_REPLY**`, `No_Reply.`, `NO REPLY`). Version bumped to 0.8.2 to bust the cached `app.js`/`styles.css`. |
 | 1.0 | 2026-12-08 | Initial implemented specification: participants, rooms, mention routing, OpenCode agents, server-side tools, WeChat UI, persistence, tests. |
 | 1.1 | 2026-12-09 | Tools surfaced as users everywhere: unified Participants manager (All/People/Tool users) accessible from the sidebar, tool users listed in the identity panel and room info, badges and tool-specific edit/test actions. |

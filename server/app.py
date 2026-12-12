@@ -61,7 +61,15 @@ from shared.util import (
 
 log = logging.getLogger("allchat.server")
 
-AGENT_TRIGGERS = ("mention", "all", "off")
+AGENT_TRIGGERS = ("mention", "off")
+# `all` was removed: every eligible agent now triages an unaddressed group
+# message and decides for itself. Legacy accounts keep working as `mention`.
+LEGACY_TRIGGERS = {"all": "mention"}
+
+
+def normalize_trigger(value: Any) -> str:
+    value = LEGACY_TRIGGERS.get(value, value)
+    return value if value in AGENT_TRIGGERS else "mention"
 
 
 def _room_payload(store: Store, room: dict) -> dict:
@@ -122,6 +130,9 @@ class Hub:
             if user_id and user_id not in seen:
                 seen.append(user_id)
         return seen
+
+    def is_online(self, user_id: str) -> bool:
+        return any(meta.get("userId") == user_id for _, meta in self._clients.values())
 
     async def broadcast(self, event: dict, user_ids: list[str] | None = None) -> None:
         payload = None
@@ -385,7 +396,27 @@ def create_app(
                 user_ids=room.get("memberIds") or [],
             )
             return
+        # Triage is only meaningful for agents whose owner has a live tab. Tell
+        # the room which ones are considering a reply before their jobs arrive,
+        # so the waiting zone is already populated when typing starts.
+        triage_ids = {
+            job["user"]["id"]
+            for job in plan["agentJobs"]
+            if job["reason"] == "triage" and hub.is_online(job["user"]["id"])
+        }
+        if triage_ids:
+            await hub.broadcast(
+                {
+                    "type": "triage:start",
+                    "roomId": room["id"],
+                    "messageId": message["id"],
+                    "userIds": sorted(triage_ids),
+                },
+                user_ids=room.get("memberIds") or [],
+            )
         for job in plan["agentJobs"]:
+            if job["reason"] == "triage" and job["user"]["id"] not in triage_ids:
+                continue
             await enqueue_agent_job(user=job["user"], room=room, message=message, reason=job["reason"])
         for job in plan["toolJobs"]:
             spawn(execute_tool_job(store, tool=job["user"], room=room, message=message))
@@ -478,9 +509,23 @@ def create_app(
         if user_id in active_invocations:
             raise ApiError(f"{user['displayName']}'s agent is already working.", 409)
 
+        prompt_reason = (
+            "tool-result" if message.get("kind") == "tool" else reason or "mention"
+        )
+        is_triage = prompt_reason == "triage"
+
         active_invocations[user_id] = {"startedAt": now_ms(), "messageId": message_id}
         await hub.broadcast(
-            {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "start", "kind": "agent"},
+            {
+                "type": "agent:typing",
+                "roomId": room_id,
+                "userId": user_id,
+                "state": "start",
+                "kind": "agent",
+                # Triage is speculative: the client shows it in the waiting
+                # zone, not as a normal typing row in the message history.
+                "triage": is_triage,
+            },
             user_ids=room.get("memberIds") or [],
         )
         started_at = now_ms()
@@ -490,9 +535,6 @@ def create_app(
         directory = agent.get("directory") or str(project_root)
         session_id = (agent.get("sessions") or {}).get(room_id)
         retried = False
-        prompt_reason = (
-            "tool-result" if message.get("kind") == "tool" else reason or "mention"
-        )
 
         async def delta(payload: dict) -> None:
             await hub.broadcast(
@@ -608,7 +650,14 @@ def create_app(
         finally:
             active_invocations.pop(user_id, None)
             await hub.broadcast(
-                {"type": "agent:typing", "roomId": room_id, "userId": user_id, "state": "stop", "kind": "agent"},
+                {
+                    "type": "agent:typing",
+                    "roomId": room_id,
+                    "userId": user_id,
+                    "state": "stop",
+                    "kind": "agent",
+                    "triage": is_triage,
+                },
                 user_ids=room.get("memberIds") or [],
             )
 
@@ -663,7 +712,7 @@ def create_app(
             "model": parse_model_ref(incoming_agent.get("model")) if incoming_agent.get("model") else None,
             "agentID": as_string(incoming_agent.get("agentID"), 80) or None,
             "directory": as_string(incoming_agent.get("directory"), 500) or str(project_root),
-            "trigger": incoming_agent.get("trigger") if incoming_agent.get("trigger") in AGENT_TRIGGERS else "mention",
+            "trigger": normalize_trigger(incoming_agent.get("trigger")),
             "sessions": {},
         }
 
@@ -894,9 +943,10 @@ def create_app(
                 agent["password"] = ""
                 credentials_changed = True
             if incoming.get("trigger") is not None:
-                if incoming["trigger"] not in AGENT_TRIGGERS:
-                    raise ApiError("Trigger must be mention, all or off.")
-                agent["trigger"] = incoming["trigger"]
+                trigger = incoming["trigger"]
+                if trigger not in AGENT_TRIGGERS and trigger not in LEGACY_TRIGGERS:
+                    raise ApiError("Trigger must be mention or off.")
+                agent["trigger"] = normalize_trigger(trigger)
             if incoming.get("model") is not None:
                 agent["model"] = parse_model_ref(incoming["model"]) if incoming["model"] else None
             if incoming.get("agentID") is not None:
@@ -1214,6 +1264,7 @@ def create_app(
                 raise ApiError("This agent turn is already running.", 409)
             manual_claims[manual_key] = now_ms()
 
+        result = None
         try:
             reason = job.get("reason") if job else "manual"
             result = await invoke_agent_for_user(
@@ -1225,6 +1276,18 @@ def create_app(
         finally:
             if manual_key:
                 manual_claims.pop(manual_key, None)
+            if job and job.get("reason") == "triage":
+                # The waiting zone is cleared as soon as the agent decides —
+                # whether it answered, stayed silent, or failed.
+                await hub.broadcast(
+                    {
+                        "type": "triage:done",
+                        "roomId": room_id,
+                        "userId": user_id,
+                        "replied": bool(result and not result.get("suppressed")),
+                    },
+                    user_ids=room.get("memberIds") or [],
+                )
 
     @app.post("/api/agent/ask")
     async def agent_ask(request: Request) -> dict:

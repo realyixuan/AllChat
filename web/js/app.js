@@ -46,6 +46,10 @@ const state = {
   unreadAgent: new Set(), // rooms whose unread backlog contains an agent reply
   online: new Set(),
   typing: new Map(), // roomId -> Map(userId -> { kind, at })
+  // Group triage: agents that are deciding whether an unaddressed group
+  // message deserves an answer. Shown in a tray above the composer, never as
+  // message rows. roomId -> { messageId, users: Map(userId -> { at, thinking }) }
+  triage: new Map(),
   deltas: new Map(), // `${userId}:${roomId}` -> { userId, roomId, messageId, text, at }
   agentFailure: new Map(), // roomId -> { messageId, text, at }
   pendingAsk: new Map(), // `${roomId}:${userId}` -> { userId, question }
@@ -201,6 +205,7 @@ function bindDom() {
   dom.composer = document.getElementById('composer');
   dom.composerBox = document.getElementById('composer-box');
   dom.replyBar = document.getElementById('reply-bar');
+  dom.triageBar = document.getElementById('triage-bar');
   dom.mentionPop = document.getElementById('mention-pop');
   dom.agentModeChip = document.getElementById('agent-mode-chip');
   dom.newRoomBtn = document.getElementById('new-room-btn');
@@ -612,6 +617,30 @@ function handleSocketEvent(event) {
       renderHeader();
       renderDrawer();
       break;
+    case 'triage:start': {
+      const room = getRoom(event.roomId);
+      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      const sameBatch =
+        state.triage.get(event.roomId)?.messageId === event.messageId;
+      const batch = sameBatch
+        ? state.triage.get(event.roomId)
+        : { messageId: event.messageId, users: new Map() };
+      for (const userId of event.userIds || []) {
+        const previous = batch.users.get(userId);
+        batch.users.set(userId, { at: Date.now(), thinking: previous?.thinking || false });
+      }
+      state.triage.set(event.roomId, batch);
+      if (event.roomId === state.activeRoomId) renderTriage();
+      break;
+    }
+    case 'triage:done': {
+      const batch = state.triage.get(event.roomId);
+      if (!batch) break;
+      batch.users.delete(event.userId);
+      if (!batch.users.size) state.triage.delete(event.roomId);
+      if (event.roomId === state.activeRoomId) renderTriage();
+      break;
+    }
     case 'message': {
       const message = event.message;
       const room = getRoom(message?.roomId);
@@ -672,6 +701,18 @@ function handleSocketEvent(event) {
     case 'typing': {
       const room = getRoom(event.roomId);
       if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (event.triage) {
+        // Triage never creates a typing row: mark the waiting-zone chip as
+        // "considering" instead.
+        const batch = state.triage.get(event.roomId);
+        const entry = batch?.users.get(event.userId);
+        if (entry) {
+          entry.thinking = event.state === 'start';
+          entry.at = Date.now();
+          if (event.roomId === state.activeRoomId) renderTriage();
+        }
+        break;
+      }
       setTyping(event.roomId, event.userId, event.type === 'typing' ? 'human' : event.kind || 'agent', event.state === 'start');
       break;
     }
@@ -725,6 +766,19 @@ function tickEphemeral() {
       changed = true;
     }
   }
+  // An agent whose runtime never picked up the job (tab open, agent off)
+  // would otherwise leave a chip forever. Nothing is announced when it expires.
+  let triageChanged = false;
+  for (const [roomId, batch] of state.triage) {
+    for (const [userId, entry] of batch.users) {
+      if (nowTs - entry.at > 45_000) {
+        batch.users.delete(userId);
+        triageChanged = true;
+      }
+    }
+    if (!batch.users.size) state.triage.delete(roomId);
+  }
+  if (triageChanged && state.activeRoomId) renderTriage();
   if (changed) {
     renderRoomList();
     renderHeader();
@@ -1271,6 +1325,7 @@ function removeRoomLocally(roomId) {
   state.unread.delete(roomId);
   state.unreadAgent.delete(roomId);
   state.typing.delete(roomId);
+  state.triage.delete(roomId);
   state.agentFailure.delete(roomId);
   readMarkers.delete(roomId);
   for (const key of [...state.pendingAsk.keys()]) {
@@ -1395,6 +1450,54 @@ function renderComposer() {
     dom.agentModeChip.classList.toggle('off', runtime.mode === 'off');
     dom.agentModeChip.title = t('sidebar.agentMode');
   }
+
+  renderTriage();
+}
+
+/**
+ * The waiting zone: agents that are deciding whether an unaddressed group
+ * message needs an answer. It is deliberately not part of the message history —
+ * nothing is stored, and an agent that stays silent leaves no trace.
+ */
+function renderTriage() {
+  if (!dom.triageBar) return;
+  const room = activeRoom();
+  const batch = room ? state.triage.get(room.id) : null;
+  const chips = [];
+  if (batch) {
+    for (const [userId, entry] of batch.users) {
+      const user = getUser(userId);
+      if (!user) continue;
+      chips.push(
+        el(
+          'span',
+          {
+            class: `triage-chip${entry.thinking ? ' thinking' : ''}`,
+            title: t('triage.chipTitle', { name: user.displayName }),
+          },
+          [
+            avatarEl(user, { size: 18 }),
+            el('span', { class: 'triage-name', text: user.displayName }),
+            el('span', {
+              class: 'triage-state',
+              text: t(entry.thinking ? 'triage.analyzing' : 'triage.waiting'),
+            }),
+            el('span', { class: 'triage-pulse', 'aria-hidden': 'true' }),
+          ],
+        ),
+      );
+    }
+  }
+  if (!chips.length) {
+    dom.triageBar.hidden = true;
+    dom.triageBar.replaceChildren();
+    return;
+  }
+  dom.triageBar.hidden = false;
+  dom.triageBar.replaceChildren(
+    el('span', { class: 'triage-label', text: t('triage.title') }),
+    ...chips,
+  );
 }
 
 function renderDrawer() {
@@ -1420,11 +1523,9 @@ function renderDrawer() {
             el('span', { class: 'dot agent' }),
             el('span', {
               text:
-                user.agent.trigger === 'all'
-                  ? 'agent · answers all messages'
-                  : user.agent.trigger === 'mention'
-                    ? 'agent · answers @mentions'
-                    : 'agent · manual only',
+                user.agent.trigger === 'off'
+                  ? 'agent · manual only'
+                  : 'agent · answers @mentions + triage',
             }),
           ])
         : null;
@@ -2832,10 +2933,10 @@ function openUserEditor(userId, { onSaved } = {}) {
     const enabled = el('input', { type: 'checkbox', checked: Boolean(user.agent?.enabled) });
     const trigger = el('select', {}, [
       el('option', { value: 'mention', text: t('agent.triggerMention') }),
-      el('option', { value: 'all', text: t('agent.triggerAll') }),
       el('option', { value: 'off', text: t('agent.triggerOff') }),
     ]);
-    trigger.value = user.agent?.trigger || 'mention';
+    // `all` was removed; older profiles fall back to mention + triage.
+    trigger.value = user.agent?.trigger === 'off' ? 'off' : 'mention';
     const url = el('input', { type: 'url', placeholder: 'http://127.0.0.1:49374', value: user.agent?.url || '' });
     const username = el('input', { type: 'text', placeholder: 'opencode', value: user.agent?.username || 'opencode' });
     const password = el('input', {

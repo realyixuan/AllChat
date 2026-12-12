@@ -33,7 +33,7 @@ def tool(user_id: str, handle: str) -> dict:
     return {"id": user_id, "handle": handle, "displayName": handle.title(), "kind": "tool", "tool": {"command": "true"}}
 
 
-USERS = [human("u_a", "alice"), human("u_b", "bob"), human("u_c", "carol", trigger="all"), tool("u_t", "redis")]
+USERS = [human("u_a", "alice"), human("u_b", "bob"), human("u_c", "carol"), tool("u_t", "redis")]
 ROOM = {"id": "r1", "type": "group", "name": "dev", "memberIds": [user["id"] for user in USERS]}
 
 
@@ -123,10 +123,19 @@ class DispatchPlanTest(unittest.TestCase):
         self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
         self.assertEqual(plan["toolJobs"][0]["reason"], "mention")
 
-    def test_trigger_all_reacts_to_unaddressed(self):
-        plan = plan_dispatch(message=message(), room=ROOM, users=USERS)
-        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_c"])
-        self.assertEqual(plan["agentJobs"][0]["reason"], "trigger-all")
+    def test_legacy_all_trigger_now_uses_triage(self):
+        # `all` was removed: an old saved trigger must not create a
+        # trigger-all job; the agent triages the message like everyone else.
+        users = [
+            human("u_a", "alice", url="http://127.0.0.1:9"),
+            human("u_c", "carol", trigger="all", url="http://127.0.0.1:9"),
+        ]
+        room = {"id": "r_triage", "type": "group", "name": "dev", "memberIds": ["u_a", "u_c"]}
+        plan = plan_dispatch(message=message(authorId="u_a"), room=room, users=users)
+        self.assertEqual(
+            [(job["user"]["id"], job["reason"]) for job in plan["agentJobs"]],
+            [("u_c", "triage")],
+        )
 
     def test_dm_wakes_the_other_human(self):
         room = {**ROOM, "type": "dm", "memberIds": ["u_a", "u_b"]}
@@ -149,7 +158,8 @@ class DispatchPlanTest(unittest.TestCase):
             users=users,
         )
         reasons = {job["user"]["id"]: job["reason"] for job in plan["agentJobs"]}
-        self.assertEqual(reasons, {"u_b": "triage", "u_c": "trigger-all"})
+        self.assertEqual(reasons, {"u_b": "triage", "u_c": "triage"})
+        self.assertNotIn("trigger-all", {job["reason"] for job in plan["agentJobs"]})
 
     def test_group_triage_needs_a_url_and_skips_agent_messages(self):
         no_url = [human("u_a", "alice"), human("u_b", "bob")]
