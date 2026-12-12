@@ -223,7 +223,7 @@ async function main() {
     // Send a tool command.
     await page.click('#composer');
     await page.type('#composer', '@ops uptime');
-    await page.click('#send-btn');
+    await page.keyboard.press('Enter');
     await page.waitForFunction(
       () => [...document.querySelectorAll('.tool-bubble')].some((node) => /uptime/i.test(node.innerText)),
       { timeout: 25_000 },
@@ -244,7 +244,7 @@ async function main() {
     });
     await page.click('#composer');
     await page.type('#composer', '**bold** <img src=x onerror="window.__xss=1"> <script>window.__xss=2</script>');
-    await page.click('#send-btn');
+    await page.keyboard.press('Enter');
     await page.waitForFunction(
       () => [...document.querySelectorAll('.msg-row.self .md')].some((n) => n.textContent.includes('bold')),
       { timeout: 10_000 },
@@ -669,9 +669,15 @@ async function main() {
     }
 
     // --- agent failure is surfaced inline, with a retry action ----------
-    check((await page.$$('.conn-pill')).length === 1, 'header shows the connection state');
+    check((await page.$$('.conn-pill')).length === 0, 'header leaves presence to the avatars');
+    check(
+      await page.evaluate(
+        () => !document.querySelector('.msg-row.self [title="Ask my agent to answer this message"]'),
+      ),
+      'agent action stays off your own messages',
+    );
     const sparkle = await page.evaluate(() => {
-      const button = document.querySelector('[title="Run my agent on this message"]');
+      const button = document.querySelector('[title="Ask my agent to answer this message"]');
       if (!button) return false;
       button.click();
       return true;
@@ -695,7 +701,7 @@ async function main() {
         check(false, 'agent failure renders inline');
       }
     } else {
-      check(false, 'manual agent action is available on own messages');
+      check(false, 'manual agent action is available on teammates\' messages');
     }
 
     // --- a successful agent turn must post without a false failure ------
@@ -714,7 +720,7 @@ async function main() {
     page.on('request', intercept);
     try {
       await page.evaluate(() => {
-        const buttons = [...document.querySelectorAll('[title="Run my agent on this message"]')];
+        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
         (buttons[buttons.length - 1] || buttons[0])?.click();
       });
       await page.waitForFunction(
@@ -737,6 +743,63 @@ async function main() {
       await page.setRequestInterception(false);
     }
 
+    // --- /agent asks my agent directly, as one Q/A card ----------------
+    await sleep(300);
+    const slashQuestion = 'what is the staging status?';
+    const slashAnswer = 'Slash card answer';
+    const slashIntercept = (request) => {
+      if (request.url().includes('/api/agent/ask')) {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, text: slashAnswer, partial: false, model: null }),
+        });
+      } else {
+        request.continue();
+      }
+    };
+    await page.setRequestInterception(true);
+    page.on('request', slashIntercept);
+    try {
+      await page.click('#composer');
+      await page.type('#composer', `/agent ${slashQuestion}`);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(
+        (answer) => document.body.innerText.includes(answer),
+        { timeout: 12_000 },
+        slashAnswer,
+      );
+      check(
+        await page.evaluate(
+          ({ question, answer }) =>
+            [...document.querySelectorAll('.bubble.agent-exchange')].some(
+              (node) => node.innerText.includes(question) && node.innerText.includes(answer),
+            ),
+          { question: slashQuestion, answer: slashAnswer },
+        ),
+        '/agent shows the question and answer in one card',
+      );
+      check(
+        await page.evaluate(
+          (question) =>
+            ![...document.querySelectorAll('.bubble')].some(
+              (node) => node.innerText.trim() === question,
+            ),
+          slashQuestion,
+        ),
+        'the /agent question is not posted as a separate message',
+      );
+      check(
+        await page.evaluate(() => !document.querySelector('#message-list').innerText.includes('/agent')),
+        'the /agent prefix never reaches the room',
+      );
+    } catch (error) {
+      check(false, `/agent command works (${error.message})`);
+    } finally {
+      page.off('request', slashIntercept);
+      await page.setRequestInterception(false);
+    }
+
     // --- i18n ---------------------------------------------------------
     const dictParity = await page.evaluate(async () => {
       const mod = await import('/js/i18n.js');
@@ -754,17 +817,21 @@ async function main() {
       `i18n dictionaries match (${dictParity.en} keys, ${dictParity.missing.length} missing)`,
     );
 
-    await page.click('#lang-btn');
-    await sleep(250);
+    // Language lives in the account menu now.
+    await page.click('#me-bar');
+    await page.waitForSelector('.account-select');
+    await page.select('.account-select', 'zh');
+    await sleep(350);
+    await page.keyboard.press('Escape');
+    await sleep(200);
     const zhSnapshot = await page.evaluate(() => ({
       lang: document.documentElement.lang,
       composer: document.querySelector('#composer')?.placeholder,
       contacts: document.querySelector('.contacts-heading')?.textContent,
-      send: document.querySelector('#send-btn')?.textContent,
     }));
     check(zhSnapshot.lang === 'zh', 'language switch updates <html lang>');
     check(
-      zhSnapshot.composer === '输入消息…' && zhSnapshot.send === '发送',
+      zhSnapshot.composer === '输入消息…' && zhSnapshot.contacts === '联系人',
       `language switch translates the chrome (${JSON.stringify(zhSnapshot)})`,
     );
 
@@ -772,15 +839,19 @@ async function main() {
     await page.screenshot({ path: zhShot });
     console.log(`  · screenshot (zh): ${zhShot}`);
 
-    await page.click('#lang-btn');
-    await sleep(250);
+    await page.click('#me-bar');
+    await page.waitForSelector('.account-select');
+    await page.select('.account-select', 'en');
+    await sleep(350);
+    await page.keyboard.press('Escape');
+    await sleep(200);
     const enSnapshot = await page.evaluate(() => ({
       lang: document.documentElement.lang,
       composer: document.querySelector('#composer')?.placeholder,
-      send: document.querySelector('#send-btn')?.textContent,
+      contacts: document.querySelector('.contacts-heading')?.textContent,
     }));
     check(
-      enSnapshot.lang === 'en' && enSnapshot.composer === 'Message…' && enSnapshot.send === 'Send',
+      enSnapshot.lang === 'en' && enSnapshot.composer === 'Message…' && enSnapshot.contacts === 'Contacts',
       'language switch returns to English',
     );
 

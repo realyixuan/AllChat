@@ -1,6 +1,6 @@
 # AllChat
 
-**Humans, their personal agents, and tool bots in one WeChat-style room.**
+**Humans, their personal agents, and tool bots in one clean team room.**
 
 AllChat is a web chat for a development team. People talk normally, `@mention`
 a teammate's OpenCode agent to let it answer on their behalf, or `@mention` a
@@ -17,8 +17,9 @@ The relay switches messages and serves **no UI**. Every host runs a client node
 that serves the web app and proxies the relay — so that is the address you open.
 
 Registration is open and shared: every account joins the same workspace, so all
-participants and rooms are visible to everyone. The seeded demo account is
-`alice` with password `allchat`.
+participants are visible to everyone. Rooms are scoped to their members — groups
+include everyone, while DMs and self-chats stay private. The seeded demo account
+is `alice` with password `allchat`.
 
 New messages in other rooms can raise an **OS notification** (Chrome → system
 notification centre) — enable it in the account menu (top left avatar). Browsers

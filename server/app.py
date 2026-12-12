@@ -67,6 +67,14 @@ def _room_payload(store: Store, room: dict) -> dict:
     return {**room, "lastMessage": store.last_message(room["id"])}
 
 
+def _room_for_member(store: Store, room_id: str, user: dict) -> dict:
+    """Rooms are private to their members; outsiders get the same 404 as a typo."""
+    room = store.room_by_id(room_id)
+    if not room or user["id"] not in (room.get("memberIds") or []):
+        raise ApiError("Unknown room.", 404)
+    return room
+
+
 def _room_payload_for(store: Store, room: dict, user: dict) -> dict:
     """Room payload plus this user's unread count.
 
@@ -422,7 +430,14 @@ def create_app(
         await post_message(store, reply)
         await dispatch_message(store, reply, room, message)
 
-    async def invoke_agent_for_user(store: Store, *, user_id: str, room_id: str, message_id: str) -> dict:
+    async def invoke_agent_for_user(
+        store: Store,
+        *,
+        user_id: str,
+        room_id: str,
+        message_id: str | None = None,
+        question_text: str | None = None,
+    ) -> dict:
         user = store.user_by_id(user_id)
         if not user or user.get("kind") != "human":
             raise ApiError("Unknown human participant.", 404)
@@ -432,9 +447,22 @@ def create_app(
         room = store.room_by_id(room_id)
         if not room or user_id not in (room.get("memberIds") or []):
             raise ApiError("User is not a member of this room.", 403)
-        message = next((m for m in store.messages_for(room_id) if m["id"] == message_id), None)
-        if not message:
-            raise ApiError("Message not found.", 404)
+        if question_text:
+            # A `/agent <question>` turn has no chat message yet: the question is
+            # spoken directly to the agent and only the combined card is stored.
+            message = {
+                "id": None,
+                "roomId": room_id,
+                "authorId": user_id,
+                "kind": "human",
+                "text": question_text,
+                "createdAt": now_ms(),
+                "meta": {},
+            }
+        else:
+            message = next((m for m in store.messages_for(room_id) if m["id"] == message_id), None)
+            if not message:
+                raise ApiError("Message not found.", 404)
         if not agent.get("url") or not is_safe_agent_url(agent["url"]):
             raise ApiError("Configure a valid OpenCode URL for this profile first.", 400)
         if user_id in active_invocations:
@@ -471,8 +499,11 @@ def create_app(
                 store.save()
 
             history = store.messages_for(room_id)
-            index = next((i for i, item in enumerate(history) if item["id"] == message["id"]), -1)
-            transcript = history[: index if index >= 0 else len(history)][-14:]
+            if question_text:
+                transcript = history[-14:]
+            else:
+                index = next((i for i, item in enumerate(history) if item["id"] == message["id"]), -1)
+                transcript = history[: index if index >= 0 else len(history)][-14:]
 
             original_request = None
             if message.get("kind") == "tool" and message.get("parentId"):
@@ -495,12 +526,31 @@ def create_app(
                 original_request=original_request,
             )
             since = now_ms()
-            await client.prompt(session_id, prompt_text)
 
             async def on_delta(text: str) -> None:
                 await delta({"roomId": room_id, "userId": user_id, "messageId": message_id, "text": text})
 
-            return await client.wait_for_reply(session_id, since=since, timeout_ms=180_000, on_delta=on_delta)
+            # Real streaming: token chunks arrive on OpenCode's event bus. The
+            # polling loop is kept only to detect completion, errors and idle.
+            stream_ready = asyncio.Event()
+            stream_stop = asyncio.Event()
+            stream_task = asyncio.create_task(
+                client.stream_text(
+                    session_id, on_delta=on_delta, ready=stream_ready, stop=stream_stop
+                )
+            )
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stream_ready.wait(), timeout=2)
+            try:
+                await client.prompt(session_id, prompt_text)
+                return await client.wait_for_reply(
+                    session_id, since=since, timeout_ms=180_000, poll_ms=250
+                )
+            finally:
+                stream_stop.set()
+                stream_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stream_task
 
         try:
             try:
@@ -702,7 +752,11 @@ def create_app(
         return {
             "me": sanitize_user(me),
             "users": sanitize_users(store.users),
-            "rooms": [_room_payload_for(store, room, me) for room in store.rooms],
+            "rooms": [
+                _room_payload_for(store, room, me)
+                for room in store.rooms
+                if me["id"] in (room.get("memberIds") or [])
+            ],
             "online": hub.online_user_ids(),
             "settings": {"maxHops": MAX_HOPS, "version": VERSION},
             "defaults": {
@@ -893,7 +947,9 @@ def create_app(
         user = actor(request)
         return {
             "rooms": [
-                _room_payload_for(store, room, user) for room in store.rooms
+                _room_payload_for(store, room, user)
+                for room in store.rooms
+                if user["id"] in (room.get("memberIds") or [])
             ]
         }
 
@@ -913,29 +969,42 @@ def create_app(
         if me_id not in member_ids:
             member_ids.append(me_id)
 
+        self_chat = room_type == "dm" and member_ids == [me_id]
         if room_type == "dm":
-            if len(member_ids) != 2:
-                raise ApiError("A DM needs exactly two members.")
+            if len(member_ids) != 2 and not self_chat:
+                raise ApiError("A DM needs two members, or a single member for a self-chat.")
             members = [store.user_by_id(member) for member in member_ids]
             if any(not m or m.get("kind") != "human" for m in members):
-                raise ApiError("DMs are between two human participants.")
-            existing = store.find_dm(member_ids[0], member_ids[1])
+                raise ApiError("DMs are between human participants.")
+            other_id = next((member for member in member_ids if member != me_id), me_id)
+            existing = store.find_dm(me_id, other_id)
             if existing:
                 return {"room": _room_payload(store, existing), "existing": True}
         elif len(member_ids) < 2:
             raise ApiError("A group needs at least two members.")
 
         member_users = [store.user_by_id(member) for member in member_ids]
-        name = (
-            as_string(body.get("name"), 60).strip()
-            or " & ".join(u["displayName"] for u in member_users if u and u.get("kind") == "human")
-            or "New room"
-        )
+        requested_name = as_string(body.get("name"), 60).strip()
+        if room_type == "dm":
+            if len(member_ids) == 1:
+                name = requested_name or member_users[0]["displayName"]
+            else:
+                name = " & ".join(u["displayName"] for u in member_users if u)
+        else:
+            name = (
+                requested_name
+                or " & ".join(u["displayName"] for u in member_users if u and u.get("kind") == "human")
+                or "New room"
+            )
+        if room_type == "dm" and len(member_ids) == 1:
+            default_topic = "Message yourself"
+        else:
+            default_topic = "Direct message" if room_type == "dm" else ""
         room = {
             "id": new_id("r"),
-            "name": " & ".join(u["displayName"] for u in member_users if u) if room_type == "dm" else name,
+            "name": name,
             "type": room_type,
-            "topic": as_string(body.get("topic"), 200) or ("Direct message" if room_type == "dm" else ""),
+            "topic": as_string(body.get("topic"), 200) or default_topic,
             "memberIds": member_ids,
             "createdBy": created_by,
             "createdAt": now_ms(),
@@ -948,9 +1017,7 @@ def create_app(
     @app.patch("/api/rooms/{room_id}")
     async def patch_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        room = store.room_by_id(room_id)
-        if not room:
-            raise ApiError("Unknown room.", 404)
+        room = _room_for_member(store, room_id, actor(request))
         body = await _read_json(request)
         if body.get("name") is not None and room.get("type") == "group":
             room["name"] = as_string(body["name"], 60) or room["name"]
@@ -974,9 +1041,7 @@ def create_app(
     @app.get("/api/rooms/{room_id}/messages")
     async def list_messages(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        room = store.room_by_id(room_id)
-        if not room:
-            raise ApiError("Unknown room.", 404)
+        _room_for_member(store, room_id, actor(request))
         try:
             limit = int(request.query_params.get("limit") or 80)
         except ValueError:
@@ -993,9 +1058,7 @@ def create_app(
     @app.post("/api/rooms/{room_id}/read")
     async def mark_read(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        room = store.room_by_id(room_id)
-        if not room:
-            raise ApiError("Unknown room.", 404)
+        _room_for_member(store, room_id, actor(request))
         body = await _read_json(request)
         try:
             at = int(body.get("at") or now_ms())
@@ -1013,17 +1076,13 @@ def create_app(
     @app.post("/api/rooms/{room_id}/messages", status_code=201)
     async def post_to_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        room = store.room_by_id(room_id)
-        if not room:
-            raise ApiError("Unknown room.", 404)
         body = await _read_json(request)
         # The author is the signed-in user. A body-supplied authorId would let a
         # client impersonate anyone in the team.
         author = actor(request)
+        room = _room_for_member(store, room_id, author)
         if author.get("kind") != "human":
             raise ApiError("Only people can post messages.", 403)
-        if author["id"] not in (room.get("memberIds") or []):
-            raise ApiError("Author is not in this room.", 403)
 
         text = as_string(body.get("text"), MAX_TEXT).strip()
         if not text:
@@ -1059,6 +1118,8 @@ def create_app(
             meta["agentName"] = as_string(meta_in.get("agentName"), 80)
         if meta_in.get("model"):
             meta["model"] = meta_in["model"]
+        if via_agent and meta_in.get("question"):
+            meta["question"] = as_string(meta_in.get("question"), 20000)
 
         message = make_message(
             room=room,
@@ -1112,6 +1173,21 @@ def create_app(
         finally:
             if manual_key:
                 manual_claims.pop(manual_key, None)
+
+    @app.post("/api/agent/ask")
+    async def agent_ask(request: Request) -> dict:
+        store = store_of(request)
+        body = await _read_json(request)
+        user_id = actor(request)["id"]
+        room_id = as_string(body.get("roomId"), 80)
+        text = as_string(body.get("text"), 20000).strip()
+        if not room_id or not text:
+            raise ApiError("roomId and text are required.")
+        if not store.room_by_id(room_id):
+            raise ApiError("Unknown room.", 404)
+        return await invoke_agent_for_user(
+            store, user_id=user_id, room_id=room_id, question_text=text
+        )
 
     @app.get("/api/opencode/capabilities")
     async def opencode_capabilities(request: Request) -> dict:
@@ -1171,9 +1247,7 @@ def create_app(
         store = store_of(request)
         body = await _read_json(request)
         user = actor(request)
-        room = store.room_by_id(as_string(body.get("roomId"), 80))
-        if not room:
-            raise ApiError("Unknown room.", 404)
+        room = _room_for_member(store, as_string(body.get("roomId"), 80), user)
         await hub.broadcast(
             {
                 "type": "typing",

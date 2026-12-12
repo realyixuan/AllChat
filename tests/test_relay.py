@@ -119,6 +119,29 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("messages", body)
 
+    def test_private_rooms_are_hidden_from_outsiders(self):
+        bob_id = self.other.user["id"]
+        status, body, _ = self.other.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [bob_id], "name": "You"},
+        )
+        self.assertEqual(status, 201)
+        room_id = body["room"]["id"]
+
+        _, rooms, _ = self.api.get("/api/rooms")
+        self.assertNotIn(room_id, {room["id"] for room in rooms["rooms"]})
+        self.assertEqual(self.api.get(f"/api/rooms/{room_id}/messages")[0], 404)
+        self.assertEqual(
+            self.api.post(f"/api/rooms/{room_id}/messages", json={"text": "nope"})[0], 404
+        )
+        self.assertEqual(self.api.post(f"/api/rooms/{room_id}/read", json={"at": 1})[0], 404)
+
+        # The owner can post in it.
+        status, _, _ = self.other.post(
+            f"/api/rooms/{room_id}/messages", json={"text": "self note"}
+        )
+        self.assertEqual(status, 201)
+
     def test_registration_joins_the_shared_room(self):
         teammate = Api(self.base)
         try:
@@ -131,6 +154,29 @@ class RelayTest(unittest.TestCase):
             self.assertIn(teammate.user["id"], general["memberIds"])
         finally:
             teammate.close()
+
+    def test_self_chat_is_a_single_member_dm(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "type": "dm",
+                "memberIds": [self.api.user["id"]],
+                "name": "You",
+                "topic": "Message yourself",
+            },
+        )
+        self.assertEqual(status, 201)
+        room = body["room"]
+        self.assertEqual(room["type"], "dm")
+        self.assertEqual(room["memberIds"], [self.api.user["id"]])
+        self.assertEqual(room["name"], "You")
+
+        # Opening it again reuses the same room instead of creating duplicates.
+        _, again, _ = self.api.post(
+            "/api/rooms", json={"type": "dm", "memberIds": [self.api.user["id"]]}
+        )
+        self.assertEqual(again["room"]["id"], room["id"])
+        self.assertTrue(again.get("existing"))
 
     # -- messages -------------------------------------------------------
     def test_post_and_read_message(self):
@@ -384,6 +430,22 @@ class AgentJobScopeTest(unittest.TestCase):
         )
         self.assertIn(status, (400, 404))
         self.assertNotEqual(body.get("error", {}).get("tag"), "claimed")
+
+    def test_ask_validates_the_question_and_the_agent(self):
+        _, rooms, _ = self.alice.get("/api/rooms")
+        room_id = rooms["rooms"][0]["id"]
+
+        status, _, _ = self.alice.post("/api/agent/ask", json={"roomId": room_id})
+        self.assertEqual(status, 400)
+
+        status, body, _ = self.alice.post("/api/agent/ask", json={"roomId": room_id, "text": "hello"})
+        self.assertEqual(status, 400)
+        self.assertIn("no enabled agent", body["error"]["message"])
+
+        status, _, _ = self.alice.post(
+            "/api/agent/ask", json={"roomId": "r_missing", "text": "hello"}
+        )
+        self.assertEqual(status, 404)
 
 
 class ReadStateTest(unittest.TestCase):

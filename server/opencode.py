@@ -216,6 +216,89 @@ class OpencodeClient:
             timeout=10,
         )
 
+    async def stream_text(
+        self,
+        session_id: str,
+        *,
+        on_delta: Callable[[str], Awaitable[None]],
+        ready: asyncio.Event | None = None,
+        stop: asyncio.Event | None = None,
+    ) -> None:
+        """Forward assistant text from the OpenCode event stream.
+
+        `/api/event` carries `session.text.delta` / `session.text.ended` chunks as
+        the model writes; polling `/message` only sees the finished block. Deltas
+        are coalesced (~10/s) so the browser repaints smoothly without a flood of
+        WebSocket frames.
+        """
+        headers = self._auth_header()
+        buffers: dict[tuple[str, int], str] = {}
+        order: list[tuple[str, int]] = []
+        last_emit = 0.0
+
+        def combined() -> str:
+            return "\n".join(buffers[key] for key in order)
+
+        async def emit(force: bool = False) -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if not force and now - last_emit < 0.1:
+                return
+            last_emit = now
+            text = combined()
+            if text:
+                await on_delta(text)
+
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream(
+                    "GET", f"{self.url}/api/event", headers=headers
+                ) as response:
+                    if ready:
+                        ready.set()
+                    if response.status_code >= 400:
+                        return
+                    async for line in response.aiter_lines():
+                        if stop and stop.is_set():
+                            return
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw:
+                            continue
+                        try:
+                            event = json.loads(raw)
+                        except ValueError:
+                            continue
+                        etype = event.get("type")
+                        data = event.get("data") or {}
+                        if data.get("sessionID") != session_id:
+                            continue
+                        if etype in ("session.text.delta", "session.text.ended"):
+                            key = (
+                                str(data.get("assistantMessageID") or ""),
+                                int(data.get("ordinal") or 0),
+                            )
+                            if key not in buffers:
+                                buffers[key] = ""
+                                order.append(key)
+                            if etype == "session.text.delta":
+                                buffers[key] += str(data.get("delta") or "")
+                            else:
+                                buffers[key] = str(data.get("text") or buffers[key])
+                            await emit(force=etype == "session.text.ended")
+                        elif etype in (
+                            "session.execution.succeeded",
+                            "session.execution.failed",
+                            "session.execution.interrupted",
+                        ):
+                            return
+        except (httpx.HTTPError, asyncio.CancelledError):
+            return
+        finally:
+            if ready:
+                ready.set()
+
     async def wait_for_reply(
         self,
         session_id: str,

@@ -5,9 +5,8 @@ import * as notify from './notify.js';
 import {
   applyStatic,
   initLocale,
-  locale,
+  LOCALES,
   localeInfo,
-  nextLocale,
   onLocaleChange,
   setLocale,
   t,
@@ -49,6 +48,7 @@ const state = {
   typing: new Map(), // roomId -> Map(userId -> { kind, at })
   deltas: new Map(), // `${userId}:${roomId}` -> { userId, roomId, messageId, text, at }
   agentFailure: new Map(), // roomId -> { messageId, text, at }
+  pendingAsk: new Map(), // `${roomId}:${userId}` -> { userId, question }
   search: '',
   replyTo: null,
   drawerRoomId: null,
@@ -69,13 +69,12 @@ let pendingForceScroll = false;
 const readMarkers = new Map();
 // Exact scroll offset per room, so re-entering shows the same place (new messages
 // extend the content below it instead of pulling the view down).
+const SWATCHES = ['#07c160', '#2f80ed', '#f2994a', '#9b51e0', '#eb5757', '#00a3a3', '#7c5cff', '#4f4f4f', '#d63b2f', '#27ae60'];
 const scrollMemory = new Map();
 let typingStopTimer = null;
 let lastTypingSent = 0;
 let observedRoomId = null;
 
-const GROUP_COLORS = ['#07c160', '#2f80ed', '#f2994a', '#9b51e0', '#eb5757', '#00a3a3', '#7c5cff'];
-const SWATCHES = ['#07c160', '#2f80ed', '#f2994a', '#9b51e0', '#eb5757', '#00a3a3', '#7c5cff', '#4f4f4f', '#d63b2f', '#27ae60'];
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -147,12 +146,6 @@ function hasWorking(roomId) {
   return roomTyping(roomId).size > 0;
 }
 
-function hashColor(value) {
-  let hash = 0;
-  for (const char of String(value)) hash = (hash * 31 + char.charCodeAt(0)) | 0;
-  return GROUP_COLORS[Math.abs(hash) % GROUP_COLORS.length];
-}
-
 function newClientId() {
   if (globalThis.crypto?.randomUUID) {
     try {
@@ -171,20 +164,13 @@ function roleChip(text) {
 function roomAvatar(room, size = 42) {
   if (room.type === 'dm') {
     const other = room.memberIds.map(getUser).find((u) => u && u.id !== state.meId) || getUser(room.memberIds[0]);
-    return avatarEl(other || { displayName: room.name, avatar: { emoji: '💬', color: '#888' } }, {
+    return avatarEl(other || { displayName: room.name }, {
       size,
       showStatus: Boolean(other),
       online: isOnline(other),
     });
   }
-  return avatarEl(
-    {
-      kind: 'human',
-      displayName: room.name,
-      avatar: { emoji: '👥', color: hashColor(room.name) },
-    },
-    { size },
-  );
+  return avatarEl({ kind: 'human', displayName: room.name }, { size });
 }
 
 function typingLabel(user, kind) {
@@ -216,11 +202,8 @@ function bindDom() {
   dom.messageList = document.getElementById('message-list');
   dom.composer = document.getElementById('composer');
   dom.composerBox = document.getElementById('composer-box');
-  dom.sendBtn = document.getElementById('send-btn');
-  dom.toHint = document.getElementById('to-hint');
   dom.replyBar = document.getElementById('reply-bar');
   dom.mentionPop = document.getElementById('mention-pop');
-  dom.mentionBtn = document.getElementById('mention-btn');
   dom.agentModeChip = document.getElementById('agent-mode-chip');
   dom.newRoomBtn = document.getElementById('new-room-btn');
   dom.drawer = document.getElementById('drawer');
@@ -232,25 +215,13 @@ function bindDom() {
     else renderRoomList();
   });
 
-  const langBtn = document.getElementById('lang-btn');
-  if (langBtn) {
-    const syncLang = () => {
-      langBtn.textContent = localeInfo().short;
-      langBtn.title = `${t('lang.label')}: ${localeInfo().label}`;
-    };
-    syncLang();
-    langBtn.addEventListener('click', () => {
-      setLocale(nextLocale());
-    });
-    onLocaleChange(() => {
-      syncLang();
-      applyStatic();
-      renderAll();
-      updateTitle();
-      hideNotifyBanner();
-      maybeShowNotifyBanner();
-    });
-  }
+  onLocaleChange(() => {
+    applyStatic();
+    renderAll();
+    updateTitle();
+    hideNotifyBanner();
+    maybeShowNotifyBanner();
+  });
 
   dom.newRoomBtn.addEventListener('click', openNewRoom);
   dom.addPersonBtn?.addEventListener('click', () =>
@@ -259,12 +230,6 @@ function bindDom() {
   dom.addToolBtn?.addEventListener('click', () =>
     openCreateParticipant('tool', { onCreated: () => { setSidebarTab('contacts'); renderContacts(); } }),
   );
-  dom.sendBtn.addEventListener('click', sendMessage);
-  dom.mentionBtn.addEventListener('click', () => {
-    insertAtCursor('@');
-    updateMentionPop(true);
-    dom.composer.focus();
-  });
   dom.agentModeChip.addEventListener('click', openAgentMode);
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
   dom.meBar.addEventListener('click', openAccountMenu);
@@ -694,6 +659,7 @@ function handleSocketEvent(event) {
           text: event.text,
           at: Date.now(),
         });
+        if (event.roomId === state.activeRoomId && atBottom()) pendingForceScroll = true;
         scheduleRender({ messages: event.roomId === state.activeRoomId });
         if (event.roomId !== state.activeRoomId) renderRoomList();
       }
@@ -837,24 +803,32 @@ async function postAgentResult({ job, result }) {
       method: 'POST',
       body: {
         text: result.text,
-        parentId: job.messageId,
+        parentId: job.messageId || undefined,
         clientId: `agent_${job.jobId || newClientId()}`,
         meta: {
           viaAgent: true,
           agentName: `${user.displayName}’s agent`,
           model: result.model || null,
+          question: job.question || undefined,
         },
       },
     });
   } catch (error) {
+    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
+    if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
+      dom.composer.value = job.question;
+      autoGrowComposer();
+      renderComposer();
+    }
     toast(t('agents.postFailed', { error: error.message }), 'error');
+    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
     return;
   }
 
+  state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
   state.agentFailure.delete(job.roomId);
   onIncomingMessage(data.message);
   if (job.roomId === state.activeRoomId) {
-    pendingForceScroll = true;
     scheduleRender({ messages: true });
   }
   if (result.partial) toast(t('agents.timeout'), 'warn');
@@ -1098,11 +1072,12 @@ function contactRow(user) {
     ],
   );
 
-  if (!isTool && user.id !== state.meId) {
+  if (!isTool) {
+    const self = user.id === state.meId;
     row.append(
       el('span', { class: 'contact-action' }, [
         iconBtn('message', {
-          title: `Message ${user.displayName}`,
+          title: self ? t('contacts.messageSelf') : `Message ${user.displayName}`,
           size: 15,
           onClick: (event) => {
             event.stopPropagation();
@@ -1134,6 +1109,7 @@ function renderHeader() {
   const members = roomMembers(room);
   const humans = members.filter((u) => u.kind === 'human');
   const tools = members.filter((u) => u.kind === 'tool');
+  const isSelfChat = room.type === 'dm' && (room.memberIds || []).length === 1;
   const typing = roomTyping(room.id);
   let liveLabel = '';
   let liveKind = '';
@@ -1161,10 +1137,13 @@ function renderHeader() {
             : null,
         ])
       : el('span', {
-          text: `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${t('sidebar.summary', { humans: humans.length, tools: tools.length })}`,
+          text: isSelfChat
+            ? t('room.selfTopic')
+            : `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${t('sidebar.summary', { humans: humans.length, tools: tools.length })}`,
         }),
+    // Presence already shows on the avatars; only surface a dropped socket.
     state.connected
-      ? el('span', { class: 'conn-pill ok', text: t('status.live') })
+      ? null
       : el('span', { class: 'conn-pill warn', text: t('status.reconnectingShort') }),
   ]);
 
@@ -1209,7 +1188,6 @@ function renderComposer() {
   if (!dom.composer) return;
   const room = activeRoom();
   const text = dom.composer.value;
-  dom.sendBtn.disabled = !room || !text.trim();
 
   if (dom.replyBar) {
     const target = state.replyTo ? activeMessages().find((m) => m.id === state.replyTo) : null;
@@ -1232,21 +1210,6 @@ function renderComposer() {
     } else {
       dom.replyBar.hidden = true;
       dom.replyBar.replaceChildren();
-    }
-  }
-
-  if (dom.toHint) {
-    const roomNow = activeRoom();
-    if (!roomNow) {
-      dom.toHint.textContent = '';
-    } else {
-      const targets = draftMentions();
-      const names = targets.map((u) => `@${u.handle}`).join(', ');
-      dom.toHint.textContent = targets.length
-        ? targets.length === 1
-          ? t('chat.toOne', { name: names })
-          : t('chat.toMany', { count: targets.length })
-        : t('chat.toEveryone');
     }
   }
 
@@ -1415,12 +1378,30 @@ function appendMessageRows(fragment, messages, start, currentDay) {
 
 /** Typing rows, the agent failure card and the empty state always sit at the end. */
 function appendTransientRows(fragment, room, typing) {
+  const isSelfChat = room.type === 'dm' && (room.memberIds || []).length === 1;
+  const pendingUsers = new Set(
+    [...state.pendingAsk.entries()]
+      .filter(([key]) => key.startsWith(`${room.id}:`))
+      .map(([, pending]) => pending.userId),
+  );
   for (const [userId, entry] of typing) {
     const user = getUser(userId);
     if (!user) continue;
     if (entry.kind === 'human' && userId === state.meId) continue;
+    // The pending ask card already shows the question and a thinking state.
+    if (pendingUsers.has(userId)) continue;
     const delta = state.deltas.get(`${userId}:${room.id}`);
-    fragment.append(buildLiveRow(user, entry, delta));
+    fragment.append(buildLiveRow(user, entry, delta, { selfChat: isSelfChat }));
+  }
+
+
+  for (const [key, pending] of state.pendingAsk) {
+    if (!key.startsWith(`${room.id}:`)) continue;
+    const user = getUser(pending.userId);
+    if (user) {
+      const delta = state.deltas.get(`${pending.userId}:${room.id}`)?.text || '';
+      fragment.append(buildPendingAskRow(user, pending.question, delta, { selfChat: isSelfChat }));
+    }
   }
 
   const failure = state.agentFailure.get(room.id);
@@ -1431,14 +1412,18 @@ function appendTransientRows(fragment, room, typing) {
     fragment.append(
       el('div', { class: 'empty-room' }, [
         el('div', { class: 'big', text: '👋' }),
-        el('h3', { text: t('room.welcome', { name: room.type === 'dm' ? room.name : `#${room.name}` }) }),
-        el('p', { text: t(room.type === 'dm' ? 'room.emptyDm' : 'room.emptyGroup') }),
+        el('h3', {
+          text: isSelfChat
+            ? t('room.welcomeSelf')
+            : t('room.welcome', { name: room.type === 'dm' ? room.name : `#${room.name}` }),
+        }),
+        el('p', { text: t(isSelfChat ? 'room.emptySelf' : room.type === 'dm' ? 'room.emptyDm' : 'room.emptyGroup') }),
       ]),
     );
   }
 }
 
-function renderMessageList() {
+function renderMessageList({ forceScroll = false } = {}) {
   if (!dom.messageList) return;
   const room = activeRoom();
   if (!room) {
@@ -1466,9 +1451,17 @@ function renderMessageList() {
   }
 
   const typing = roomTyping(room.id);
+  const pendingForRoom = [...state.pendingAsk.entries()]
+    .filter(([key]) => key.startsWith(`${room.id}:`))
+    .map(([key, pending]) => [key, pending.question]);
+  const deltasForRoom = [...state.deltas.values()]
+    .filter((delta) => delta.roomId === room.id)
+    .map((delta) => [delta.userId, delta.text]);
   const transient = JSON.stringify([
     [...typing.entries()].map(([userId, entry]) => [userId, entry.kind]),
     state.agentFailure.get(room.id)?.text || '',
+    pendingForRoom,
+    deltasForRoom,
   ]);
 
   // Same room and messages only appended: insert the new rows instead of
@@ -1481,11 +1474,12 @@ function renderMessageList() {
   if (prefixMatches && rendered.ids.length === messages.length && transient === rendered.transient) {
     placeUnreadDivider(room);
     updateJumpLatest();
+    if (forceScroll) scrollToBottom();
     return;
   }
 
   if (prefixMatches) {
-    for (const node of dom.messageList.querySelectorAll('.typing-row, .agent-failure, .empty-room')) {
+    for (const node of dom.messageList.querySelectorAll('.typing-row, .agent-failure, .empty-room, .msg-row.pending')) {
       node.remove();
     }
     const fragment = document.createDocumentFragment();
@@ -1507,6 +1501,7 @@ function renderMessageList() {
 
   placeUnreadDivider(room);
   updateJumpLatest();
+  if (forceScroll) scrollToBottom();
 
   if (!observedRoomId || observedRoomId !== room.id) {
     observedRoomId = room.id;
@@ -1519,14 +1514,18 @@ function buildMessageRow(message) {
     handle: 'unknown',
     displayName: 'Unknown',
     kind: 'human',
-    avatar: { emoji: '❓', color: '#999' },
   };
-  const self = message.authorId === state.meId;
+  const room = getRoom(message.roomId);
+  const selfChat = room?.type === 'dm' && (room.memberIds || []).length === 1;
+  // In your own chat the agent is the other voice: show it on the left.
+  const self = message.authorId === state.meId && !(selfChat && message.kind === 'agent');
   const isAgent = message.kind === 'agent';
   const isTool = message.kind === 'tool';
 
   const row = el('div', {
-    class: `msg-row${self ? ' self' : ''}${isAgent ? ' dev' : ''}`,
+    // In a self-chat the agent is "the other side", so it keeps the incoming
+    // white bubble instead of the lavender agent tint used elsewhere.
+    class: `msg-row${self ? ' self' : ''}${isAgent ? ' dev' : ''}${selfChat && isAgent ? ' selfchat-agent' : ''}`,
     dataset: { id: message.id },
   });
 
@@ -1546,15 +1545,55 @@ function buildMessageRow(message) {
     el('span', { class: 'time', text: fmtTime(message.createdAt) }),
   ]);
 
-  const bubble = isTool ? buildToolBubble(message) : el('div', { class: 'bubble' }, [
-    renderMarkdown(message.text, { users: [...state.users.values()], meId: state.meId }),
-  ]);
+  const question = isAgent && typeof message.meta?.question === 'string' ? message.meta.question.trim() : '';
+  const answer = renderMarkdown(message.text, { users: [...state.users.values()], meId: state.meId });
+  const bubble = isTool
+    ? buildToolBubble(message)
+    : question
+      ? buildAgentExchangeBubble(question, answer)
+      : el('div', { class: 'bubble' }, [answer]);
 
   const actions = buildMessageActions(message, author);
 
   const body = el('div', { class: 'msg-body' }, [bubble, actions]);
   const main = el('div', { class: 'msg-main' }, [meta, body]);
   row.append(main);
+  return row;
+}
+
+function buildAgentExchangeBubble(question, content) {
+  return el('div', { class: 'bubble agent-exchange' }, [
+    el('div', { class: 'agent-question' }, [
+      el('div', { class: 'agent-question-text', text: question }),
+    ]),
+    el('div', { class: 'agent-answer' }, [content]),
+  ]);
+}
+
+/** The card shown while `/agent` waits; it streams the partial answer. */
+function buildPendingAskRow(user, question, deltaText = '', { selfChat = false } = {}) {
+  const self = !selfChat;
+  const row = el('div', {
+    class: `msg-row${self ? ' self' : ''} dev pending${selfChat ? ' selfchat-agent' : ''}`,
+  });
+  row.append(el('div', { class: 'msg-avatar' }, [avatarEl(user, { size: 36 })]));
+  const meta = el('div', { class: 'msg-meta' }, [
+    el('span', { class: 'who', text: self ? t('chat.selfLabel') : user.displayName }),
+    !self && user.role ? roleChip(user.role) : null,
+    el('span', { class: 'badge agent', text: t('chat.viaAgent') }),
+    el('span', { class: 'time', text: t('status.now') }),
+  ]);
+  const answer = deltaText
+    ? el('div', { class: 'agent-answer-streaming' }, [
+        renderMarkdown(deltaText, { users: [...state.users.values()], meId: state.meId }),
+        el('span', { class: 'delta-cursor' }),
+      ])
+    : el('div', { class: 'agent-answer-pending' }, [
+        el('span', { class: 'typing-dots' }, [el('i'), el('i'), el('i')]),
+        el('span', { class: 'agent-thinking', text: t('chat.agentThinking') }),
+      ]);
+  const bubble = buildAgentExchangeBubble(question, answer);
+  row.append(el('div', { class: 'msg-main' }, [meta, el('div', { class: 'msg-body' }, [bubble])]));
   return row;
 }
 
@@ -1600,9 +1639,16 @@ function buildMessageActions(message, author) {
       },
     }),
   );
-  // Only your own agent can be started: the relay derives the actor from the
-  // session, so offering it on a teammate's message would be a lie.
-  if (author.id === state.meId && author.kind === 'human' && author.agent?.enabled) {
+  // Ask *your* agent to answer a teammate's message. The relay runs the agent of
+  // the signed-in user, so the action belongs on other people's messages; your
+  // own messages already trigger your agent through the normal mention policy.
+  const meUser = me();
+  if (
+    author.id !== state.meId &&
+    author.kind === 'human' &&
+    meUser?.kind === 'human' &&
+    meUser.agent?.enabled
+  ) {
     actions.append(
       iconBtn('sparkles', {
         title: t('chat.runMyAgent'),
@@ -1625,8 +1671,10 @@ function buildMessageActions(message, author) {
   return actions;
 }
 
-function buildLiveRow(user, entry, delta) {
-  const self = user.id === state.meId;
+function buildLiveRow(user, entry, delta, { selfChat = false } = {}) {
+  // Keep the streaming preview on the same side as the final reply: in your own
+  // chat the agent is the incoming voice, so its typing row must be left too.
+  const self = user.id === state.meId && !(selfChat && entry.kind !== 'human');
   const row = el('div', { class: `msg-row typing-row${self ? ' self' : ''}${entry.kind === 'agent' ? ' dev' : ''}` });
   const avatar = avatarEl(user, { size: 36 });
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
@@ -1771,18 +1819,30 @@ async function loadOlder() {
   }
 }
 
+// `/agent <question>` posts the question and immediately runs your own agent on it.
+function parseAgentCommand(text) {
+  const match = /^\/agent(?:\s+([\s\S]*))?$/i.exec(text);
+  return match ? { question: (match[1] || '').trim() } : null;
+}
+
 async function sendMessage() {
   const room = activeRoom();
   const user = me();
-  const text = dom.composer.value.trim();
-  if (!room || !user || !text) return;
+  const raw = dom.composer.value.trim();
+  if (!room || !user || !raw) return;
+
+  const command = parseAgentCommand(raw);
+  if (command) {
+    await askAgent(room, user, raw, command.question);
+    return;
+  }
+  const text = raw;
 
   // Sending is a user gesture: a good moment to offer desktop notifications once.
   if (notify.usable() && notify.permission() === 'default') {
     void notify.maybeAskOnGesture();
   }
 
-  dom.sendBtn.disabled = true;
   try {
     const data = await api(`/api/rooms/${encodeURIComponent(room.id)}/messages`, {
       method: 'POST',
@@ -1804,8 +1864,48 @@ async function sendMessage() {
     notifyTypingStop();
   } catch (error) {
     toast(t('status.messageFailed', { error: error.message }), 'error');
-  } finally {
-    dom.sendBtn.disabled = !dom.composer.value.trim();
+  }
+}
+
+/**
+ * `/agent <question>`: speak the question straight to the owner's agent without
+ * posting a chat message first. Nothing is dispatched, so other agents never see
+ * (or answer) it; the answer arrives as one card holding the question and reply.
+ */
+async function askAgent(room, user, raw, question) {
+  if (!question) {
+    toast(t('chat.agentCommandEmpty'), 'warn');
+    return;
+  }
+  if (!user.agent?.enabled) {
+    toast(t('chat.agentCommandDisabled'), 'warn');
+    return;
+  }
+  if (!runtime || runtime.isBusy(user.id)) {
+    toast(t('agents.alreadyWorking'), 'warn');
+    return;
+  }
+
+  const key = `${room.id}:${user.id}`;
+  state.pendingAsk.set(key, { userId: user.id, question });
+  dom.composer.value = '';
+  state.replyTo = null;
+  autoGrowComposer();
+  renderComposer();
+  pendingForceScroll = true;
+  scheduleRender({ messages: true, forceScroll: true });
+
+  try {
+    await runtime.ask({ userId: user.id, roomId: room.id, text: question });
+  } catch (error) {
+    state.pendingAsk.delete(key);
+    if (room.id === state.activeRoomId && !dom.composer.value.trim()) {
+      dom.composer.value = raw;
+      autoGrowComposer();
+      renderComposer();
+    }
+    toast(t('agents.failed', { name: user.displayName, error: error.message }), 'error', 6000);
+    if (room.id === state.activeRoomId) scheduleRender({ messages: true });
   }
 }
 
@@ -2077,6 +2177,26 @@ function openAccountMenu() {
         ]),
       ]),
       el('div', { class: 'account-row' }, [
+        el('div', { class: 'account-row-title', text: t('settings.language') }),
+        (() => {
+          const select = el(
+            'select',
+            {
+              class: 'account-select',
+              'aria-label': t('settings.language'),
+              onchange: () => {
+                setLocale(select.value);
+                modal.close();
+                openAccountMenu();
+              },
+            },
+            LOCALES.map((item) => el('option', { value: item.code, text: item.label })),
+          );
+          select.value = localeInfo().code;
+          return select;
+        })(),
+      ]),
+      el('div', { class: 'account-row' }, [
         el('div', {}, [
           el('div', { class: 'account-row-title', text: t('notify.title') }),
           el('div', { class: 'account-row-state', text: notify.stateLabel() }),
@@ -2335,10 +2455,13 @@ function openAddMembers(roomId) {
 }
 
 async function openDm(userId) {
-  if (!me() || userId === state.meId) return;
-  const existing = [...state.rooms.values()].find(
-    (room) => room.type === 'dm' && room.memberIds.includes(state.meId) && room.memberIds.includes(userId),
-  );
+  if (!me()) return;
+  const self = userId === state.meId;
+  const existing = [...state.rooms.values()].find((room) => {
+    if (room.type !== 'dm') return false;
+    if (self) return room.memberIds.length === 1 && room.memberIds[0] === state.meId;
+    return room.memberIds.includes(state.meId) && room.memberIds.includes(userId);
+  });
   if (existing) {
     closeDrawer();
     await openRoom(existing.id);
@@ -2347,7 +2470,12 @@ async function openDm(userId) {
   try {
     const data = await api('/api/rooms', {
       method: 'POST',
-      body: { type: 'dm', memberIds: [state.meId, userId], createdBy: state.meId },
+      body: {
+        type: 'dm',
+        memberIds: self ? [state.meId] : [state.meId, userId],
+        createdBy: state.meId,
+        ...(self ? { name: t('room.selfName'), topic: t('room.selfTopic') } : {}),
+      },
     });
     state.rooms.set(data.room.id, data.room);
     closeDrawer();
@@ -2427,14 +2555,14 @@ function openUserEditor(userId, { onSaved } = {}) {
   const nameInput = el('input', { type: 'text', value: user.displayName, maxlength: '80' });
   const roleInput = el('input', { type: 'text', value: user.role || '', maxlength: '80' });
   const descInput = el('input', { type: 'text', value: user.description || '', maxlength: '400' });
-  const emojiInput = el('input', { class: 'emoji-input', type: 'text', value: user.avatar?.emoji || '🙂', maxlength: '4' });
-  let selectedColor = user.avatar?.color || '#7c5cff';
+  const emojiInput = el('input', { class: 'emoji-input', type: 'text', value: user.avatar?.emoji || (isTool ? '🧰' : '🙂'), maxlength: '4' });
+  let selectedColor = user.avatar?.color || (isTool ? '#4f4f4f' : '#7c5cff');
   const swatches = el('div', { class: 'swatches' });
-  const previewAvatar = avatarEl({ ...user, avatar: { ...user.avatar, emoji: emojiInput.value, color: selectedColor } }, { size: 48 });
 
+  // The emoji input doubles as the live preview: one tile, no duplicate avatar.
   const refreshPreview = () => {
-    previewAvatar.textContent = emojiInput.value || '🙂';
-    previewAvatar.style.setProperty('--avatar-color', selectedColor);
+    emojiInput.style.setProperty('--avatar-color', selectedColor);
+    emojiInput.classList.toggle('is-empty', !emojiInput.value.trim());
   };
 
   for (const color of SWATCHES) {
@@ -2452,11 +2580,12 @@ function openUserEditor(userId, { onSaved } = {}) {
     );
   }
   emojiInput.addEventListener('input', refreshPreview);
+  refreshPreview();
 
   form.append(
     el('div', { class: 'field full' }, [
       el('label', { text: t('profile.title') }),
-      el('div', { class: 'avatar-editor' }, [previewAvatar, el('div', { style: { flex: '1' } }, [emojiInput, swatches])]),
+      el('div', { class: 'avatar-editor' }, [emojiInput, swatches]),
     ]),
     el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
     el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
@@ -2715,7 +2844,7 @@ function openUserEditor(userId, { onSaved } = {}) {
             displayName: nameInput.value.trim(),
             role: roleInput.value.trim(),
             description: descInput.value.trim(),
-            avatar: { emoji: emojiInput.value || '🙂', color: selectedColor },
+            avatar: { emoji: emojiInput.value || (isTool ? '🧰' : '🙂'), color: selectedColor },
           };
           if (isTool) body.tool = form._collectTool();
           else body.agent = form._collectAgent();

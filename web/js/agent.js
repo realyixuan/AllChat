@@ -122,6 +122,36 @@ export class AgentRuntime {
     }
   }
 
+  /** `/agent <question>`: ask the owner's agent without posting a chat message. */
+  async ask({ userId, roomId, text }) {
+    if (this.busy.has(userId)) {
+      throw new Error('That agent is already working.');
+    }
+    const job = {
+      jobId: null,
+      userId,
+      roomId,
+      messageId: null,
+      question: text,
+      reason: 'question',
+      manual: true,
+    };
+    this.busy.set(userId, job);
+    this.onStateChange?.();
+    try {
+      const result = await api('/api/agent/ask', {
+        method: 'POST',
+        body: { roomId, text },
+      });
+      this.onResult?.({ job, result });
+      return result;
+    } finally {
+      this.busy.delete(userId);
+      this.onStateChange?.();
+      this.pump(userId);
+    }
+  }
+
   isBusy(userId) {
     return this.busy.has(userId);
   }

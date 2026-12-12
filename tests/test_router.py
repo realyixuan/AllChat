@@ -77,6 +77,31 @@ class StripMentionsTest(unittest.TestCase):
 
 
 class DispatchPlanTest(unittest.TestCase):
+    def test_self_dm_wakes_the_owner_agent(self):
+        room = {"id": "r_self", "type": "dm", "name": "You", "memberIds": ["u_a"]}
+        plan = plan_dispatch(
+            message=message(roomId="r_self", authorId="u_a"),
+            room=room,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_a"])
+
+    def test_self_dm_respects_trigger_off_and_agent_messages(self):
+        room = {"id": "r_self", "type": "dm", "name": "You", "memberIds": ["u_a"]}
+        off = [human("u_a", "alice", trigger="off")]
+
+        def plan(users, **overrides):
+            return plan_dispatch(
+                message=message(roomId="r_self", authorId="u_a", **overrides),
+                room=room,
+                users=users,
+            )
+
+        self.assertEqual(plan(off)["agentJobs"], [])
+        self.assertEqual(plan([human("u_a", "alice", enabled=False)])["agentJobs"], [])
+        # An agent's own reply must not start another agent turn.
+        self.assertEqual(plan(USERS, kind="agent")["agentJobs"], [])
+
     def test_mention_wakes_one_agent(self):
         plan = plan_dispatch(message=message(text="@bob hi", mentions=["u_b"]), room=ROOM, users=USERS)
         self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_b"])

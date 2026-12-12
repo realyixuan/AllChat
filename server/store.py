@@ -103,6 +103,14 @@ class Store:
                     if "teamCode" in item:
                         item.pop("teamCode", None)
                         changed = True
+        # The general room is the one room everyone belongs to. Older stores can
+        # have a partial member list after renames/registrations; normalise it.
+        all_ids = [user["id"] for user in self.data.get("users", [])]
+        for room in self.data.get("rooms", []):
+            if room.get("type") == "group" and room.get("isGeneral"):
+                if room.get("memberIds") != all_ids:
+                    room["memberIds"] = list(all_ids)
+                    changed = True
         return changed
 
     async def reset(self) -> None:
@@ -141,7 +149,12 @@ class Store:
     def find_dm(self, user_a: str, user_b: str) -> dict | None:
         for room in self.rooms:
             members = room.get("memberIds") or []
-            if room.get("type") == "dm" and len(members) == 2 and user_a in members and user_b in members:
+            if room.get("type") != "dm":
+                continue
+            if user_a == user_b:
+                if members == [user_a]:
+                    return room
+            elif len(members) == 2 and user_a in members and user_b in members:
                 return room
         return None
 

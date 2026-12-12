@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AllChat — WeChat-inspired theme for humans, agents and tools
+   AllChat — a restrained, GitHub-adjacent theme for humans, agents and tools
    ========================================================================== */
 
 :root {
@@ -68,7 +68,7 @@ button {
 }
 
 a {
-  color: #0b72c4;
+  color: #2558c8;
 }
 
 .sr-only {
@@ -212,7 +212,7 @@ a {
 }
 
 /* --------------------------------------------------------------------------
-   Contacts (sidebar tab, WeChat style)
+   Contacts (sidebar tab)
    -------------------------------------------------------------------------- */
 
 .contacts-pane {
@@ -1181,20 +1181,20 @@ a {
 }
 
 .mention {
-  color: #0b72c4;
-  background: rgba(11, 114, 196, 0.08);
+  color: #2558c8;
+  background: rgba(47, 111, 237, 0.08);
   border-radius: 4px;
   padding: 0 3px;
   font-weight: 500;
 }
 
 .msg-row.self .mention {
-  color: #1c5c1c;
-  background: rgba(0, 0, 0, 0.08);
+  color: #3a5a8c;
+  background: rgba(255, 255, 255, 0.62);
 }
 
 .mention.self-mention {
-  box-shadow: inset 0 0 0 1px rgba(11, 114, 196, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(47, 111, 237, 0.32);
 }
 
 /* --------------------------------------------------------------------------
@@ -1243,54 +1243,6 @@ a {
 
 .composer textarea::placeholder {
   color: #b0b0b0;
-}
-
-.composer-btn {
-  color: #777;
-  flex: none;
-  margin-bottom: 1px;
-  font-weight: 600;
-}
-
-.composer-side {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding-bottom: 3px;
-}
-
-.to-hint {
-  font-size: 10.5px;
-  color: #9a9a9a;
-  max-width: 170px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.send-btn {
-  border: 0;
-  background: var(--accent);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 7px 16px;
-  border-radius: 7px;
-  transition: background 0.12s, transform 0.06s;
-}
-
-.send-btn:hover {
-  background: var(--accent-dark);
-}
-
-.send-btn:active {
-  transform: scale(0.97);
-}
-
-.send-btn:disabled {
-  background: #d4d4d4;
-  cursor: default;
 }
 
 .composer-tip {
@@ -1373,7 +1325,7 @@ a {
 
 .mention-item:hover,
 .mention-item.active {
-  background: #f2f2f2;
+  background: var(--sidebar-hover);
 }
 
 .mention-item .mi-name {
@@ -1794,13 +1746,22 @@ a {
 }
 
 .swatch.selected {
-  box-shadow: 0 0 0 2px #555;
+  border-color: #fff;
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
-.emoji-input {
-  width: 54px !important;
+.field input.emoji-input {
+  width: 48px !important;
+  height: 48px;
+  padding: 0 !important;
   text-align: center;
-  font-size: 18px !important;
+  font-size: 24px !important;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--avatar-color, #7c5cff) 16%, #ffffff);
+}
+
+.field input.emoji-input.is-empty {
+  background: #ffffff;
 }
 
 .tabs {
@@ -2116,7 +2077,6 @@ a {
     padding: 6px 10px 8px;
   }
 
-  .to-hint,
   .composer-tip span:first-child {
     display: none;
   }
@@ -2473,10 +2433,6 @@ a {
   background: var(--muted);
 }
 
-.conn-pill.ok::before {
-  background: var(--accent);
-}
-
 .conn-pill.warn {
   color: #b4740c;
 }
@@ -2485,7 +2441,22 @@ a {
   background: var(--warn);
 }
 
-/* Account menu: notification switch */
+/* Account menu: language picker + notification switch */
+.account-select {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 4px 8px;
+  min-width: 108px;
+}
+
+.account-select:focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-soft);
+}
+
 .account-row {
   display: flex;
   align-items: center;
@@ -2593,4 +2564,730 @@ a {
   height: 1px;
   background: currentColor;
   opacity: 0.25;
+}
+
+/* ==========================================================================
+   Refined theme — restrained, professional, GitHub-adjacent but distinct.
+   Appended after the base theme so it overrides surfaces, radii,
+   shadows and typography without touching layout code.
+   ========================================================================== */
+
+:root {
+  --accent: #2f6fed;
+  --accent-dark: #2558c8;
+  --accent-soft: #eef3fe;
+  --self-bubble: #95ec69;
+  --self-bubble-edge: #85dc57;
+  --chat-canvas: #f2f2f3;
+  --bg: #ffffff;
+  --panel: #ffffff;
+  --sidebar: #f6f8fa;
+  --sidebar-hover: #eef1f4;
+  --sidebar-active: #e7ebef;
+  --text: #1f2328;
+  --text-soft: #424a53;
+  --muted: #656d76;
+  --line: #d8dee6;
+  --line-soft: #e8ecf1;
+  --agent: #6639ba;
+  --agent-soft: #f5f1fb;
+  --tool: #8a6d1f;
+  --danger: #cf222e;
+  --warn: #9a6700;
+  --bubble-shadow: none;
+  --shadow-lg: 0 12px 32px rgba(31, 35, 40, 0.14);
+  --shadow-md: 0 6px 18px rgba(31, 35, 40, 0.1);
+  --radius: 8px;
+}
+
+html,
+body {
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Chrome --------------------------------------------------------------- */
+
+.chat {
+  background: var(--bg);
+}
+
+.message-scroll {
+  background: var(--chat-canvas);
+}
+
+.sidebar {
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
+
+.divider {
+  display: none;
+}
+
+.brand {
+  padding: 10px 12px 8px;
+  gap: 8px;
+}
+
+.brand-mark,
+.auth-brand .brand-mark {
+  border-radius: 6px;
+  background: var(--accent);
+  box-shadow: none;
+}
+
+.brand-mark {
+  width: 26px;
+  height: 26px;
+}
+
+.brand-mark svg {
+  width: 18px;
+  height: 18px;
+}
+
+.brand-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+.brand-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.icon-btn {
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.icon-btn:hover {
+  background: var(--sidebar-hover);
+  color: var(--text);
+}
+
+.lang-btn {
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 26px;
+  height: 24px;
+}
+
+.search-wrap {
+  padding: 0 12px 8px;
+}
+
+.search-wrap input {
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12.5px;
+  padding-left: 28px;
+}
+
+.search-wrap input:focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-soft);
+}
+
+/* Room list ------------------------------------------------------------ */
+
+.room-item {
+  position: relative;
+  margin: 1px 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  gap: 9px;
+}
+
+.room-item:hover {
+  background: var(--sidebar-hover);
+}
+
+.room-item.active {
+  background: var(--sidebar-active);
+}
+
+.room-item.active::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.room-item .avatar {
+  border-radius: 6px;
+}
+
+.room-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.room-time {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.room-preview {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.room-preview .preview-who {
+  color: var(--muted);
+}
+
+.room-preview .preview-agent {
+  color: var(--agent);
+  font-weight: 500;
+}
+
+.unread-pill {
+  background: #8c959f;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+}
+
+/* Tabs: thin top indicator, not a pill -------------------------------- */
+
+.sidebar-tabs {
+  background: transparent;
+  border-top: 1px solid var(--line);
+  padding: 0;
+  gap: 0;
+}
+
+.sidebar-tab {
+  border-radius: 0;
+  border-top: 2px solid transparent;
+  padding: 7px 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: transparent;
+}
+
+.sidebar-tab:hover {
+  background: var(--sidebar-hover);
+  color: var(--text);
+}
+
+.sidebar-tab.active {
+  background: transparent;
+  color: var(--text);
+  font-weight: 600;
+  border-top-color: var(--accent);
+  box-shadow: none;
+}
+
+.sidebar-tab .tab-badge {
+  background: #8c959f;
+  font-size: 9.5px;
+  min-width: 15px;
+  height: 15px;
+}
+
+.me-bar {
+  border-top: 1px solid var(--line);
+  background: transparent;
+  padding: 7px 10px;
+}
+
+.me-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.me-role {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Header --------------------------------------------------------------- */
+
+.chat-header {
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+  padding: 8px 16px;
+  min-height: 50px;
+}
+
+.chat-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+.chat-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.conn-pill {
+  font-size: 10.5px;
+  margin-left: 0;
+}
+
+.conn-pill::before {
+  width: 5px;
+  height: 5px;
+}
+
+/* Conversation --------------------------------------------------------- */
+
+.message-list {
+  padding: 14px 18px 6px;
+}
+
+.msg-row {
+  gap: 9px;
+  padding: 3px 0;
+  animation: none;
+}
+
+.msg-meta {
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 0 2px 3px;
+}
+
+.msg-meta .who {
+  font-size: 11.5px;
+  color: var(--text-soft);
+  font-weight: 600;
+}
+
+.msg-meta .time {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.bubble {
+  border-radius: 8px;
+  border: 1px solid #e7e8ea;
+  background: #ffffff;
+  box-shadow: none;
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.bubble::before,
+.msg-row:not(.self) .bubble::before,
+.msg-row.self .bubble::before,
+.msg-row.dev .bubble::before,
+.msg-row.dev:not(.self) .bubble::before {
+  display: none;
+}
+
+.msg-row.self .bubble {
+  background: var(--self-bubble);
+  border-color: var(--self-bubble-edge);
+}
+
+/* Incoming agent replies use the same white surface as people; the `via agent`
+   chip carries the distinction. Your own messages stay green. */
+.msg-row.dev:not(.self) .bubble {
+  background: #ffffff;
+  border-color: #e7e8ea;
+}
+
+/* On a white incoming bubble the question section needs its own tint. */
+.msg-row.dev:not(.self) .agent-question {
+  background: #f6f8fa;
+}
+
+.msg-row.self.dev .bubble {
+  background: var(--self-bubble);
+  border-color: var(--self-bubble-edge);
+}
+
+/* `/agent` answer: one card with a distinguishable question section. */
+.bubble.agent-exchange {
+  padding: 0;
+  overflow: hidden;
+}
+
+.agent-question {
+  padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.6);
+  border-bottom: 1px solid rgba(31, 35, 40, 0.08);
+}
+
+.agent-question-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-answer {
+  padding: 8px 12px;
+}
+
+
+.agent-answer-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.msg-actions {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(31, 35, 40, 0.08);
+}
+
+.bubble.tool-bubble {
+  background: #fbfbfc;
+  border: 1px solid var(--line-soft);
+}
+
+.tool-head {
+  background: #f2f4f7;
+  color: var(--text-soft);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.tool-body {
+  background: #fbfbfc;
+}
+
+.day-divider {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin: 10px 0 6px;
+}
+
+.unread-divider {
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.chat-empty .big,
+.empty-room .big {
+  display: none;
+}
+
+.chat-empty h3,
+.empty-room h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.chat-empty p,
+.empty-room p {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Composer ------------------------------------------------------------- */
+
+.composer-wrap {
+  border-top: 1px solid var(--line);
+  background: #fff;
+  padding: 10px 16px 10px;
+}
+
+.composer {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  padding: 5px 8px;
+  box-shadow: none;
+}
+
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.composer textarea {
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 5px 6px;
+}
+
+.composer-tip {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.agent-mode-chip {
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--text-soft);
+}
+
+/* Buttons, inputs, modals --------------------------------------------- */
+
+.btn {
+  border: 1px solid var(--line);
+  background: #f6f8fa;
+  color: var(--text);
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+}
+
+.btn:hover {
+  background: #eef1f4;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.btn.primary:hover {
+  background: var(--accent-dark);
+}
+
+.btn.danger {
+  background: #fff;
+  border-color: #f0c9cb;
+  color: var(--danger);
+}
+
+.btn.small {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.field input,
+.field select,
+.field textarea,
+.form-grid input,
+.form-grid select,
+.form-grid textarea {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12.5px;
+  padding: 6px 8px;
+}
+
+.field input:focus,
+.form-grid input:focus,
+.form-grid textarea:focus,
+.form-grid select:focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-soft);
+}
+
+.modal {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+}
+
+.modal-head {
+  border-bottom: 1px solid var(--line-soft);
+  padding: 12px 16px;
+}
+
+.modal-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.modal-subtitle {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.modal-footer {
+  border-top: 1px solid var(--line-soft);
+  padding: 10px 16px;
+}
+
+.toast {
+  background: #24292f;
+  border-radius: 6px;
+  font-size: 12.5px;
+  box-shadow: 0 6px 18px rgba(31, 35, 40, 0.2);
+}
+
+.badge {
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+.badge.agent {
+  border-color: #e6dcfb;
+}
+
+.badge.tool {
+  color: #7a6417;
+  background: #fbf7ea;
+  border: 1px solid #e9dfc0;
+}
+
+/* On a green self bubble the agent chip becomes a quiet white label. */
+.msg-row.self .badge.agent {
+  color: #3a5a8c;
+  background: rgba(255, 255, 255, 0.7);
+  border-color: rgba(31, 35, 40, 0.08);
+}
+
+.unread-pill.has-agent {
+  padding-left: 4px;
+}
+
+.notify-banner {
+  margin: 10px 18px 0;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.jump-latest {
+  background: var(--accent);
+  border-radius: 999px;
+  font-size: 11.5px;
+  padding: 6px 12px;
+  box-shadow: 0 4px 12px rgba(47, 111, 237, 0.28);
+}
+
+/* Avatars: monograms, neutral surfaces -------------------------------- */
+
+.avatar {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--avatar-color, #7c5cff) 16%, #ffffff);
+  color: #57606a;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  font-size: calc(var(--size, 40px) * 0.34);
+  box-shadow: inset 0 0 0 1px rgba(31, 35, 40, 0.05);
+}
+
+.avatar.emoji {
+  font-size: calc(var(--size, 40px) * 0.52);
+  line-height: 1;
+  letter-spacing: 0;
+}
+
+.avatar.tool {
+  background: #f3f0e6;
+  color: #6f5d1e;
+}
+
+.avatar .status-dot {
+  border: 2px solid #fff;
+  background: #8c959f;
+}
+
+.avatar .status-dot.online {
+  background: #2da44e;
+}
+
+/* Scrollbars ----------------------------------------------------------- */
+
+.message-scroll::-webkit-scrollbar,
+.room-list::-webkit-scrollbar,
+.contact-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.message-scroll::-webkit-scrollbar-thumb,
+.room-list::-webkit-scrollbar-thumb,
+.contact-list::-webkit-scrollbar-thumb {
+  background: #d0d7de;
+  border-radius: 4px;
+}
+
+.message-scroll::-webkit-scrollbar-track,
+.room-list::-webkit-scrollbar-track,
+.contact-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Sign-in -------------------------------------------------------------- */
+
+.auth-body {
+  background: #f6f8fa;
+}
+
+.auth-card {
+  max-width: 660px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px rgba(31, 35, 40, 0.08);
+  padding: 20px 22px;
+}
+
+body[data-auth-tab="login"] .auth-card {
+  max-width: 420px;
+}
+
+.auth-brand .brand-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+}
+
+.auth-brand h1 {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.auth-tabs {
+  background: transparent;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0;
+  gap: 18px;
+}
+
+.auth-tab {
+  border-radius: 0;
+  padding: 8px 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+
+.auth-tab.is-active {
+  background: transparent;
+  color: var(--text);
+  box-shadow: none;
+  border-bottom-color: var(--accent);
+}
+
+.auth-submit {
+  border-radius: 6px;
 }

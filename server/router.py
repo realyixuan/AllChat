@@ -96,8 +96,13 @@ def plan_dispatch(
     is_tool_result = message.get("kind") == "tool"
     is_agent_message = message.get("kind") == "agent"
 
-    for member_id in room.get("memberIds") or []:
-        if member_id == message.get("authorId"):
+    members = room.get("memberIds") or []
+    # In a self-chat (your one-member DM) your own agent answers you, so the
+    # author is a legitimate target. Everywhere else agents never answer their
+    # own messages.
+    is_self_chat = room.get("type") == "dm" and len(members) == 1
+    for member_id in members:
+        if member_id == message.get("authorId") and not is_self_chat:
             continue
         member = by_id.get(member_id)
         if not member:

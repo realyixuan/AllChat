@@ -68,7 +68,7 @@ shared/                 code both roles import
 shared/config.py        paths, limits, LAN address discovery
 shared/util.py          ids, sanitisation, shell quote, SSRF guard
 web/index.html          Shell markup
-web/css/styles.css      WeChat-like theme
+web/css/styles.css      Theme: base layout + refined override block
 web/js/*.js             api, state, render, markdown, agent runtime, app
 web/vendor/             marked + DOMPurify
 tools/*.py              Demo tool scripts (redis, ops, ci)

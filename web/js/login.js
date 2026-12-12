@@ -24,6 +24,7 @@ function setTab(tab) {
   tabRegister.setAttribute('aria-selected', String(!isLogin));
   loginForm.hidden = !isLogin;
   registerForm.hidden = isLogin;
+  document.body.dataset.authTab = isLogin ? 'login' : 'register';
   (isLogin ? loginHint : registerHint).textContent = '';
   document.title = `AllChat · ${t(isLogin ? 'auth.signIn' : 'auth.register')}`;
 }

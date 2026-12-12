@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#ededed" />
+    <meta name="theme-color" content="#ffffff" />
     <title>AllChat · sign in</title>
     <link rel="alternate icon" href="/icon-192.png" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2307c160'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%2307c160'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%2307c160'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/css/styles.css?v=0.5.1" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%232f6fed'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%232f6fed'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/css/styles.css?v=0.8.1" />
   </head>
-  <body class="auth-body">
+  <body class="auth-body" data-auth-tab="login">
     <main class="auth-card" id="auth-card">
       <header class="auth-brand">
         <div class="brand-mark" aria-hidden="true">
@@ -49,6 +49,7 @@
           <label class="field">
             <span data-i18n="auth.handle">Handle</span>
             <input id="reg-handle" type="text" autocomplete="username" data-i18n-placeholder="auth.handlePlaceholder" placeholder="alice" maxlength="32" required />
+            <span class="hint" data-i18n="auth.handleHint">Used for @mentions and sign-in.</span>
           </label>
           <label class="field">
             <span data-i18n="auth.password">Password</span>
@@ -95,6 +96,6 @@
       </form>
     </main>
 
-    <script type="module" src="/js/login.js?v=0.5.1"></script>
+    <script type="module" src="/js/login.js?v=0.8.1"></script>
   </body>
 </html>

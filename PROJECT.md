@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.16 · **Status:** Implemented (v0.8.0, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.17 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -11,9 +11,10 @@
 ## 1. Summary
 
 AllChat is a web chat application for mixed teams of **people**, **people's personal
-agents**, and **tools**. It looks and feels like WeChat, but every conversation can
-include AI agents that act on behalf of their owners and scriptable tool bots
-(Redis, host operations, CI, …) that execute commands and answer in the room.
+agents**, and **tools**. The UI is a clean, restrained team chat where every
+conversation can include AI agents that act on behalf of their owners and
+scriptable tool bots (Redis, host operations, CI, …) that execute commands and
+answer in the room.
 
 The chat server is a message relay: it stores rooms, messages, participants and
 routing state, and distributes events over WebSocket. It does **not** implement an
@@ -27,15 +28,16 @@ browser only ever talks to a machine on its own network. The relay deliberately
 serves no web UI at all — it is infrastructure, not an end-user surface.
 
 Registration is open: every account lands in **one shared workspace**, so all
-participants, rooms and messages are visible to everyone on the relay. Signing in
+participants are visible to everyone on the relay. Rooms are scoped to their
+members — groups include everyone, while DMs and self-chats are private. Signing in
 is required for every API call and WebSocket; identity always comes from the
 session cookie, never from the request body.
 
 ```text
 ┌────────────┐   http://this-host:8900  ┌──────────────────┐
 │  Browser   │ ◄─────────────────────── │  Client node      │
-│  (WeChat-  │   static UI + /api + /ws │  client/          │
-│   like UI) │ ───────────────────────► │  FastAPI + proxy  │
+│  (chat UI) │   static UI + /api + /ws │  client/          │
+│            │ ───────────────────────► │  FastAPI + proxy  │
 └─────┬──────┘                          └────────┬─────────┘
       │ agent runtime (browser JS)               │ HTTP + WS proxy
       │ POST /api/agent/invoke                   ▼
@@ -87,8 +89,9 @@ AllChat closes that gap by making agents and tools first-class room participants
 4. Tools are participants too. A tool has a script template; mentioning it runs the
    command on the host and posts the output back into the room.
 5. Agents may call tools by mentioning them, receive the tool output, and continue.
-6. Markdown is rendered beautifully; the UI mirrors WeChat (conversation list,
-   bubbles, avatars, unread badges, typing indicators).
+6. Markdown is rendered beautifully; the UI is a restrained, professional chat
+   (conversation list, flat bubbles, emoji avatars, unread badges, typing
+   indicators) with a light nod to WeChat.
 7. Runs locally on the LAN, persists across restarts, zero build step.
 
 ### Non-goals (for v1)
@@ -96,8 +99,6 @@ AllChat closes that gap by making agents and tools first-class room participants
 - Authentication, multi-tenant isolation, or public-internet hardening.
 - Implementing an LLM or agent loop ourselves; OpenCode is the only agent backend.
 - Native mobile/desktop clients, voice/video, file sharing, message editing.
-- Rich agent streaming over SSE from OpenCode; v1 shows a live text preview while
-  polling the OpenCode session.
 - Multiple agent backends at once (the interface is deliberately small so more can
   be added later).
 
@@ -108,8 +109,10 @@ AllChat closes that gap by making agents and tools first-class room participants
 ### FR-1 Participants
 
 - **Human**: handle, display name, role (free text: Frontend Engineer, QA, Team
-  Lead, IT Ops, …), avatar emoji + colour, optional agent attachment.
-- **Tool**: handle, description, avatar, execution config (command template, cwd,
+  Lead, IT Ops, …), an optional emoji avatar on a soft colour tint, and an
+  optional agent attachment. Participants without an emoji fall back to a
+  monogram derived from the display name.
+- **Tool**: handle, description, execution config (command template, cwd,
   timeout). Tools never have agents.
 - Handles are unique, case-insensitive, `[a-z0-9_-]`, used for `@mentions`.
 - **Tools are users too.** They appear in every participant picker and list —
@@ -117,7 +120,7 @@ AllChat closes that gap by making agents and tools first-class room participants
   checklists — with a `TOOL` badge and their command. They are not selectable
   as a browser identity (they have no human to act for) but are editable and
   testable there.
-- The sidebar has two WeChat-style tabs above the identity row: **Chats** and
+- The sidebar has two tabs above the identity row: **Chats** and
   **Contacts**. Contacts shows people and tools together in one scrollable
   side list, with add-person/add-tool entry points. No sign-up/login in v1; the
   client picks its active identity ("You are…") and may switch identities to
@@ -126,6 +129,10 @@ AllChat closes that gap by making agents and tools first-class room participants
 ### FR-2 Rooms
 
 - Group rooms and 1:1 DMs, created from the UI.
+- A **self-chat** is a one-member DM with yourself (`You` / `Message yourself`),
+  opened from the message action on your own row in Contacts. It is idempotent, and
+  your own agent answers there exactly as it does in a DM (an `off` trigger stays
+  quiet); agent replies do not chain into another turn.
 - A room has a name, topic, members (humans and tools), creator, timestamps.
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
 - Group membership can be edited in the room info panel.
@@ -151,7 +158,10 @@ AllChat closes that gap by making agents and tools first-class room participants
   auto-reply on/off.
 - The browser "Agent runtime" watches WebSocket jobs and calls the relay's
   `/api/agent/invoke`. The relay proxies OpenCode with stored credentials so the
-  password is not needed in every browser request.
+  password is not needed in every browser request. While an answer is generated the
+  relay subscribes to OpenCode's `/api/event` stream (`session.text.delta`) and
+  forwards coalesced token chunks over WebSocket; a 250 ms session poll remains only
+  to detect completion, errors and idle.
 - One OpenCode session is mapped per **(user, room)** and reused, so the agent
   keeps conversational memory.
 - Agent output is posted with `kind: "agent"` but `authorId` = its owner, rendered
@@ -168,11 +178,12 @@ Each human's agent has a trigger:
 |-----------|--------------------------------------------------------------------|
 | `mention` | default — only when the owner is `@mentioned` (or it is a DM)       |
 | `all`     | every human message in a room the owner belongs to                |
-| `off`     | never (agent can still be run manually from the message menu)      |
+| `off`     | never automatically (you can still ask your agent from a teammate's message menu or with `/agent <question>`) |
 
 Safety rules:
 
-- Agents never react to their own messages.
+- Agents never react to their own messages — except in a self-chat, where the
+  owner's agent answers the owner by design.
 - Agent messages only escalate other agents via explicit `@mention`, never via
   `all`, preventing broadcast storms.
 - A participant can appear at most once per chain (`meta.responders`).
@@ -207,16 +218,30 @@ Safety rules:
 
 ### FR-8 UI
 
-- WeChat-style three-part layout: conversation list, chat pane, composer.
-- Bubbles: others left with avatar/name/role; self right in WeChat green; agents
-  labelled `via agent`; tools as bordered terminal cards; system events centred.
+- Three-part layout: conversation list, chat pane, composer.
+- Bubbles: others left in white with an emoji avatar/name/role on a light grey
+  canvas; self right in WeChat green (`#95ec69`). Incoming agent replies use the
+  same white bubble as people; the `via agent` chip carries the distinction. In your
+  own one-member chat, your agent's replies render on the left like another
+  participant (avatar, name, role, `via agent`); tools are bordered terminal cards;
+  system events are centred.
+- Visual system: white surfaces, `#f2f2f3` chat canvas, `#f6f8fa` chrome,
+  `#d8dee6` hairlines, a single blue accent (`#2f6fed`), 6–8 px radii, 13 px body
+  text, no shadows or tails on bubbles. Emoji avatars sit on a 16 % colour tint
+  (tools warm grey); a monogram is used when no emoji is set.
 - Markdown: headings, lists, tables, blockquotes, links, inline code and fenced
   code with a copy button. HTML is sanitised (DOMPurify).
-- Composer: auto-growing textarea, Enter to send, Shift+Enter newline, `@` mention
-  autocomplete with keyboard navigation, "To: everyone" recipient hint.
+- Composer: one auto-growing textarea; Enter sends, Shift+Enter adds a newline,
+  and typing `@` opens the mention autocomplete. `@` is the routing syntax. A
+  leading `/agent <question>` speaks the question **directly to your own agent**:
+  no chat message is posted and nothing is dispatched, so other agents and tools
+  never see it. The answer is stored as one agent message whose `meta.question`
+  holds the question, rendered as a single card with the question in a tinted
+  section above the answer. There is no send button, fixed `@` button or recipient hint.
 - Typing indicator while an agent works; live partial preview of the agent's reply.
 - Sidebar: brand, search, then a **Chats / Contacts** tab pair above the identity
-  row (WeChat style). Chats holds conversations; Contacts is the side entry for
+  row. Your own Contacts row carries a message action that opens the self-chat.
+  Chats holds conversations; Contacts is the side entry for
   people and tools, grouped and searchable, with avatars, badges, direct
   message and edit actions. The tab bar carries the total unread badge.
 - Room info drawer: topic and one combined **Participants** list (humans and tool
@@ -226,7 +251,7 @@ Safety rules:
   entry; no modal is needed to browse users.
 - The identity panel shows people first, then tools as read-only participants,
   with a note that tools reply when mentioned rather than acting as identities.
-- Responsive down to phone width; light theme with WeChat green accent.
+- Responsive down to phone width; light theme with a single blue accent.
 - Day dividers, timestamps, unread badges, empty states, toasts for failures.
 
 ### FR-9 Persistence and operations
@@ -249,7 +274,7 @@ Safety rules:
 
 | Component | Responsibility | Tech |
 |-----------|----------------|------|
-| **Web client** (`web/`) | WeChat-like UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
+| **Web client** (`web/`) | Minimal chat UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
 | **Relay server** (`server/`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. **Serves no web UI** | Python ≥ 3.10, FastAPI, uvicorn |
 | **Client node** (`client/`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
 | **Installers** (`deploy/`) | Install relay or client node as a systemd service, with `--dry-run`, `--uninstall`, `--purge` | Bash |
@@ -406,7 +431,8 @@ Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
 ```jsonc
 User {
   id, handle, displayName, kind: "human"|"tool",
-  role, description, avatar: { emoji, color }, status: "online"|"away"|"offline",
+  role, description, status: "online"|"away"|"offline",
+  avatar: { emoji, color },          // emoji on a soft tint; monogram fallback
   createdAt,
   agent?: {                       // humans only
     enabled, url, username, password,            // password never serialized to clients
@@ -433,7 +459,7 @@ Message {
   mentions: [userId],
   parentId, depth, chainId,
   responders: [userId],           // server-only chain guard
-  meta: { clientId, viaAgent, agentName, model, tool: { command, exitCode, durationMs, timedOut }, error, seeded }
+  meta: { clientId, viaAgent, agentName, model, question, tool: { command, exitCode, durationMs, timedOut }, error, seeded }
 }
 ```
 
@@ -457,13 +483,14 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | POST | `/api/users` | create a **tool** in my team (people register instead) |
 | PATCH | `/api/users/:id` | edit my profile/agent, or a tool in my team; `password` changes mine |
 | DELETE | `/api/users/:id` | delete my account, or a tool in my team |
-| GET | `/api/rooms` | rooms + last message |
-| POST | `/api/rooms` | create group/DM |
+| GET | `/api/rooms` | rooms you belong to + last message |
+| POST | `/api/rooms` | create group/DM, or a one-member self-chat |
 | PATCH | `/api/rooms/:id` | rename, change members |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | POST | `/api/rooms/:id/messages` | send message (triggers routing) |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/agent/invoke` | run a user's agent for one message |
+| POST | `/api/agent/ask` | run my agent on an ad-hoc question; no message or dispatch |
 | GET | `/api/opencode/capabilities?userId=` | proxy: models + agents |
 | POST | `/api/opencode/detect` | discover local OpenCode URL/password |
 | POST | `/api/tools/:id/test` | execute a tool without posting |
@@ -479,8 +506,10 @@ team; presence lists only show teammates.
 
 ## 8. UI specification
 
-- **Palette**: WeChat light — background `#f5f5f5`, sidebar `#ededed`, self bubble
-  `#95ec69`, accent `#07c160`, text `#111`, secondary `#888`.
+- **Palette**: white surfaces (`#ffffff`), grey chrome (`#f6f8fa`), chat canvas
+  `#f2f2f3`, hairline borders (`#d8dee6`), one blue accent (`#2f6fed`), text
+  `#1f2328`, muted `#656d76`. Bubbles are flat: others white, self WeChat green
+  `#95ec69`, agents `#f7f4fd`; no tails or shadows. Radii stay between 6 and 8 px.
 - **Instant jump**: the log uses `scroll-behavior: auto`, so the newest message
   appears immediately when sending instead of animating through the backlog.
 - **Incremental rendering**: the message list is appended to, not rebuilt. A send
@@ -517,19 +546,30 @@ team; presence lists only show teammates.
   contains an agent reply, a small sparkle glyph is shown inside the pill and the
   tooltip says so; colour is not used to carry that meaning. Opening the room clears
   both the count and the marker.
-- **Sidebar (280–320 px)**: brand row, search, room list with 44 px avatars, name,
-  relative timestamp, one-line preview (`Alice: …`), green unread pill, agent
-  working dot. Bottom: identity chip (opens profile) + settings.
+- **Sidebar (280–320 px)**: brand row, search, room list with 42 px emoji
+  avatars, name, relative timestamp, one-line preview (`Alice: …`), neutral grey
+  unread pill, agent working dot. Bottom: identity chip (opens profile) + settings.
 - **Chat header**: room name, member/topic subtitle, info button. Shows agent
   activity ("Alice's agent is working…").
-- **Messages**: 72 % max width, 8 px radius bubbles, tail via pseudo-element,
-  avatars 36 px, name/role line above others' bubbles, hover actions (reply,
-  re-run agent, copy). Self bubbles right-aligned green; agent bubbles keep the
-  owner's colour with a small `BOT`/`via agent` chip; tool bubbles are white cards
+- **Messages**: 74 % max width, flat 8 px bubbles, 36 px emoji avatars, name/role
+  line above others' bubbles, hover actions (reply, ask my agent, copy). Self
+  bubbles are right-aligned in WeChat green; incoming messages are white, including
+  agent replies (the `via agent` chip marks them). In your own one-member chat, your
+  agent answers on the left like another participant (name + role + `via agent`),
+  while your messages stay right; the live typing/streaming preview uses the same
+  side, so nothing jumps when the final message lands. Tool bubbles are white cards
   with a mono header `$ command` and output block.
-- **Composer**: 48–160 px auto-grow, send button (green), hint line with recipient
-  summary and `@` help. Mention popup above the caret area with avatar + role.
-- **Modals**: profile, team & tools, new room. **Drawer**: room info.
+- **Composer**: one bordered field with a 48–160 px auto-growing textarea; Enter
+  sends, Shift+Enter adds a newline. `/agent <question>` asks your agent directly
+  (no message is posted), showing a pending card with the question and *Thinking…*;
+  the answer streams token-by-token into that card, then settles into one answer
+  card with the question in a tinted section above the answer. The tip line
+  carries the keyboard hint and the agent-mode chip; the mention popup opens above
+  the caret with avatar + role.
+- **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
+- **Settings**: the account menu carries the language picker (English / 中文) and
+  the desktop-notification control; a language change applies immediately and is
+  stored per browser. The sign-in page keeps its own compact toggle.
 - **Responsive**: below 900 px the sidebar becomes a slide-over; chat is full-width.
 - **Notification onboarding**: when permission is still `default`, a dismissible strip
   under the chat header offers *Enable*. Chrome only prompts from a gesture, and a
@@ -547,13 +587,14 @@ team; presence lists only show teammates.
   `agent:job` is delivered to its owner's sockets). Failures are kept in the
   conversation as an inline card naming the reason with a **Retry** action, instead
   of a toast that disappears; the composer chip reads `My agent: on/off`.
-- **Header**: room topic and member counts, a `team · <code>` chip, and a live
-  connection pill (`live` / reconnecting). The team chip makes the isolation model
-  visible without opening the account menu.
+- **Header**: room topic and member counts. Presence lives on the avatar dots, so
+  no `live` pill is shown while connected; a `reconnecting…` pill appears only
+  when the WebSocket drops.
 
 - **Languages**: the UI chrome is internationalised (`web/js/i18n.js`) with English
-  and Simplified Chinese dictionaries, switched from the `EN`/`中` button in the
-  sidebar brand row. The choice is stored in `localStorage` (`allchat.locale`), falls
+  and Simplified Chinese dictionaries, switched from the Language picker in the
+  account menu (the sign-in page has its own toggle because there is no account yet).
+  The choice is stored in `localStorage` (`allchat.locale`), falls
   back to `navigator.languages`, and is reflected on `<html lang>`. Dates and
   relative labels use `Intl` with the active locale. Keys missing from a dictionary
   fall back to English, so a partial translation never blanks the UI. Message
@@ -575,9 +616,10 @@ AllChat is designed for a trusted network, but it now has real accounts.
 - **Identity is server-side.** Every request and WebSocket derives the actor from
   the session. `authorId`/`userId` in a request body are ignored, so a client cannot
   post or invoke an agent as someone else.
-- **One workspace.** There is no team partitioning: every registered account can
-  list all participants and rooms, and every WebSocket event is broadcast to all
-  connected clients. Registration joins the shared `general` room.
+- **One workspace, private rooms.** There is no team partitioning: every
+  registered account can list all participants. Room lists and message endpoints
+  are scoped to room members, so DMs and self-chats are not listed or readable by
+  outsiders (they get `404`). Registration joins the shared `general` room.
 - **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
   TLS at the client node or in front of it. Without TLS, session cookies travel in
   clear text — keep the network trusted.
@@ -696,7 +738,6 @@ Node.js is only needed for the optional browser smoke test.
 - Tool approval prompts, per-tool ACLs and audit trail.
 - Auth (magic link), presence, read receipts, file attachments, reactions.
 - More agent backends behind the same `invoke` contract.
-- Streaming via OpenCode SSE instead of polling.
 - SQLite store and message search.
 
 ---
@@ -711,6 +752,7 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.17 | 2026-12-12 | Refined theme with a light WeChat nod: restrained, GitHub-adjacent chrome (white surfaces, grey chrome, hairline borders, one blue accent, thin tab indicators) but WeChat-style bubbles — white for others, green (`#95ec69`) for self (including your own agent's replies) on a light grey canvas. Emoji avatars are back (soft 16 % colour tint, monogram fallback) with the avatar picker restored in registration and the participant editor. Also restyled the notification prompt, agent/tool labels, scrollbars, sign-in card, favicon and icon, removed the redundant blue `live` pill from the chat header (avatar dots carry presence), reduced the composer to a single textarea (no fixed `@` button, no "To: everyone" hint and no Send button — Enter sends), and moved the language switch out of the sidebar brand row into the account settings (English / 中文 picker), moved the agent sparkle action onto teammates' messages (ask your agent to answer them) instead of your own, and added the `/agent <question>` composer command (asks your own agent directly without posting a message, so nothing is dispatched to other agents; the answer is one card with the question and answer in separate sections), agent answers now stream token-by-token from OpenCode's `/api/event` bus (SSE) instead of appearing only when polling finds the finished message, a one-member self-chat (`You`) can be opened from your own Contacts row (your agent answers there like a DM, on the left like another participant, with the streaming preview on the same side so nothing jumps, without chaining on its own replies), and incoming agent replies use the same white bubble as people (the `via agent` chip distinguishes them), and room lists/message endpoints are now scoped to members so DMs and self-chats are not visible to outsiders (posting to a room you are not in returns `404`, not "Author is not in this room"); version 0.8.1. |
 | 1.16 | 2026-12-12 | Removed the team-code model: registration no longer asks for a code, every account shares one workspace, and users/rooms/messages/presence/WebSocket events are no longer partitioned. Existing stores drop their `teamCode` fields on load; registration joins the shared `general` room. Version 0.8.0. |
 | 1.14.16 | 2026-12-12 | Scroll following is tied to intent: replies are followed only while the user is waiting for an answer to a message they sent (scrolling away stops it), otherwise incoming messages never move the view. Unread counts decrement only when a message becomes visible on screen, one per bubble. Version 0.6.16. |
 | 1.14.15 | 2026-12-12 | Incoming messages no longer scroll the view (previously a reader at the bottom was dragged to every new message, and a ResizeObserver re-pinned on layout): only sending, opening a room without history, or the “N new messages” pill moves it. Version 0.6.15. |

@@ -85,12 +85,17 @@ export function initials(name = '') {
 }
 
 export function avatarEl(user, { size = 40, online = false, showStatus = false } = {}) {
+  const emoji = user?.avatar?.emoji || '';
   const node = el('div', {
-    class: `avatar${user?.kind === 'tool' ? ' tool' : ''}`,
-    style: { '--size': `${size}px`, '--avatar-color': user?.avatar?.color || '#7c5cff' },
+    class: `avatar${user?.kind === 'tool' ? ' tool' : ''}${emoji ? ' emoji' : ''}`,
+    style: {
+      '--size': `${size}px`,
+      '--avatar-color': user?.avatar?.color || '#7c5cff',
+    },
     'aria-hidden': 'true',
   });
-  node.textContent = user?.avatar?.emoji || initials(user?.displayName || user?.handle);
+  // Emoji avatar when the participant chose one, otherwise a monogram.
+  node.textContent = emoji || initials(user?.displayName || user?.handle);
   if (showStatus) {
     node.append(el('span', { class: `status-dot${online ? ' online' : ''}` }));
   }
