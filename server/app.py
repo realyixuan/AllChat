@@ -321,7 +321,21 @@ def create_app(
     # ------------------------------------------------------------------
     def make_message(*, room: dict, author: dict, kind: str, text: str, parent: dict | None = None, meta: dict | None = None, mentions: list[str] | None = None) -> dict:
         chain_id = parent["chainId"] if parent else new_id("c")
-        responders = sorted({*parent.get("responders", []), parent["authorId"]}) if parent else []
+        if kind == "human":
+            # A human stepping into a thread starts a new round. Earlier turns
+            # must not consume this person's hop budget or silence responders.
+            responders: list[str] = []
+            hops: dict[str, int] = {}
+        elif parent:
+            responders = sorted({*parent.get("responders", []), parent["authorId"]})
+            hops = dict(parent.get("hops") or {})
+            # Hop budgets bound agents only; tools are unlimited and their
+            # output must not consume an agent's budget.
+            if kind != "tool":
+                hops[author["id"]] = hops.get(author["id"], 0) + 1
+        else:
+            responders = []
+            hops = {}
         return {
             "id": new_id("m"),
             "roomId": room["id"],
@@ -334,6 +348,7 @@ def create_app(
             "depth": parent["depth"] + 1 if parent else 0,
             "chainId": chain_id,
             "responders": responders,
+            "hops": hops,
             "meta": meta or {},
         }
 
@@ -391,7 +406,7 @@ def create_app(
                     # English `message` stays as a fallback for other consumers.
                     "code": "status.chainLimit",
                     "params": {"max": MAX_HOPS},
-                    "message": f"Chain stopped: reached the {MAX_HOPS}-message hop limit.",
+                    "message": f"Chain paused: an agent reached its {MAX_HOPS}-message limit in this round.",
                 },
                 user_ids=room.get("memberIds") or [],
             )

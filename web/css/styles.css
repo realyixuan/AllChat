@@ -3060,6 +3060,45 @@ body {
   color: var(--text-soft);
 }
 
+/* WeChat-style quote inside a human reply bubble. */
+.reply-quote {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  margin: 4px 0 0;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.05);
+  color: #6b6b6b;
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.reply-quote:hover {
+  background: rgba(0, 0, 0, 0.09);
+}
+
+.reply-quote-who {
+  flex: none;
+  font-weight: 600;
+  color: #777;
+}
+
+.reply-quote-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-row.flash .bubble {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
 /* Waiting zone: agents triaging an unaddressed group message. */
 .triage-bar {
   display: flex;

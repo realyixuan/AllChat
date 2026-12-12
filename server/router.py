@@ -86,9 +86,12 @@ def plan_dispatch(
         return plan
     if (message.get("meta") or {}).get("seeded"):
         return plan
-    if int(message.get("depth") or 0) >= max_hops:
-        plan["blockedBy"] = "max-hops"
-        return plan
+
+    # Hop budgets are per participant and per round: a human message resets
+    # both the counts and the responder dedupe, so other people's replies never
+    # consume "your" budget and stepping in starts a fresh round.
+    hops = message.get("hops") or {}
+    capped = 0
 
     by_id = {user["id"]: user for user in users}
     explicit = set(message.get("mentions") or [])
@@ -109,6 +112,7 @@ def plan_dispatch(
             continue
 
         if member.get("kind") == "tool":
+            # Tools have no hop budget: they run whenever they are mentioned.
             if member_id in explicit:
                 plan["toolJobs"].append({"user": member, "reason": "mention"})
             continue
@@ -155,8 +159,13 @@ def plan_dispatch(
             reason = "triage"
 
         if reason:
+            if int(hops.get(member_id) or 0) >= max_hops:
+                capped += 1
+                continue
             plan["agentJobs"].append({"user": member, "reason": reason})
 
+    if capped and not plan["agentJobs"] and not plan["toolJobs"]:
+        plan["blockedBy"] = "max-hops"
     return plan
 
 

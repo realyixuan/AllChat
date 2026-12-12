@@ -97,7 +97,10 @@ function me() {
 
 function isOnline(user) {
   if (!user) return false;
-  return state.online.has(user.id) || user.status === 'online';
+  // Presence is live: only users with a WebSocket right now are online. The
+  // stored `status` field is profile data and was set to "online" for everyone
+  // at registration, which made offline people look green forever.
+  return state.online.has(user.id);
 }
 
 function roomMembers(room) {
@@ -115,8 +118,14 @@ function lastMessage(room) {
 
 function roomDisplayName(room) {
   if (!room) return '';
-  if (room.type === 'dm' && (room.memberIds || []).length > 1) {
-    const other = (room.memberIds || []).map(getUser).find((user) => user && user.id !== state.meId);
+  if (room.type === 'dm') {
+    const members = room.memberIds || [];
+    if (members.length === 1) {
+      // A self-chat is simply your own conversation; use your name, not "You".
+      const owner = getUser(members[0]) || me();
+      return owner?.displayName || room.name;
+    }
+    const other = members.map(getUser).find((user) => user && user.id !== state.meId);
     if (other) return other.displayName;
   }
   return room.name;
@@ -213,6 +222,11 @@ function bindDom() {
   dom.live = document.getElementById('live-region');
 
   onLocaleChange(() => {
+    // Message rows cache their DOM; invalidate them so labels such as
+    // "via agent" / "You" are rebuilt in the new locale.
+    rendered.roomId = null;
+    rendered.ids = [];
+    rendered.transient = '';
     applyStatic();
     renderAll();
     updateTitle();
@@ -258,6 +272,7 @@ function bindDom() {
 
   window.addEventListener('resize', () => {
     autoGrowComposer();
+    sizeReplyQuotes();
     if (state.mention.open) updateMentionPop();
   });
 }
@@ -616,6 +631,7 @@ function handleSocketEvent(event) {
       renderRoomList();
       renderHeader();
       renderDrawer();
+      renderContacts();
       break;
     case 'triage:start': {
       const room = getRoom(event.roomId);
@@ -701,6 +717,17 @@ function handleSocketEvent(event) {
     case 'typing': {
       const room = getRoom(event.roomId);
       if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (
+        event.userId === state.meId &&
+        event.kind === 'agent' &&
+        event.state === 'start' &&
+        !event.triage &&
+        event.roomId === state.activeRoomId
+      ) {
+        // The owner asked their own agent (hover action or mention): follow the
+        // answer from the moment the turn starts, even if they had scrolled up.
+        pendingForceScroll = true;
+      }
       if (event.triage) {
         // Triage never creates a typing row: mark the waiting-zone chip as
         // "considering" instead.
@@ -949,6 +976,7 @@ function renderAll() {
   renderHeader();
   renderComposer();
   renderDrawer();
+  renderContacts();
   renderMessageList();
   syncSidebarView();
   updateTitle();
@@ -987,6 +1015,7 @@ function renderRoomList() {
       class: `room-item${active ? ' active' : ''}`,
       role: 'button',
       tabindex: '0',
+      dataset: { roomId: room.id },
       title: room.type === 'dm' ? roomDisplayName(room) : room.topic || room.name,
       onclick: () => openRoom(room.id),
       onkeydown: (event) => {
@@ -1814,6 +1843,7 @@ function renderMessageList({ forceScroll = false } = {}) {
     rendered.transient = transient;
   }
 
+  sizeReplyQuotes();
   placeUnreadDivider(room);
   updateJumpLatest();
   if (forceScroll) scrollToBottom();
@@ -1821,6 +1851,69 @@ function renderMessageList({ forceScroll = false } = {}) {
   if (!observedRoomId || observedRoomId !== room.id) {
     observedRoomId = room.id;
   }
+}
+
+/** WeChat-style quoted original shown inside a human reply bubble. */
+function buildReplyQuote(parent) {
+  const author = getUser(parent.authorId);
+  let who;
+  if (parent.kind === 'agent') who = author ? t('common.agentOf', { name: author.displayName }) : t('common.agent');
+  else if (parent.kind === 'tool') who = author?.displayName || t('common.tool');
+  else if (parent.authorId === state.meId) who = me()?.displayName || t('chat.selfLabel');
+  else who = author?.displayName || t('common.someone');
+  return el(
+    'div',
+    {
+      class: 'reply-quote',
+      role: 'button',
+      tabindex: '0',
+      title: t('chat.quoteJump'),
+      onclick: () => jumpToMessage(parent.id),
+      onkeydown: (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          jumpToMessage(parent.id);
+        }
+      },
+    },
+    [
+      el('span', { class: 'reply-quote-who', text: `${who}:` }),
+      el('span', { class: 'reply-quote-text', text: previewText(parent.text || '', 140) }),
+    ],
+  );
+}
+
+/**
+ * Cap every quote to 70% of the maximum message-bubble width — not to the
+ * current reply bubble. A short reply therefore does not force a tiny quote;
+ * a long one still never makes the quote span the full message width.
+ */
+function sizeReplyQuotes() {
+  if (!dom.messageList) return;
+  const row = dom.messageList.querySelector('.msg-row');
+  if (!row) return;
+  const pane = row.clientWidth;
+  if (pane <= 0) return;
+  // Mirror the .msg-main max-width rule, including its mobile variant.
+  const narrow = window.matchMedia('(max-width: 900px)').matches;
+  const maxBubble = narrow
+    ? Math.min(pane * 0.82, 560)
+    : Math.min(pane * 0.74, 680);
+  const width = Math.max(120, Math.floor(maxBubble * 0.7));
+  for (const quote of dom.messageList.querySelectorAll('.reply-quote')) {
+    quote.style.maxWidth = `${width}px`;
+  }
+}
+
+function jumpToMessage(messageId) {
+  const row = messageRowById(messageId);
+  if (!row) {
+    toast(t('chat.quoteMissing'), 'info');
+    return;
+  }
+  row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  row.classList.add('flash');
+  setTimeout(() => row.classList.remove('flash'), 1200);
 }
 
 function buildMessageRow(message) {
@@ -1853,7 +1946,7 @@ function buildMessageRow(message) {
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
 
   const meta = el('div', { class: 'msg-meta' }, [
-    el('span', { class: 'who', text: self ? t('chat.selfLabel') : author.displayName }),
+    self ? null : el('span', { class: 'who', text: author.displayName }),
     !self && author.role ? roleChip(author.role) : null,
     isAgent ? el('span', { class: 'badge agent', title: message.meta?.agentName || t('chat.replyByAgent'), text: t('chat.viaAgent') }) : null,
     isTool ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
@@ -1862,6 +1955,10 @@ function buildMessageRow(message) {
 
   const question = isAgent && typeof message.meta?.question === 'string' ? message.meta.question.trim() : '';
   const answer = renderMarkdown(message.text, { users: [...state.users.values()], meId: state.meId });
+  const quoted =
+    (message.kind === 'human' || message.kind === 'agent') && message.parentId
+      ? (state.messages.get(message.roomId) || []).find((item) => item.id === message.parentId)
+      : null;
   const bubble = isTool
     ? buildToolBubble(message)
     : question
@@ -1871,7 +1968,12 @@ function buildMessageRow(message) {
   const actions = buildMessageActions(message, author);
 
   const body = el('div', { class: 'msg-body' }, [bubble, actions]);
-  const main = el('div', { class: 'msg-main' }, [meta, body]);
+  // The quoted original is attached *below* the reply box, like WeChat.
+  const main = el('div', { class: 'msg-main' }, [
+    meta,
+    body,
+    quoted ? buildReplyQuote(quoted) : null,
+  ]);
   row.append(main);
   return row;
 }
@@ -1893,7 +1995,7 @@ function buildPendingAskRow(user, question, deltaText = '', { selfChat = false }
   });
   row.append(el('div', { class: 'msg-avatar' }, [avatarEl(user, { size: 36 })]));
   const meta = el('div', { class: 'msg-meta' }, [
-    el('span', { class: 'who', text: self ? t('chat.selfLabel') : user.displayName }),
+    self ? null : el('span', { class: 'who', text: user.displayName }),
     !self && user.role ? roleChip(user.role) : null,
     el('span', { class: 'badge agent', text: t('chat.viaAgent') }),
     el('span', { class: 'time', text: t('status.now') }),
@@ -2594,6 +2696,10 @@ async function runAgentForMessage(userId, message) {
     toast(t('agents.alreadyWorking'), 'warn');
     return;
   }
+  if (message.roomId === state.activeRoomId) {
+    pendingForceScroll = true;
+    scrollToBottom();
+  }
   try {
     await runtime.runManual({ userId, roomId: message.roomId, messageId: message.id });
   } catch (error) {
@@ -2785,7 +2891,7 @@ async function openDm(userId) {
         type: 'dm',
         memberIds: self ? [state.meId] : [state.meId, userId],
         createdBy: state.meId,
-        ...(self ? { name: t('room.selfName'), topic: t('room.selfTopic') } : {}),
+        ...(self ? { name: me()?.displayName || '', topic: t('room.selfTopic') } : {}),
       },
     });
     state.rooms.set(data.room.id, data.room);

@@ -16,7 +16,7 @@ WEB_ROOT = PROJECT_ROOT / "web"
 #: Where the relay persists its JSON store.
 DATA_DIR = pathlib.Path(os.environ.get("DATA_DIR") or (PROJECT_ROOT / "data")).resolve()
 
-MAX_HOPS = int(os.environ.get("ALLCHAT_MAX_HOPS") or 4) or 4
+MAX_HOPS = int(os.environ.get("ALLCHAT_MAX_HOPS") or 5) or 5
 MAX_TEXT = 20_000
 MAX_TOOL_OUTPUT = 16_000
 DEFAULT_TOOL_TIMEOUT = 20_000

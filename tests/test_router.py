@@ -239,10 +239,33 @@ class DispatchPlanTest(unittest.TestCase):
         )
         self.assertEqual(plan["agentJobs"], [])
 
-    def test_hop_limit_blocks(self):
-        plan = plan_dispatch(message=message(depth=4, mentions=["u_b"]), room=ROOM, users=USERS, max_hops=4)
+    def test_hop_limit_is_per_participant(self):
+        plan = plan_dispatch(
+            message=message(mentions=["u_b"], hops={"u_b": 5}), room=ROOM, users=USERS, max_hops=5
+        )
         self.assertEqual(plan["blockedBy"], "max-hops")
         self.assertEqual(plan["agentJobs"], [])
+
+    def test_another_participants_hops_do_not_block(self):
+        plan = plan_dispatch(
+            message=message(mentions=["u_b"], hops={"u_c": 5}), room=ROOM, users=USERS, max_hops=5
+        )
+        self.assertIsNone(plan["blockedBy"])
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_b"])
+
+    def test_tools_have_no_hop_budget(self):
+        plan = plan_dispatch(
+            message=message(mentions=["u_t"], hops={"u_t": 99}), room=ROOM, users=USERS, max_hops=5
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
+        self.assertIsNone(plan["blockedBy"])
+
+    def test_depth_alone_does_not_block_a_human_turn(self):
+        plan = plan_dispatch(
+            message=message(depth=99, mentions=["u_b"]), room=ROOM, users=USERS, max_hops=5
+        )
+        self.assertIsNone(plan["blockedBy"])
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_b"])
 
     def test_seed_messages_never_dispatch(self):
         plan = plan_dispatch(message=message(meta={"seeded": True}, mentions=["u_b"]), room=ROOM, users=USERS)

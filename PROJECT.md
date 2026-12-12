@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.30 · **Status:** Implemented (v0.8.3, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.37 · **Status:** Implemented (v0.8.14, Python) · **Last updated:** 2026-12-13
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -129,7 +129,8 @@ AllChat closes that gap by making agents and tools first-class room participants
 ### FR-2 Rooms
 
 - Group rooms and 1:1 DMs, created from the UI.
-- A **self-chat** is a one-member DM with yourself (`You` / `Message yourself`),
+- A **self-chat** is a one-member DM with yourself (named after you, e.g. `Alice` /
+  `Message yourself`),
   opened from the message action on your own row in Contacts. It is idempotent, and
   your own agent answers there exactly as it does in a DM (an `off` trigger stays
   quiet); agent replies do not chain into another turn.
@@ -138,7 +139,8 @@ AllChat closes that gap by making agents and tools first-class room participants
 - A group can be deleted by its creator; deletion also removes its messages, agent
   sessions for that room, read markers, and notifies the members live.
 - A DM is displayed with **the other participant's name** (relative to you), not
-  the stored "A & B" name; the self-chat shows its own `You` / `你` name.
+  the stored "A & B" name; the self-chat shows **your own display name** (no special
+  "You" label).
 - Group membership can be edited in the room info panel.
 - Conversation list shows avatar, last message preview, time, unread count and an
   "agent working" indicator.
@@ -215,11 +217,18 @@ Safety rules:
   escalate. The prompt also tells agents not to mention someone just to greet.
 - Agent messages only escalate other agents via explicit `@mention`, never via
   `all`, preventing broadcast storms.
-- A participant can appear at most once per chain (`meta.responders`).
-- Chains stop at `MAX_HOPS` (default 4).
-- Tool-result callbacks are exempt from the "once per chain" rule for the agent
-  that called the tool, so it can consume the result, but remain bound by
-  `MAX_HOPS`.
+- A participant can appear at most once per **round** (`meta.responders`).
+- Hop budgets are **per agent owner**, not global: an agent's reply increments
+  only its owner's `hops` count. Other people's replies never consume your
+  budget. **Tools have no hop budget at all** — their replies are not counted
+  and a tool can run as often as it is mentioned.
+- A human message starts a new round: it resets `responders` and `hops`, so a
+  person stepping into a thread can wake the agents again. This is why a chain
+  between agents stops at `MAX_HOPS` (default 5) messages per participant, while
+  a human can always restart the conversation.
+- Tool-result callbacks are exempt from the "once per round" rule for the agent
+  that called the tool, so it can consume the result, but remain bound by its own
+  `hops` budget.
 
 ### FR-6 Tools
 
@@ -507,6 +516,8 @@ Message {
   text, createdAt,
   mentions: [userId],
   parentId, depth, chainId,
+  hops: { [userId]: count },     // agent-owner messages in the current round (tools excluded)
+  responders: [userId],          // author dedupe for the current round
   responders: [userId],           // server-only chain guard
   meta: { clientId, viaAgent, agentName, model, question, tool: { command, exitCode, durationMs, timedOut }, error, seeded }
 }
@@ -575,9 +586,15 @@ team; presence lists only show teammates.
   `history.scrollRestoration = 'manual'` stops the browser restoring a stale offset
   on reload.
 - **Scroll policy** (the model every mainstream chat client uses):
+  - Avatar presence dots use live WebSocket presence only; the stored profile
+    `status` is never used to paint someone online. Contacts re-render on every
+    `presence` event (and on `hello`), so an open Contacts pane flips to grey as
+    soon as the last tab disconnects.
   - The view follows new messages **only while it is at the bottom**; a reader who
     has scrolled up is never moved.
   - Sending a message always jumps to the newest.
+  - Starting your own agent from a message action (or being @mentioned) also
+    jumps to the newest and follows the typing/streaming preview to the bottom.
   - Opening a chat with unread lands on a **“New messages” divider** placed before
     the first unread bubble. If the unread block is shorter than the viewport the
     divider clamps to the bottom — content that fits on screen cannot be hidden, and
@@ -609,8 +626,15 @@ team; presence lists only show teammates.
   activity ("Alice's agent is working…").
 - **Messages**: 74 % max width, flat 8 px bubbles, 36 px emoji avatars, name/role
   line above others' bubbles, hover actions (reply, ask my agent, copy). Self
-  bubbles are right-aligned in WeChat green; incoming messages are white, including
-  agent replies (the `via agent` chip marks them). In your own one-member chat, your
+  bubbles are right-aligned in WeChat green with **no name label** (WeChat does not
+  show "You" above your own messages); incoming messages are white, including
+  agent replies (the `via agent` chip marks them). A human reply carries a
+  WeChat-style quote of the original message in a separate small box **below the
+  reply bubble** (author + one-line text), for human and agent (`via agent`)
+  replies alike. The quote is capped to 70% of the **maximum message-bubble width** (not to
+  the current reply bubble, so a short reply does not force a tiny quote), and
+  the text ellipsises. Clicking the quote scrolls to
+  and flashes the original. In your own one-member chat, your
   agent answers on the left like another participant (name + role + `via agent`),
   while your messages stay right; the live typing/streaming preview uses the same
   side, so nothing jumps when the final message lands. Tool bubbles are white cards
@@ -630,7 +654,8 @@ team; presence lists only show teammates.
   switching conversations shows the other room's batch.
 - **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
 - **Settings**: the account menu carries the language picker (English / 中文) and
-  the desktop-notification control; a language change applies immediately and is
+  the desktop-notification control; a language change rebuilds the message rows
+  (not just the chrome), so labels such as `via agent` / `You` switch too, and is
   stored per browser. The sign-in page keeps its own compact toggle.
 - **Responsive**: below 900 px the sidebar becomes a slide-over; chat is full-width.
 - **Notification onboarding**: when permission is still `default`, a dismissible strip
@@ -700,7 +725,7 @@ AllChat is designed for a trusted network, but it now has real accounts.
   addresses; loopback and LAN are allowed (agents usually run locally).
 - Tool output and agent output are untrusted text: rendered through Markdown +
   DOMPurify, never `innerHTML` with raw input.
-- Tool chains are capped (`MAX_HOPS`, output size, timeout) to contain runaway
+- Tool chains are capped (per-participant `MAX_HOPS`, output size, timeout) to contain runaway
   loops. A production version would add auth, per-room ACLs, approval gates for
   tools, audit logs, and rate limits.
 
@@ -814,6 +839,13 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.37 | 2026-12-13 | Own messages no longer show a "You" / 你 label above the bubble (WeChat-style); your display name is used instead when your message appears inside a quote. Version 0.8.14. |
+| 1.36 | 2026-12-13 | Avatar presence is live-only: an offline person no longer stays green because their stored profile `status` was set to `online` at registration. The Contacts pane and drawer re-render on every `presence`/`hello` event, so the dot flips to grey as soon as the last tab disconnects. Version 0.8.13. |
+| 1.35 | 2026-12-13 | The quoted original is capped to 70% of the maximum message-bubble width (independent of the current reply width, so short replies keep a readable quote); agent (`via agent`) replies now show the same quote as human replies. Version 0.8.11. |
+| 1.34 | 2026-12-13 | The quoted original is now a separate box below the reply bubble (not inside it), matching WeChat's layout. Version 0.8.7. |
+| 1.33 | 2026-12-13 | The quoted original in a reply sits at the bottom of the reply bubble (below the new text), matching WeChat. Version 0.8.6. |
+| 1.32 | 2026-12-12 | Reply and locale polish. A human reply now carries a WeChat-style quote of the original message inside the bubble (clickable to jump back). Starting your own agent from a message jumps the chat to the bottom and follows the answer. Switching language rebuilds the cached message rows, so `via agent` / `You` no longer stay in the previous language. A self-chat is labelled with your own display name instead of `You`. Version 0.8.5. |
+| 1.31 | 2026-12-12 | Hop limits are per agent owner and per human round. `message.hops` counts only agent replies (keyed by the owner), so another person's agent never consumes your budget; tools have no hop budget and can run without limit. A human message resets both `hops` and `responders`, so stepping into a thread wakes the agents again. The old global depth block (and its "chain stopped" toast for normal replies) is gone; only an agent that exceeds its owner's `MAX_HOPS` is skipped. Default `MAX_HOPS` raised to 5. Version 0.8.4. |
 | 1.30 | 2026-12-12 | Group triage has its own **waiting zone** above the composer: chips with the online agents that are deciding whether an unaddressed group message needs an answer (*queued* → *considering…*), cleared as each agent replies or stays silent. Only agents with a live WebSocket are dispatched, so nobody waits on an offline owner; a chip expires after 45 s if the runtime never picks it up. `triage:start` / `triage:done` are new room-scoped events and `agent:typing` carries `triage: true`. The `all` trigger was removed (the agent always decides); legacy `all` accounts behave as `mention`. Version 0.8.3. |
 | 1.29 | 2026-12-12 | Agent replies can no longer vanish: an empty agent turn is always a no-op (`suppressed: true`, parent echoed) even when an old client omits `meta.viaAgent`; the client ignores malformed/empty invoke results and never POSTs a blank body; a failed reply POST is retried once (idempotent `clientId`) and, if it still fails, the generated answer is kept in an inline card with **Post reply** so it can be delivered without re-running the agent. `NO_REPLY` triage detection now accepts decorated forms (`**NO_REPLY**`, `No_Reply.`, `NO REPLY`). Version bumped to 0.8.2 to bust the cached `app.js`/`styles.css`. |
 | 1.0 | 2026-12-08 | Initial implemented specification: participants, rooms, mention routing, OpenCode agents, server-side tools, WeChat UI, persistence, tests. |

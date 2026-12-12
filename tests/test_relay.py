@@ -220,6 +220,49 @@ class RelayTest(unittest.TestCase):
         status, _, _ = self.api.post(f"/api/rooms/{dm_id}/messages", json={"text": "   "})
         self.assertEqual(status, 400)
 
+    def test_hop_counts_are_per_author_and_a_human_resets_the_round(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [self.api.user["id"], self.other.user["id"]]},
+        )
+        self.assertIn(status, (200, 201))
+        dm_id = body["room"]["id"]
+        status, first, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages", json={"text": "round start"}
+        )
+        self.assertEqual(status, 201)
+        first_message = first["message"]
+        self.assertEqual(first_message["hops"], {})
+
+        # Each agent's reply counts only for its own author.
+        status, a1, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages",
+            json={"text": "alice agent", "parentId": first_message["id"], "meta": {"viaAgent": True}},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(a1["message"]["hops"], {self.api.user["id"]: 1})
+        self.assertEqual(a1["message"]["responders"], [self.api.user["id"]])
+
+        status, a2, _ = self.other.post(
+            f"/api/rooms/{dm_id}/messages",
+            json={"text": "bob agent", "parentId": a1["message"]["id"], "meta": {"viaAgent": True}},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(
+            a2["message"]["hops"],
+            {self.api.user["id"]: 1, self.other.user["id"]: 1},
+        )
+
+        # A human stepping in starts a new round: no inherited budgets or
+        # responder dedupe from the agent turns above.
+        status, human, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages",
+            json={"text": "human again", "parentId": a2["message"]["id"]},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(human["message"]["hops"], {})
+        self.assertEqual(human["message"]["responders"], [])
+
     def test_dm_cannot_be_deleted(self):
         status, body, _ = self.api.post(
             "/api/rooms",
@@ -577,6 +620,8 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(message["text"], "echo:hello")
         self.assertEqual(message["meta"]["tool"]["exitCode"], 0)
         self.assertEqual(message["depth"], 1)
+        # Tools are unlimited and never consume a hop budget.
+        self.assertEqual(message["hops"], {})
 
     # -- websocket ------------------------------------------------------
     def test_websocket_requires_a_session(self):

@@ -980,6 +980,14 @@ async function main() {
       zhSnapshot.composer === '输入消息…' && zhSnapshot.contacts === '联系人',
       `language switch translates the chrome (${JSON.stringify(zhSnapshot)})`,
     );
+    const zhRows = await page.evaluate(() => ({
+      agent: document.querySelector('.msg-row.dev .badge.agent')?.textContent || '',
+      selfWho: Boolean(document.querySelector('.msg-row.self .msg-meta .who')),
+    }));
+    check(
+      zhRows.agent === '由智能体回复' && !zhRows.selfWho,
+      `language switch also rebuilds message rows, with no "You" label (${JSON.stringify(zhRows)})`,
+    );
 
     const zhShot = path.join(ARTIFACTS, 'allchat-ui-zh.png');
     await page.screenshot({ path: zhShot });
@@ -999,6 +1007,14 @@ async function main() {
     check(
       enSnapshot.lang === 'en' && enSnapshot.composer === 'Message…' && enSnapshot.contacts === 'Contacts',
       'language switch returns to English',
+    );
+    const enRows = await page.evaluate(() => ({
+      agent: document.querySelector('.msg-row.dev .badge.agent')?.textContent || '',
+      selfWho: Boolean(document.querySelector('.msg-row.self .msg-meta .who')),
+    }));
+    check(
+      enRows.agent === 'via agent' && !enRows.selfWho,
+      `message rows return to English, with no "You" label (${JSON.stringify(enRows)})`,
     );
 
     await sleep(400);
