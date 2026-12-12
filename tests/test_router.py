@@ -5,16 +5,27 @@ from __future__ import annotations
 import unittest
 
 from server.router import extract_mentions, is_agent_eligible, is_addressed, plan_dispatch, strip_mentions
+from server.opencode import build_agent_prompt
 
 
-def human(user_id: str, handle: str, *, trigger: str = "mention", enabled: bool = True) -> dict:
+def human(
+    user_id: str,
+    handle: str,
+    *,
+    trigger: str = "mention",
+    enabled: bool = True,
+    url: str | None = None,
+) -> dict:
+    agent = {"enabled": enabled, "trigger": trigger}
+    if url:
+        agent["url"] = url
     return {
         "id": user_id,
         "handle": handle,
         "displayName": handle.title(),
         "kind": "human",
         "role": "Engineer",
-        "agent": {"enabled": enabled, "trigger": trigger},
+        "agent": agent,
     }
 
 
@@ -124,9 +135,80 @@ class DispatchPlanTest(unittest.TestCase):
         self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_b"])
         self.assertEqual(plan["agentJobs"][0]["reason"], "dm")
 
+    def test_group_without_mention_is_triaged_by_agents_with_url(self):
+        users = [
+            human("u_a", "alice", url="http://127.0.0.1:9"),
+            human("u_b", "bob", url="http://127.0.0.1:9"),
+            human("u_c", "carol", trigger="all", url="http://127.0.0.1:9"),
+            tool("u_t", "redis"),
+        ]
+        room = {"id": "r_triage", "type": "group", "name": "dev", "memberIds": [u["id"] for u in users]}
+        plan = plan_dispatch(
+            message=message(roomId="r_triage", authorId="u_a"),
+            room=room,
+            users=users,
+        )
+        reasons = {job["user"]["id"]: job["reason"] for job in plan["agentJobs"]}
+        self.assertEqual(reasons, {"u_b": "triage", "u_c": "trigger-all"})
+
+    def test_group_triage_needs_a_url_and_skips_agent_messages(self):
+        no_url = [human("u_a", "alice"), human("u_b", "bob")]
+        room = {"id": "r_triage", "type": "group", "name": "dev", "memberIds": ["u_a", "u_b"]}
+        plan = plan_dispatch(
+            message=message(roomId="r_triage", authorId="u_a"), room=room, users=no_url
+        )
+        self.assertEqual(plan["agentJobs"], [])
+
+        with_url = [
+            human("u_a", "alice", url="http://127.0.0.1:9"),
+            human("u_b", "bob", url="http://127.0.0.1:9"),
+        ]
+        agent_message = plan_dispatch(
+            message=message(roomId="r_triage", authorId="u_a", kind="agent"),
+            room=room,
+            users=with_url,
+        )
+        self.assertEqual(agent_message["agentJobs"], [])
+
+    def test_explicit_mention_beats_triage(self):
+        users = [
+            human("u_a", "alice", url="http://127.0.0.1:9"),
+            human("u_b", "bob", url="http://127.0.0.1:9"),
+        ]
+        room = {"id": "r_triage", "type": "group", "name": "dev", "memberIds": ["u_a", "u_b"]}
+        plan = plan_dispatch(
+            message=message(roomId="r_triage", authorId="u_a", text="@bob hi", mentions=["u_b"]),
+            room=room,
+            users=users,
+        )
+        self.assertEqual([job["reason"] for job in plan["agentJobs"]], ["mention"])
+
     def test_agent_messages_do_not_storm(self):
         plan = plan_dispatch(message=message(kind="agent", authorId="u_b"), room=ROOM, users=USERS)
         self.assertEqual(plan["agentJobs"], [])
+
+    def test_agent_reply_does_not_wake_its_parent_author(self):
+        parent = message(authorId="u_b")
+        reply = message(
+            kind="agent",
+            authorId="u_c",
+            parentId="m1",
+            text="@bob thanks",
+            mentions=["u_b"],
+        )
+        plan = plan_dispatch(message=reply, room=ROOM, users=USERS, parent=parent)
+        self.assertEqual(plan["agentJobs"], [])
+
+        # A third-party mention from an agent can still escalate that agent.
+        third_party = message(
+            kind="agent",
+            authorId="u_c",
+            parentId="m1",
+            text="@alice can you check?",
+            mentions=["u_a"],
+        )
+        plan = plan_dispatch(message=third_party, room=ROOM, users=USERS, parent=parent)
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_a"])
 
     def test_tool_result_calls_back_only_its_agent(self):
         parent = message(kind="agent", authorId="u_b")
@@ -156,6 +238,22 @@ class DispatchPlanTest(unittest.TestCase):
         plan = plan_dispatch(message=message(meta={"seeded": True}, mentions=["u_b"]), room=ROOM, users=USERS)
         self.assertEqual(plan["agentJobs"], [])
         self.assertEqual(plan["toolJobs"], [])
+
+
+class TriagePromptTest(unittest.TestCase):
+    def test_triage_prompt_explains_no_reply(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        room = {"id": "r_triage", "type": "group", "name": "dev", "memberIds": ["u_a", "u_b"]}
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, human("u_b", "bob")],
+            transcript_messages=[],
+            message=message(roomId="r_triage", authorId="u_b", text="hello everyone"),
+            reason="triage",
+        )
+        self.assertIn("NO_REPLY", prompt)
+        self.assertIn("no one was @mentioned", prompt)
 
 
 class EligibilityTest(unittest.TestCase):

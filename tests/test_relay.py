@@ -155,6 +155,66 @@ class RelayTest(unittest.TestCase):
         finally:
             teammate.close()
 
+    def test_group_creator_can_delete_it(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "type": "group",
+                "name": f"deletable-{time.time_ns()}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201)
+        room_id = body["room"]["id"]
+        self.api.post(f"/api/rooms/{room_id}/messages", json={"text": "gone soon"})
+
+        # A member who did not create it cannot delete it.
+        status, _, _ = self.other.delete(f"/api/rooms/{room_id}")
+        self.assertEqual(status, 403)
+
+        status, _, _ = self.api.delete(f"/api/rooms/{room_id}")
+        self.assertEqual(status, 200)
+        _, rooms, _ = self.api.get("/api/rooms")
+        self.assertNotIn(room_id, {room["id"] for room in rooms["rooms"]})
+        _, other_rooms, _ = self.other.get("/api/rooms")
+        self.assertNotIn(room_id, {room["id"] for room in other_rooms["rooms"]})
+        self.assertEqual(self.other.get(f"/api/rooms/{room_id}/messages")[0], 404)
+
+    def test_empty_agent_reply_is_tolerated(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [self.api.user["id"], self.other.user["id"]]},
+        )
+        self.assertIn(status, (200, 201))
+        dm_id = body["room"]["id"]
+        status, parent_body, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages", json={"text": "parent message"}
+        )
+        self.assertEqual(status, 201)
+        parent = parent_body["message"]
+        before = len(self.api.get(f"/api/rooms/{dm_id}/messages?limit=300")[1]["messages"])
+
+        # Older clients could send an empty agent reply; the relay must not store a
+        # blank message or return the scary "Message text is required" error.
+        status, body, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages",
+            json={"text": "   ", "parentId": parent["id"], "meta": {"viaAgent": True}},
+        )
+        self.assertEqual(status, 201)
+        self.assertTrue(body.get("suppressed"))
+        self.assertEqual(body["message"]["id"], parent["id"])
+        after = len(self.api.get(f"/api/rooms/{dm_id}/messages?limit=300")[1]["messages"])
+        self.assertEqual(before, after)
+
+    def test_dm_cannot_be_deleted(self):
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [self.api.user["id"], self.other.user["id"]]},
+        )
+        self.assertIn(status, (200, 201))
+        status, _, _ = self.api.delete(f"/api/rooms/{body['room']['id']}")
+        self.assertEqual(status, 400)
+
     def test_self_chat_is_a_single_member_dm(self):
         status, body, _ = self.api.post(
             "/api/rooms",

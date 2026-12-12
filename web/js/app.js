@@ -292,6 +292,9 @@ async function boot() {
       onResult: (payload) => void postAgentResult(payload),
       onError: (error, job) => {
         if (job) clearAgentPreview(job.userId, job.roomId);
+        // Group triage is speculative: a failure (offline URL, timeout) must not
+        // leave an inline failure card in the room.
+        if (job?.reason === 'triage') return;
         if (job?.roomId && job.userId === state.meId) {
           recordAgentFailure(job.roomId, job.messageId, error);
         } else {
@@ -622,12 +625,16 @@ function handleSocketEvent(event) {
       if (!room || !(room.memberIds || []).includes(state.meId)) break;
       state.rooms.set(room.id, room);
       renderRoomList();
+      renderContacts();
       if (room.id === state.activeRoomId) {
         renderHeader();
         renderDrawer();
       }
       break;
     }
+    case 'room:removed':
+      removeRoomLocally(event.roomId);
+      break;
     case 'user':
       state.users.set(event.user.id, event.user);
       if (event.user.id === state.meId) {
@@ -794,6 +801,20 @@ function announce(message) {
 async function postAgentResult({ job, result }) {
   const user = getUser(job.userId);
   if (!user || !getRoom(job.roomId)) return;
+
+  // Triage can decide the message needs no answer; an empty result is also
+  // nothing to post (the relay rejects an empty message body).
+  if (result.suppressed || !(result.text || '').trim()) {
+    clearAgentPreview(job.userId, job.roomId);
+    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
+    if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
+      dom.composer.value = job.question;
+      autoGrowComposer();
+      renderComposer();
+    }
+    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
+    return;
+  }
 
   // Only the POST belongs in this try/catch: a rendering slip afterwards must
   // never be reported as "could not post the reply" when it really was posted.
@@ -996,6 +1017,9 @@ function renderContacts() {
   const all = [...state.users.values()];
   const humans = all.filter((u) => u.kind === 'human');
   const tools = all.filter((u) => u.kind === 'tool');
+  const groups = [...state.rooms.values()]
+    .filter((room) => room.type === 'group')
+    .sort((a, b) => roomDisplayName(a).localeCompare(roomDisplayName(b)));
 
   const children = [];
   const section = (label, users) => {
@@ -1005,6 +1029,12 @@ function renderContacts() {
   };
   section('People', humans);
   section('Tools', tools);
+  if (groups.length) {
+    children.push(
+      el('div', { class: 'contact-section-title', text: `${t('sidebar.groups')} · ${groups.length}` }),
+    );
+    for (const room of groups) children.push(groupRow(room));
+  }
 
   if (!children.length) {
     children.push(
@@ -1125,6 +1155,108 @@ function openContextMenu(x, y, items) {
     }
   };
   document.addEventListener('keydown', contextMenuKeyHandler, true);
+}
+
+function groupRow(room) {
+  const members = roomMembers(room);
+  const row = el(
+    'div',
+    {
+      class: 'contact-item',
+      role: 'button',
+      tabindex: '0',
+      title: `${roomDisplayName(room)} · ${members.length} ${t('common.members')}`,
+      onclick: () => {
+        if (window.innerWidth <= 900) closeSidebar();
+        void openRoom(room.id);
+      },
+      oncontextmenu: (event) => {
+        event.preventDefault();
+        openContextMenu(event.clientX, event.clientY, groupMenuItems(room));
+      },
+      onkeydown: (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          row.click();
+        } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault();
+          const rect = row.getBoundingClientRect();
+          openContextMenu(rect.left + 24, rect.top + 20, groupMenuItems(room));
+        }
+      },
+    },
+    [
+      roomAvatar(room, 36),
+      el('div', { class: 'contact-main' }, [
+        el('div', { class: 'contact-name' }, [
+          el('span', { text: roomDisplayName(room) }),
+          el('span', { class: 'badge', text: t('common.group') }),
+        ]),
+        el('div', {
+          class: 'contact-sub',
+          text: `${members.length} ${t('common.members')} · ${room.topic || t('common.groupChat')}`,
+        }),
+      ]),
+    ],
+  );
+  return row;
+}
+
+function groupMenuItems(room) {
+  const items = [
+    {
+      label: t('common.open'),
+      onSelect: () => {
+        if (window.innerWidth <= 900) closeSidebar();
+        void openRoom(room.id);
+      },
+    },
+  ];
+  if (room.createdBy === state.meId) {
+    items.push({ separator: true }, { label: t('room.delete'), onSelect: () => void deleteGroup(room) });
+  }
+  return items;
+}
+
+async function deleteGroup(room) {
+  const ok = await confirmDialog(t('room.deleteConfirm', { name: roomDisplayName(room) }), {
+    title: t('room.delete'),
+    confirmLabel: t('room.delete'),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}`, { method: 'DELETE' });
+    removeRoomLocally(room.id);
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+function removeRoomLocally(roomId) {
+  if (!state.rooms.has(roomId)) return;
+  const wasActive = state.activeRoomId === roomId;
+  state.rooms.delete(roomId);
+  state.messages.delete(roomId);
+  state.unread.delete(roomId);
+  state.unreadAgent.delete(roomId);
+  state.typing.delete(roomId);
+  state.agentFailure.delete(roomId);
+  readMarkers.delete(roomId);
+  for (const key of [...state.pendingAsk.keys()]) {
+    if (key.startsWith(`${roomId}:`)) state.pendingAsk.delete(key);
+  }
+  for (const [key, delta] of [...state.deltas]) {
+    if (delta.roomId === roomId) state.deltas.delete(key);
+  }
+  if (state.drawerRoomId === roomId) closeDrawer();
+  if (wasActive) {
+    state.activeRoomId = sortedRooms()[0]?.id || null;
+    if (state.activeRoomId) void openRoom(state.activeRoomId, { load: true, forceScroll: true });
+    else renderAll();
+  } else {
+    renderAll();
+  }
 }
 
 function renderHeader() {
@@ -1308,6 +1440,14 @@ function renderDrawer() {
             style: { marginTop: '16px' },
             text: t('room.addMembers'),
             onclick: () => openAddMembers(room.id),
+          })
+        : null,
+      room.type === 'group' && room.createdBy === state.meId
+        ? el('button', {
+            class: 'btn danger',
+            style: { marginTop: '8px' },
+            text: t('room.delete'),
+            onclick: () => void deleteGroup(room),
           })
         : null,
     ]),

@@ -256,8 +256,8 @@ export function confirmDialog(message, { title = 'Are you sure?', confirmLabel =
         type: 'button',
         text: 'Cancel',
         onclick: () => {
-          modal.close();
           resolve(false);
+          modal.close();
         },
       }),
       el('button', {
@@ -265,8 +265,9 @@ export function confirmDialog(message, { title = 'Are you sure?', confirmLabel =
         type: 'button',
         text: confirmLabel,
         onclick: () => {
-          modal.close();
+          // Resolve before closing: close() also fires onClose, which resolves false.
           resolve(true);
+          modal.close();
         },
       }),
     ]);

@@ -445,6 +445,7 @@ def create_app(
         room_id: str,
         message_id: str | None = None,
         question_text: str | None = None,
+        reason: str | None = None,
     ) -> dict:
         user = store.user_by_id(user_id)
         if not user or user.get("kind") != "human":
@@ -488,6 +489,9 @@ def create_app(
         directory = agent.get("directory") or str(project_root)
         session_id = (agent.get("sessions") or {}).get(room_id)
         retried = False
+        prompt_reason = (
+            "tool-result" if message.get("kind") == "tool" else reason or "mention"
+        )
 
         async def delta(payload: dict) -> None:
             await hub.broadcast(
@@ -533,12 +537,17 @@ def create_app(
                 users=store.users,
                 transcript_messages=transcript,
                 message=message,
-                reason="tool-result" if message.get("kind") == "tool" else "mention",
+                reason=prompt_reason,
                 original_request=original_request,
             )
             since = now_ms()
 
             async def on_delta(text: str) -> None:
+                # Triage is speculative: don't stream a draft that may turn into
+                # NO_REPLY. The typing row stays on "thinking" and only the final
+                # decision is posted (if it is a real answer).
+                if prompt_reason == "triage":
+                    return
                 await delta({"roomId": room_id, "userId": user_id, "messageId": message_id, "text": text})
 
             # Real streaming: token chunks arrive on OpenCode's event bus. The
@@ -581,10 +590,18 @@ def create_app(
             elif (reply.get("message") or {}).get("model"):
                 reply_model = reply["message"]["model"]
                 model_info = {"providerID": reply_model.get("providerID"), "modelID": reply_model.get("id")}
+            reply_text = reply.get("text") or ""
+            normalized = "".join(
+                char for char in reply_text.upper() if char.isalpha() or char == "_"
+            )
+            suppressed = (not reply_text.strip()) or (
+                prompt_reason == "triage" and normalized == "NO_REPLY"
+            )
             return {
                 "ok": True,
-                "text": reply["text"],
-                "partial": reply["partial"],
+                "text": "" if suppressed else reply_text,
+                "suppressed": suppressed,
+                "partial": reply["partial"] and not suppressed,
                 "sessionId": session_id,
                 "model": model_info,
                 "durationMs": now_ms() - started_at,
@@ -1043,6 +1060,27 @@ def create_app(
         )
         return {"room": _room_payload(store, room)}
 
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room(room_id: str, request: Request) -> dict:
+        store = store_of(request)
+        user = actor(request)
+        room = _room_for_member(store, room_id, user)
+        if room.get("type") != "group":
+            raise ApiError("Only group conversations can be deleted.", 400)
+        if room.get("createdBy") != user["id"]:
+            raise ApiError("Only the creator can delete this group.", 403)
+        audience = list(room.get("memberIds") or [])
+        for member in store.users:
+            sessions = (member.get("agent") or {}).get("sessions")
+            if isinstance(sessions, dict):
+                sessions.pop(room_id, None)
+            reads = member.get("reads")
+            if isinstance(reads, dict):
+                reads.pop(room_id, None)
+        store.remove_room(room_id)
+        await hub.broadcast({"type": "room:removed", "roomId": room_id}, user_ids=audience)
+        return {"ok": True, "roomId": room_id}
+
     @app.get("/api/rooms/{room_id}/messages")
     async def list_messages(room_id: str, request: Request) -> dict:
         store = store_of(request)
@@ -1090,8 +1128,6 @@ def create_app(
             raise ApiError("Only people can post messages.", 403)
 
         text = as_string(body.get("text"), MAX_TEXT).strip()
-        if not text:
-            raise ApiError("Message text is required.")
 
         client_id = as_string(body.get("clientId"), 80)
         if client_id:
@@ -1114,6 +1150,15 @@ def create_app(
 
         meta_in = body.get("meta") or {}
         via_agent = bool(meta_in.get("viaAgent"))
+        if not text:
+            # Compatibility: older clients could POST an empty agent result. Do
+            # not store a blank message; echo the parent so the client stays quiet
+            # instead of showing "Message text is required".
+            if via_agent:
+                fallback = parent or store.last_message(room_id)
+                if fallback:
+                    return {"message": fallback, "suppressed": True}
+            raise ApiError("Message text is required.")
         meta: dict[str, Any] = {}
         if client_id:
             meta["clientId"] = client_id
@@ -1171,7 +1216,10 @@ def create_app(
             manual_claims[manual_key] = now_ms()
 
         try:
-            result = await invoke_agent_for_user(store, user_id=user_id, room_id=room_id, message_id=message_id)
+            reason = job.get("reason") if job else "manual"
+            result = await invoke_agent_for_user(
+                store, user_id=user_id, room_id=room_id, message_id=message_id, reason=reason
+            )
             if job:
                 job["done"] = True
             return result
@@ -1191,7 +1239,7 @@ def create_app(
         if not store.room_by_id(room_id):
             raise ApiError("Unknown room.", 404)
         return await invoke_agent_for_user(
-            store, user_id=user_id, room_id=room_id, question_text=text
+            store, user_id=user_id, room_id=room_id, question_text=text, reason="question"
         )
 
     @app.get("/api/opencode/capabilities")

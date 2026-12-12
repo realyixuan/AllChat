@@ -122,6 +122,15 @@ def plan_dispatch(
 
         if is_tool_result and not is_tool_callback:
             continue
+        # An agent's reply must never wake the agent of the message it answers,
+        # even when it @mentions that person (that is how ping-pong starts).
+        if (
+            is_agent_message
+            and parent
+            and member_id == parent.get("authorId")
+            and not is_tool_callback
+        ):
+            continue
         if is_agent_message and member_id not in explicit and not is_tool_callback:
             continue
         if member_id in responders and not is_tool_callback:
@@ -137,9 +146,20 @@ def plan_dispatch(
         elif (
             not explicit
             and message.get("kind") == "human"
+            and room.get("type") == "group"
             and (member.get("agent") or {}).get("trigger") == "all"
         ):
             reason = "trigger-all"
+        elif (
+            not explicit
+            and message.get("kind") == "human"
+            and room.get("type") == "group"
+            and (member.get("agent") or {}).get("url")
+        ):
+            # No one was addressed: let every reachable agent read the message and
+            # decide whether it has anything useful to add (the agent may answer
+            # NO_REPLY, which is dropped).
+            reason = "triage"
 
         if reason:
             plan["agentJobs"].append({"user": member, "reason": reason})

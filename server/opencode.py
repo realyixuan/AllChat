@@ -462,6 +462,23 @@ def build_agent_prompt(
             "4. Reply with the final answer only — no name prefix, no \"Agent:\" prefix. Markdown is welcome."
         )
 
+    if reason == "triage":
+        return (
+            f"{header}\n\n"
+            f"Group message (no one was @mentioned):\n{author_label}: {message.get('text')}\n\n"
+            "No specific participant was addressed. Decide whether this message needs a "
+            "reply from you on the owner's behalf.\n"
+            "If it does, answer normally. If it does not concern you or your owner, reply "
+            "with exactly NO_REPLY and nothing else.\n\n"
+            "Rules:\n"
+            f"1. Reply with the answer only. Do not prefix it with your name or \"@{owner['handle']}:\".\n"
+            "2. If you need live data or an action, put the tool call on its own line, for example: @redis GET deploy:version\n"
+            "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
+            "4. Mention a teammate with @handle only when they must act; otherwise answer the room. Do not @mention the person you are replying to just to greet or acknowledge them.\n"
+            "5. Use NO_REPLY only when you genuinely have nothing useful to add.\n"
+            "6. Keep it under ~150 words unless the question needs more detail. Use Markdown when useful."
+        )
+
     return (
         f"{header}\n\n"
         f"New message:\n{author_label}: {message.get('text')}\n\n"
@@ -470,6 +487,6 @@ def build_agent_prompt(
         f"1. Reply with the answer only. Do not prefix it with your name, \"@{owner['handle']}:\", or \"Agent:\".\n"
         "2. If you need live data or an action, put the tool call on its own line, for example: @redis GET deploy:version\n"
         "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
-        "4. Mention a teammate with @handle only when they must act; otherwise answer the room.\n"
+        "4. Mention a teammate with @handle only when they must act; otherwise answer the room. Do not @mention the person you are replying to just to greet or acknowledge them.\n"
         "5. Keep it under ~200 words unless the question needs more detail. Use Markdown tables/code when useful."
     )

@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.25 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.28 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -135,6 +135,8 @@ AllChat closes that gap by making agents and tools first-class room participants
   quiet); agent replies do not chain into another turn.
 - A room has a name, topic, members (humans and tools), creator, timestamps.
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
+- A group can be deleted by its creator; deletion also removes its messages, agent
+  sessions for that room, read markers, and notifies the members live.
 - A DM is displayed with **the other participant's name** (relative to you), not
   the stored "A & B" name; the self-chat shows its own `You` / `你` name.
 - Group membership can be edited in the room info panel.
@@ -178,14 +180,23 @@ Each human's agent has a trigger:
 
 | Trigger   | Reacts to                                                          |
 |-----------|--------------------------------------------------------------------|
-| `mention` | default — only when the owner is `@mentioned` (or it is a DM)       |
+| `mention` | default — when the owner is `@mentioned`, in a DM, or (in a group with no @mention and an OpenCode URL) to **triage** the message and answer only if relevant |
 | `all`     | every human message in a room the owner belongs to                |
 | `off`     | never automatically (you can still ask your agent from a teammate's message menu or with `/agent <question>`) |
+
+Group triage sends the message to every enabled agent with a URL. The prompt asks
+the agent to answer only if it has something useful; otherwise it replies with
+`NO_REPLY`, which the relay drops (no message, no failure card). Triage failures
+are silent. Agents run in their owner's browser, so an offline owner cannot
+triage.
 
 Safety rules:
 
 - Agents never react to their own messages — except in a self-chat, where the
   owner's agent answers the owner by design.
+- An agent's reply never wakes the agent of the message it answers, even if it
+  `@mentions` that person; this stops agent ping-pong. Third-party mentions still
+  escalate. The prompt also tells agents not to mention someone just to greet.
 - Agent messages only escalate other agents via explicit `@mention`, never via
   `all`, preventing broadcast storms.
 - A participant can appear at most once per chain (`meta.responders`).
@@ -244,10 +255,13 @@ Safety rules:
 - Sidebar: a narrow left **rail** carries your avatar (profile), Conversations
   (with the total unread badge), Contacts, and New conversation; Settings sits at the
   bottom. **Clicking a person opens the DM** (your own row opens the self-chat);
-  tools open their editor because they cannot be DM'd. **Right-click offers a single
-  `View profile` item**: your own profile and a tool open their editor, another person
-  opens a read-only card. Only your own human profile is editable; there are no
-  inline action buttons and **no search boxes** in the sidebar.
+  tools open their editor because they cannot be DM'd. **Right-click a person offers a
+  single `View profile` item**: your own profile and a tool open their editor, another
+  person opens a read-only card. Only your own human profile is editable; there are
+  no inline action buttons and **no search boxes** in the sidebar.
+- **Groups in Contacts**: a Groups section lists every group you belong to. Clicking
+  opens it; right-click offers `Open` and, for the creator, `Delete group`. The room
+  drawer also carries a `Delete group` button for the creator.
 - Room info drawer: topic and one combined **Participants** list (humans and tool
   users), roles, agent/tool status, add/remove members.
 - Settings: profile editor (basic + agent), tool editor with test runner, OpenCode
@@ -313,7 +327,7 @@ Server → client WebSocket event:
   "userId": "u_alice",
   "roomId": "r_dev",
   "messageId": "m_…",
-  "reason": "mention" | "trigger-all" | "dm" | "tool-result",
+  "reason": "mention" | "trigger-all" | "dm" | "tool-result" | "triage",
   "depth": 1
 }
 ```
@@ -490,6 +504,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | GET | `/api/rooms` | rooms you belong to + last message |
 | POST | `/api/rooms` | create group/DM, or a one-member self-chat |
 | PATCH | `/api/rooms/:id` | rename, change members |
+| DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | POST | `/api/rooms/:id/messages` | send message (triggers routing) |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
@@ -770,6 +785,9 @@ Node.js is only needed for the optional browser smoke test.
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
 | 1.23 | 2026-12-12 | Avatar tiles are uniformly white in the chat, rail, lists and profile editor. The per-user colour tint was removed (the purple seen in a DM was the other participant's stored colour; the profile showed your own); without a colour picker the stored colour is no longer rendered. |
 | 1.22 | 2026-12-12 | Profile editor: the modal is narrower (520 px) with a single-column form; the avatar emoji tile sits at the very top-left of the modal header; the colour swatches were removed and saving omits `color`, so the relay keeps the existing value. |
+| 1.28 | 2026-12-12 | Agent reply robustness: empty agent outputs are suppressed (no more `Message text is required` toast or vanishing preview), and an agent reply no longer wakes the parent author's agent even when it @mentions them, stopping DM/group ping-pong. The prompt discourages social @mentions. The relay also tolerates an empty agent POST from older clients by echoing the parent (`suppressed: true`) instead of storing a blank message or returning "Message text is required". |
+| 1.27 | 2026-12-12 | Group triage: a group message with no @mention is delivered to every enabled agent that has an OpenCode URL; the agent decides whether to answer and may return `NO_REPLY`, which the relay drops silently. Triage does not stream a partial draft (so a speculative answer never appears then vanishes); only the final answer is posted. The mention trigger now reads "Mentions + group triage"; failures from triage do not leave inline cards. Agents still run in their owner's browser. |
+| 1.26 | 2026-12-12 | Groups are listed in Contacts under a Groups section and can be deleted by their creator from the right-click menu or the room drawer (`DELETE /api/rooms/:id`). Deletion removes the room, its messages, agent sessions and read markers, and broadcasts `room:removed` to the members. Also fixes `confirmDialog`: the confirm button now resolves `true` before closing (previously closing fired `onClose`, so every confirmation resolved `false`). |
 | 1.25 | 2026-12-12 | Room-scoped WebSocket fan-out: a DM message reaches only its two members, a group message reaches every member of that group, and room updates, typing and agent deltas follow the same audience; the client ignores events for rooms it does not belong to. Fixes a DM leaking into another account's tab. |
 | 1.24 | 2026-12-12 | Registration now joins only the shared general room when one exists; other group rooms are invitation-only and no general room is created implicitly. Removed the demo `allchat-dev` / `release-room` groups from this workspace (they were rooms, not users). |
 | 1.21 | 2026-12-12 | Workspace cleanup: removed the remaining demo account (New Bie) and the default `team` room from this workspace. Registration no longer creates an implicit general room. The horizontal three-dot conversation config moved to the right side of the chat header. |
