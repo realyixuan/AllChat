@@ -780,6 +780,115 @@ async function main() {
       await page.setRequestInterception(false);
     }
 
+    // --- an empty/suppressed turn posts nothing and shows no error ------
+    const suppressedIntercept = (request) => {
+      if (request.url().includes('/api/agent/invoke')) {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, text: '', suppressed: true, partial: false, model: null }),
+        });
+      } else {
+        request.continue();
+      }
+    };
+    await page.setRequestInterception(true);
+    page.on('request', suppressedIntercept);
+    try {
+      const rowsBefore = (await page.$$('.msg-row')).length;
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
+        (buttons[buttons.length - 1] || buttons[0])?.click();
+      });
+      await sleep(1500);
+      check(
+        (await page.$$('.msg-row')).length === rowsBefore,
+        'a suppressed agent turn posts no message',
+      );
+      check(
+        (await page.$$('.agent-failure')).length === 0,
+        'a suppressed agent turn leaves no failure card',
+      );
+      check(
+        !(await page.evaluate(() => document.body.innerText.includes('Could not post agent reply'))),
+        'a suppressed agent turn shows no post-failure toast',
+      );
+    } catch (error) {
+      check(false, `empty agent turn is quiet (${error.message})`);
+    } finally {
+      page.off('request', suppressedIntercept);
+      await page.setRequestInterception(false);
+    }
+
+    // --- a failed post keeps the answer and can re-post it --------------
+    const rescueText = 'Reply that must survive a failed post';
+    const failingPostIntercept = (request) => {
+      if (request.url().includes('/api/agent/invoke')) {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, text: rescueText, partial: false, model: null }),
+        });
+        return;
+      }
+      const isAgentPost =
+        request.method() === 'POST' &&
+        /\/api\/rooms\/[^/]+\/messages$/.test(new URL(request.url()).pathname) &&
+        (request.postData() || '').includes('"viaAgent":true');
+      if (isAgentPost) {
+        request.respond({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { status: 500, message: 'relay hiccup' } }),
+        });
+        return;
+      }
+      request.continue();
+    };
+    await page.setRequestInterception(true);
+    page.on('request', failingPostIntercept);
+    try {
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
+        (buttons[buttons.length - 1] || buttons[0])?.click();
+      });
+      await page.waitForSelector('.agent-failure .agent-failure-reply', { timeout: 10_000 });
+      const card = await page.$eval('.agent-failure', (node) => node.innerText);
+      check(card.includes(rescueText), 'a failed post keeps the agent answer on screen');
+      check(
+        await page.evaluate(() => Boolean(document.querySelector('.agent-failure .btn.primary'))),
+        'a failed post offers a re-post action',
+      );
+      check(
+        !(await page.evaluate(
+          (text) => [...document.querySelectorAll('.msg-row')].some((node) => node.innerText.includes(text)),
+          rescueText,
+        )),
+        'the failed reply is not in the room yet',
+      );
+      page.off('request', failingPostIntercept);
+      await page.setRequestInterception(false);
+      await page.evaluate(() => document.querySelector('.agent-failure .btn.primary').click());
+      await page.waitForFunction(
+        (text) => [...document.querySelectorAll('.msg-row')].some((node) => node.innerText.includes(text)),
+        { timeout: 10_000 },
+        rescueText,
+      );
+      check(
+        (await page.$$('.agent-failure')).length === 0,
+        're-posting the saved reply clears the failure card',
+      );
+    } catch (error) {
+      check(false, `a failed agent post keeps the answer (${error.message})`);
+    } finally {
+      page.off('request', failingPostIntercept);
+      await page.setRequestInterception(false);
+      // The two 500s below are the failure this test forces on purpose.
+      for (let index = pageErrors.length - 1; index >= 0; index -= 1) {
+        if (/status of 500/.test(pageErrors[index])) pageErrors.splice(index, 1);
+      }
+    }
+
     // --- /agent asks my agent directly, as one Q/A card ----------------
     await sleep(300);
     const slashQuestion = 'what is the staging status?';

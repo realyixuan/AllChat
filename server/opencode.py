@@ -360,6 +360,20 @@ class OpencodeClient:
         raise OpencodeError("Agent did not reply before the timeout.", status=504)
 
 
+def is_no_reply(text: str) -> bool:
+    """True when a triage answer is the agreed "decided not to answer" marker.
+
+    Models are asked for exactly ``NO_REPLY`` but often decorate it (Markdown
+    emphasis, a trailing full stop, casing). Compare only letters and the
+    underscore so ``**NO_REPLY**`` and ``No_Reply.`` are recognised too, while a
+    real answer that merely contains the word is not.
+    """
+    normalized = "".join(
+        char for char in str(text or "").upper() if char.isalpha() or char == "_"
+    )
+    return normalized in ("NO_REPLY", "NOREPLY")
+
+
 def assistant_text(message: dict | None) -> str:
     if not message or not isinstance(message.get("content"), list):
         return ""

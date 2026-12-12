@@ -206,6 +206,20 @@ class RelayTest(unittest.TestCase):
         after = len(self.api.get(f"/api/rooms/{dm_id}/messages?limit=300")[1]["messages"])
         self.assertEqual(before, after)
 
+        # A reply is never an error even when an old/custom client forgets to
+        # mark it as an agent turn: echo the parent instead of a 400.
+        status, body, _ = self.api.post(
+            f"/api/rooms/{dm_id}/messages",
+            json={"text": "", "parentId": parent["id"]},
+        )
+        self.assertEqual(status, 201)
+        self.assertTrue(body.get("suppressed"))
+        self.assertEqual(body["message"]["id"], parent["id"])
+
+        # A genuinely empty top-level message is still a client bug.
+        status, _, _ = self.api.post(f"/api/rooms/{dm_id}/messages", json={"text": "   "})
+        self.assertEqual(status, 400)
+
     def test_dm_cannot_be_deleted(self):
         status, body, _ = self.api.post(
             "/api/rooms",

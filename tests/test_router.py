@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from server.router import extract_mentions, is_agent_eligible, is_addressed, plan_dispatch, strip_mentions
-from server.opencode import build_agent_prompt
+from server.opencode import build_agent_prompt, is_no_reply
 
 
 def human(
@@ -254,6 +254,16 @@ class TriagePromptTest(unittest.TestCase):
         )
         self.assertIn("NO_REPLY", prompt)
         self.assertIn("no one was @mentioned", prompt)
+
+
+class NoReplyTest(unittest.TestCase):
+    def test_bare_and_decorated_markers(self):
+        for text in ("NO_REPLY", "no_reply", "**NO_REPLY**", "`NO_REPLY`", "NO_REPLY.", "NO REPLY"):
+            self.assertTrue(is_no_reply(text), text)
+
+    def test_real_answers_are_not_no_reply(self):
+        for text in ("", "NO_REPLY is not needed here, here is the answer", "OK", "No"):
+            self.assertFalse(is_no_reply(text), text)
 
 
 class EligibilityTest(unittest.TestCase):

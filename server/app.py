@@ -37,6 +37,7 @@ from server.opencode import (
     OpencodeError,
     build_agent_prompt,
     detect_local_opencode,
+    is_no_reply,
     parse_model_ref,
     summarize_models,
 )
@@ -591,11 +592,8 @@ def create_app(
                 reply_model = reply["message"]["model"]
                 model_info = {"providerID": reply_model.get("providerID"), "modelID": reply_model.get("id")}
             reply_text = reply.get("text") or ""
-            normalized = "".join(
-                char for char in reply_text.upper() if char.isalpha() or char == "_"
-            )
             suppressed = (not reply_text.strip()) or (
-                prompt_reason == "triage" and normalized == "NO_REPLY"
+                prompt_reason == "triage" and is_no_reply(reply_text)
             )
             return {
                 "ok": True,
@@ -1151,13 +1149,14 @@ def create_app(
         meta_in = body.get("meta") or {}
         via_agent = bool(meta_in.get("viaAgent"))
         if not text:
-            # Compatibility: older clients could POST an empty agent result. Do
-            # not store a blank message; echo the parent so the client stays quiet
-            # instead of showing "Message text is required".
-            if via_agent:
-                fallback = parent or store.last_message(room_id)
-                if fallback:
-                    return {"message": fallback, "suppressed": True}
+            # An empty reply is a no-op, never an error. Older clients could POST
+            # an empty agent result (for example a triage turn that decided not to
+            # answer); echoing the parent keeps the tab quiet instead of showing a
+            # scary "Message text is required" toast and dropping the preview.
+            # Only a genuinely empty top-level message is rejected.
+            fallback = parent or (store.last_message(room_id) if via_agent else None)
+            if fallback:
+                return {"message": fallback, "suppressed": True}
             raise ApiError("Message text is required.")
         meta: dict[str, Any] = {}
         if client_id:

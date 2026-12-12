@@ -169,7 +169,10 @@ AllChat closes that gap by making agents and tools first-class room participants
 - One OpenCode session is mapped per **(user, room)** and reused, so the agent
   keeps conversational memory.
 - Agent output is posted with `kind: "agent"` but `authorId` = its owner, rendered
-  with a "via agent" badge.
+  with a "via agent" badge. An empty turn (or triage `NO_REPLY`) is never posted:
+  the relay returns `suppressed: true` and the client stays quiet. A failed reply
+  POST is retried once; if it still fails, the answer is kept in an inline card
+  with **Post reply** (re-posting the same body, not re-running the agent).
 - The runtime can run "my agent only" or "all teammates' agents" (demo mode,
   default) or be turned off. Server-side claims prevent duplicate replies when
   several tabs are open.
@@ -186,9 +189,9 @@ Each human's agent has a trigger:
 
 Group triage sends the message to every enabled agent with a URL. The prompt asks
 the agent to answer only if it has something useful; otherwise it replies with
-`NO_REPLY`, which the relay drops (no message, no failure card). Triage failures
-are silent. Agents run in their owner's browser, so an offline owner cannot
-triage.
+`NO_REPLY`, which the relay drops (no message, no failure card). Decorated forms
+(`**NO_REPLY**`, `No_Reply.`, `NO REPLY`) are recognised too. Triage failures are
+silent. Agents run in their owner's browser, so an offline owner cannot triage.
 
 Safety rules:
 
@@ -345,6 +348,7 @@ Response:
 {
   "ok": true,
   "text": "Deploy version is **v2.4.1** …",
+  "suppressed": false,
   "sessionId": "ses_…",
   "model": { "providerID": "deepseek", "modelID": "deepseek-flash" },
   "durationMs": 4210,
@@ -353,8 +357,12 @@ Response:
 }
 ```
 
-The client then posts the text as the owner's agent message with
-`meta.parentId = messageId`, and the relay routes any mentions inside it.
+`suppressed: true` means the turn produced nothing worth posting (empty output, or
+a triage `NO_REPLY`); `text` is empty and the client must not POST a message. The
+client otherwise posts the text as the owner's agent message with `parentId =
+messageId`, and the relay routes any mentions inside it. If that POST fails after
+one retry, the client keeps the text in an inline failure card with **Post reply**
+(the same body is re-posted; the agent is not run again).
 
 ### 5.4 OpenCode interaction
 
@@ -506,7 +514,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | PATCH | `/api/rooms/:id` | rename, change members |
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
-| POST | `/api/rooms/:id/messages` | send message (triggers routing) |
+| POST | `/api/rooms/:id/messages` | send message (triggers routing); an empty reply returns `suppressed: true`, not an error |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/agent/invoke` | run a user's agent for one message |
 | POST | `/api/agent/ask` | run my agent on an ad-hoc question; no message or dispatch |
@@ -777,6 +785,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.29 | 2026-12-12 | Agent replies can no longer vanish: an empty agent turn is always a no-op (`suppressed: true`, parent echoed) even when an old client omits `meta.viaAgent`; the client ignores malformed/empty invoke results and never POSTs a blank body; a failed reply POST is retried once (idempotent `clientId`) and, if it still fails, the generated answer is kept in an inline card with **Post reply** so it can be delivered without re-running the agent. `NO_REPLY` triage detection now accepts decorated forms (`**NO_REPLY**`, `No_Reply.`, `NO REPLY`). Version bumped to 0.8.2 to bust the cached `app.js`/`styles.css`. |
 | 1.0 | 2026-12-08 | Initial implemented specification: participants, rooms, mention routing, OpenCode agents, server-side tools, WeChat UI, persistence, tests. |
 | 1.1 | 2026-12-09 | Tools surfaced as users everywhere: unified Participants manager (All/People/Tool users) accessible from the sidebar, tool users listed in the identity panel and room info, badges and tool-specific edit/test actions. |
 | 1.2 | 2026-12-09 | Participant browsing moved into a WeChat-style sidebar: Chats/Contacts tabs, Contacts lists people and tool users in the side panel, unread badge on the tab bar, contacts search and add/edit actions. |

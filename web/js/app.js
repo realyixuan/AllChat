@@ -798,55 +798,85 @@ function announce(message) {
   dom.live.textContent = `${author ? author.displayName : t('common.someone')}: ${text}`;
 }
 
+function agentReplyBody(job, user, result) {
+  return {
+    text: result.text,
+    parentId: job.messageId || undefined,
+    clientId: `agent_${job.jobId || newClientId()}`,
+    meta: {
+      viaAgent: true,
+      agentName: `${user.displayName}’s agent`,
+      model: result.model || null,
+      question: job.question || undefined,
+    },
+  };
+}
+
+function postAgentMessage(roomId, body) {
+  return api(`/api/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', body });
+}
+
+/** A network glitch or relay 5xx is worth one silent retry; a 4xx is not. */
+function isTransientPostError(error) {
+  if (!(error instanceof ApiError)) return true;
+  return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;
+}
+
+function restoreAskedQuestion(job) {
+  if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
+    dom.composer.value = job.question;
+    autoGrowComposer();
+    renderComposer();
+  }
+}
+
 async function postAgentResult({ job, result }) {
   const user = getUser(job.userId);
   if (!user || !getRoom(job.roomId)) return;
 
-  // Triage can decide the message needs no answer; an empty result is also
-  // nothing to post (the relay rejects an empty message body).
-  if (result.suppressed || !(result.text || '').trim()) {
+  // Triage can decide the message needs no answer; an empty (or malformed)
+  // result is also nothing to post. Never send a blank body: the relay would
+  // reject it and the streamed preview would vanish without a trace.
+  const text = typeof result?.text === 'string' ? result.text : '';
+  if (result?.suppressed || !text.trim()) {
     clearAgentPreview(job.userId, job.roomId);
     state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
-    if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
-      dom.composer.value = job.question;
-      autoGrowComposer();
-      renderComposer();
-    }
+    restoreAskedQuestion(job);
     if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
     return;
   }
 
-  // Only the POST belongs in this try/catch: a rendering slip afterwards must
-  // never be reported as "could not post the reply" when it really was posted.
-  let data;
-  try {
-    data = await api(`/api/rooms/${encodeURIComponent(job.roomId)}/messages`, {
-      method: 'POST',
-      body: {
-        text: result.text,
-        parentId: job.messageId || undefined,
-        clientId: `agent_${job.jobId || newClientId()}`,
-        meta: {
-          viaAgent: true,
-          agentName: `${user.displayName}’s agent`,
-          model: result.model || null,
-          question: job.question || undefined,
-        },
-      },
-    });
-  } catch (error) {
-    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
-    if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
-      dom.composer.value = job.question;
-      autoGrowComposer();
-      renderComposer();
+  const body = agentReplyBody(job, user, result);
+  let data = null;
+  let failure = null;
+  // The clientId makes the retry idempotent: if the first POST landed but its
+  // response was lost, the relay returns the stored message instead of a copy.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      data = await postAgentMessage(job.roomId, body);
+      failure = null;
+      break;
+    } catch (error) {
+      failure = error;
+      if (!isTransientPostError(error) || attempt === 1) break;
+      await new Promise((resolve) => setTimeout(resolve, 700));
     }
-    toast(t('agents.postFailed', { error: error.message }), 'error');
-    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
-    return;
   }
 
   state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
+  if (failure) {
+    // Keep the generated answer instead of dropping it: the inline card can
+    // re-post exactly this body, so a failed post never loses the reply.
+    clearAgentPreview(job.userId, job.roomId);
+    restoreAskedQuestion(job);
+    recordAgentFailure(job.roomId, job.messageId, failure, {
+      pending: body,
+      replyText: body.text,
+      postError: t('agents.postFailed', { error: failure.message }),
+    });
+    return;
+  }
+
   state.agentFailure.delete(job.roomId);
   onIncomingMessage(data.message);
   if (job.roomId === state.activeRoomId) {
@@ -1454,11 +1484,12 @@ function renderDrawer() {
   );
 }
 
-function recordAgentFailure(roomId, messageId, error) {
+function recordAgentFailure(roomId, messageId, error, extra = {}) {
   state.agentFailure.set(roomId, {
     messageId,
-    text: (error && error.message) || t('common.unknown'),
+    text: extra.postError || (error && error.message) || t('common.unknown'),
     at: Date.now(),
+    ...extra,
   });
   renderMessageList();
   renderHeader();
@@ -1485,19 +1516,47 @@ async function retryAgentFailure(roomId) {
   }
 }
 
+/** Re-post an agent answer whose first delivery failed, without re-running it. */
+async function postPendingReply(roomId) {
+  const failure = state.agentFailure.get(roomId);
+  if (!failure?.pending) return;
+  try {
+    const data = await postAgentMessage(roomId, failure.pending);
+    state.agentFailure.delete(roomId);
+    onIncomingMessage(data.message);
+    renderMessageList();
+    renderHeader();
+  } catch (error) {
+    failure.text = t('agents.postFailed', { error: error.message });
+    failure.at = Date.now();
+    renderMessageList();
+  }
+}
+
 function buildAgentFailureRow(room, failure) {
+  const pending = failure.pending;
   return el('div', { class: 'agent-failure' }, [
     el('div', { class: 'agent-failure-icon', text: '!' }),
     el('div', { class: 'agent-failure-body' }, [
-      el('div', { class: 'agent-failure-title', text: t('agents.failureTitle') }),
+      el('div', {
+        class: 'agent-failure-title',
+        text: pending ? t('agents.notPostedTitle') : t('agents.failureTitle'),
+      }),
       el('div', { class: 'agent-failure-text', text: failure.text }),
+      pending ? el('div', { class: 'agent-failure-reply', text: pending.text }) : null,
     ]),
     el('div', { class: 'agent-failure-actions' }, [
-      el('button', {
-        class: 'btn small primary',
-        text: t('agents.retry'),
-        onclick: () => void retryAgentFailure(room.id),
-      }),
+      pending
+        ? el('button', {
+            class: 'btn small primary',
+            text: t('agents.postReply'),
+            onclick: () => void postPendingReply(room.id),
+          })
+        : el('button', {
+            class: 'btn small primary',
+            text: t('agents.retry'),
+            onclick: () => void retryAgentFailure(room.id),
+          }),
       el('button', {
         class: 'icon-btn',
         title: t('common.close'),
