@@ -3695,3 +3695,21 @@ body[data-auth-tab="login"] .auth-card {
   width: 20px;
   height: 20px;
 }
+
+/* Profile editor: narrow, single-column, avatar first. */
+.modal.profile-modal {
+  width: min(520px, 100%);
+}
+
+.profile-modal .form-grid {
+  grid-template-columns: 1fr;
+}
+
+.profile-modal .modal-head .profile-avatar-head {
+  flex: none;
+  padding: 0;
+}
+
+.profile-modal .modal-head .profile-avatar-head .emoji-input {
+  margin: 0;
+}

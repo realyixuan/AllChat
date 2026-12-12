@@ -69,7 +69,6 @@ let pendingForceScroll = false;
 const readMarkers = new Map();
 // Exact scroll offset per room, so re-entering shows the same place (new messages
 // extend the content below it instead of pulling the view down).
-const SWATCHES = ['#07c160', '#2f80ed', '#f2994a', '#9b51e0', '#eb5757', '#00a3a3', '#7c5cff', '#4f4f4f', '#d63b2f', '#27ae60'];
 const scrollMemory = new Map();
 let typingStopTimer = null;
 let lastTypingSent = 0;
@@ -2578,38 +2577,26 @@ function openUserEditor(userId, { onSaved } = {}) {
   const nameInput = el('input', { type: 'text', value: user.displayName, maxlength: '80' });
   const roleInput = el('input', { type: 'text', value: user.role || '', maxlength: '80' });
   const descInput = el('input', { type: 'text', value: user.description || '', maxlength: '400' });
-  const emojiInput = el('input', { class: 'emoji-input', type: 'text', value: user.avatar?.emoji || (isTool ? '🧰' : '🙂'), maxlength: '4' });
-  let selectedColor = user.avatar?.color || (isTool ? '#4f4f4f' : '#7c5cff');
-  const swatches = el('div', { class: 'swatches' });
+  const emojiInput = el('input', {
+    class: 'emoji-input',
+    type: 'text',
+    value: user.avatar?.emoji || (isTool ? '🧰' : '🙂'),
+    maxlength: '4',
+    'aria-label': t('profile.avatar'),
+    title: t('profile.avatar'),
+  });
+  emojiInput.style.setProperty('--avatar-color', user.avatar?.color || (isTool ? '#4f4f4f' : '#7c5cff'));
 
   // The emoji input doubles as the live preview: one tile, no duplicate avatar.
   const refreshPreview = () => {
-    emojiInput.style.setProperty('--avatar-color', selectedColor);
     emojiInput.classList.toggle('is-empty', !emojiInput.value.trim());
   };
-
-  for (const color of SWATCHES) {
-    swatches.append(
-      el('span', {
-        class: `swatch${color === selectedColor ? ' selected' : ''}`,
-        style: { background: color },
-        title: color,
-        onclick: () => {
-          selectedColor = color;
-          [...swatches.children].forEach((node) => node.classList.toggle('selected', node.title === color));
-          refreshPreview();
-        },
-      }),
-    );
-  }
   emojiInput.addEventListener('input', refreshPreview);
   refreshPreview();
 
+  const avatarField = el('div', { class: 'field profile-avatar-head' }, [emojiInput]);
+
   form.append(
-    el('div', { class: 'field full' }, [
-      el('label', { text: t('profile.title') }),
-      el('div', { class: 'avatar-editor' }, [emojiInput, swatches]),
-    ]),
     el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
     el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
     el('div', { class: 'field full' }, [el('label', { text: t('profile.description') }), descInput]),
@@ -2867,7 +2854,7 @@ function openUserEditor(userId, { onSaved } = {}) {
             displayName: nameInput.value.trim(),
             role: roleInput.value.trim(),
             description: descInput.value.trim(),
-            avatar: { emoji: emojiInput.value || (isTool ? '🧰' : '🙂'), color: selectedColor },
+            avatar: { emoji: emojiInput.value || (isTool ? '🧰' : '🙂') },
           };
           if (isTool) body.tool = form._collectTool();
           else body.agent = form._collectAgent();
@@ -2888,10 +2875,12 @@ function openUserEditor(userId, { onSaved } = {}) {
   const modal = openModal({
     title: `${user.displayName} · @${user.handle}`,
     subtitle: isTool ? t('profile.toolHint') : t('profile.humanHint'),
+    icon: avatarField,
     wide: true,
     body: form,
     footer,
   });
+  modal.dialog.classList.add('profile-modal');
 }
 
 function populateModels(select, models) {
