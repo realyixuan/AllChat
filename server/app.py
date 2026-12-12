@@ -642,30 +642,8 @@ def create_app(
 
         store.add_user(user)
 
-        # A team shares its group rooms: a newcomer joins the general room (created
-        # on first registration) and every other group room. DMs stay private.
-        general = next(
-            (
-                room
-                for room in store.rooms
-                if room.get("type") == "group" and room.get("isGeneral")
-            ),
-            None,
-        )
-        if not general:
-            general = {
-                "id": new_id("r"),
-                "name": "general",
-                "type": "group",
-                "topic": "Everyone on this relay",
-                "isGeneral": True,
-                "memberIds": [member["id"] for member in store.users],
-                "createdBy": user["id"],
-                "createdAt": now_ms(),
-                "updatedAt": now_ms(),
-            }
-            store.add_room(general)
-
+        # A newcomer joins the existing group rooms. There is no implicit
+        # "general"/"team" room created on registration; DMs stay private.
         changed_rooms = []
         for room in store.rooms:
             if room.get("type") != "group":

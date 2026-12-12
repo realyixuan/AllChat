@@ -22,16 +22,17 @@ include everyone, while DMs and self-chats stay private. The seeded demo account
 is `alice` with password `allchat`.
 
 New messages in other rooms can raise an **OS notification** (Chrome → system
-notification centre) — enable it in the account menu (top left avatar). Browsers
+notification centre) — enable it from Settings (gear in the left rail). Browsers
 only allow this on `https://` or `localhost`; start the client node with
 `--tls-cert/--tls-key` to serve HTTPS (`sudo ./deploy/tls.sh` issues a locally
 trusted certificate so the browser warning goes away). Unread counts stay in the sidebar and title.
 
-The interface switches between **English and Simplified Chinese** with the `EN`/`中`
-button in the sidebar; the choice is remembered per browser.
+The interface switches between **English and Simplified Chinese** in Settings; the
+choice is remembered per browser.
 
-Tools are users: open the **Contacts** tab in the sidebar to see people and
-tools in one side list, then edit or test them there.
+Tools are users: open **Contacts** in the left rail to see people and tools in one
+list. Click a person to chat; right-click a tool and choose **View profile** to edit
+or test it.
 
 The relay auto-detects a local OpenCode service (`opencode service status` +
 `~/.config/opencode/service.json`) and attaches it to the demo profiles. Agents

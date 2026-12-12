@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.17 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
+> **Version:** 1.21 · **Status:** Implemented (v0.8.1, Python) · **Last updated:** 2026-12-12
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -120,11 +120,10 @@ AllChat closes that gap by making agents and tools first-class room participants
   checklists — with a `TOOL` badge and their command. They are not selectable
   as a browser identity (they have no human to act for) but are editable and
   testable there.
-- The sidebar has two tabs above the identity row: **Chats** and
-  **Contacts**. Contacts shows people and tools together in one scrollable
-  side list, with add-person/add-tool entry points. No sign-up/login in v1; the
-  client picks its active identity ("You are…") and may switch identities to
-  demo the team.
+- The sidebar has a left **rail**: your avatar (opens your profile), Conversations,
+  Contacts, New conversation, and Settings at the bottom. Contacts shows people and
+  tools together in one scrollable side list, with add-tool entry points. Signing in
+  is required; the session always determines the active identity.
 
 ### FR-2 Rooms
 
@@ -135,6 +134,8 @@ AllChat closes that gap by making agents and tools first-class room participants
   quiet); agent replies do not chain into another turn.
 - A room has a name, topic, members (humans and tools), creator, timestamps.
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
+- A DM is displayed with **the other participant's name** (relative to you), not
+  the stored "A & B" name; the self-chat shows its own `You` / `你` name.
 - Group membership can be edited in the room info panel.
 - Conversation list shows avatar, last message preview, time, unread count and an
   "agent working" indicator.
@@ -239,11 +240,13 @@ Safety rules:
   holds the question, rendered as a single card with the question in a tinted
   section above the answer. There is no send button, fixed `@` button or recipient hint.
 - Typing indicator while an agent works; live partial preview of the agent's reply.
-- Sidebar: brand, search, then a **Chats / Contacts** tab pair above the identity
-  row. Your own Contacts row carries a message action that opens the self-chat.
-  Chats holds conversations; Contacts is the side entry for
-  people and tools, grouped and searchable, with avatars, badges, direct
-  message and edit actions. The tab bar carries the total unread badge.
+- Sidebar: a narrow left **rail** carries your avatar (profile), Conversations
+  (with the total unread badge), Contacts, and New conversation; Settings sits at the
+  bottom. **Clicking a person opens the DM** (your own row opens the self-chat);
+  tools open their editor because they cannot be DM'd. **Right-click offers a single
+  `View profile` item**: your own profile and a tool open their editor, another person
+  opens a read-only card. Only your own human profile is editable; there are no
+  inline action buttons and **no search boxes** in the sidebar.
 - Room info drawer: topic and one combined **Participants** list (humans and tool
   users), roles, agent/tool status, add/remove members.
 - Settings: profile editor (basic + agent), tool editor with test runner, OpenCode
@@ -546,10 +549,16 @@ team; presence lists only show teammates.
   contains an agent reply, a small sparkle glyph is shown inside the pill and the
   tooltip says so; colour is not used to carry that meaning. Opening the room clears
   both the count and the marker.
-- **Sidebar (280–320 px)**: brand row, search, room list with 42 px emoji
-  avatars, name, relative timestamp, one-line preview (`Alice: …`), neutral grey
-  unread pill, agent working dot. Bottom: identity chip (opens profile) + settings.
-- **Chat header**: room name, member/topic subtitle, info button. Shows agent
+- **Sidebar (344 px)**: a 56 px left rail — avatar (profile), Conversations
+  (unread badge), Contacts, New conversation, and Settings at the bottom — next to
+  the list. Conversations use full-bleed rows with 38 px emoji avatars, name,
+  relative timestamp, one-line preview (`Alice: …`), neutral grey unread pill and an
+  agent working dot. No search boxes. Settings carries the app icon and info (name,
+  tagline, version), language, notifications and sign out; it does not show user
+  identity or profile editing — the rail avatar opens your profile.
+- **Chat header**: the room avatar, display name and topic/member subtitle, with a
+  horizontal three-dot conversation config at the **right** (opens the room
+  info/members drawer). There are no separate members/info buttons. Shows agent
   activity ("Alice's agent is working…").
 - **Messages**: 74 % max width, flat 8 px bubbles, 36 px emoji avatars, name/role
   line above others' bubbles, hover actions (reply, ask my agent, copy). Self
@@ -619,7 +628,8 @@ AllChat is designed for a trusted network, but it now has real accounts.
 - **One workspace, private rooms.** There is no team partitioning: every
   registered account can list all participants. Room lists and message endpoints
   are scoped to room members, so DMs and self-chats are not listed or readable by
-  outsiders (they get `404`). Registration joins the shared `general` room.
+  outsiders (they get `404`). Registration joins the existing group rooms; there is
+  no implicit `general` room created on sign-up.
 - **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
   TLS at the client node or in front of it. Without TLS, session cookies travel in
   clear text — keep the network trusted.
@@ -696,8 +706,9 @@ Packaging and releases:
 git tag vX && git push origin vX                # CI builds, tests and publishes
 ```
 
-The seeded demo team is `demo`; its people all start with the password `allchat`
-(e.g. handle `alice`). New teams are created simply by registering with a new code.
+The seed creates demo people (e.g. handle `alice`) whose password starts as
+`allchat`. Registration is open and there is no team code; every account joins the
+same workspace.
 
 Requirements: Python ≥ 3.10, a running OpenCode service for live agents, and Redis
 for the demo `@redis` tool (the tool prints a helpful error if unavailable).
@@ -714,8 +725,8 @@ Node.js is only needed for the optional browser smoke test.
 2. **Tools** — env delivery, template quoting, exit codes, process-group timeout,
    ANSI stripping and truncation.
 3. **Relay** — boot a real relay subprocess with a temp data dir; registration,
-   login/logout, session enforcement (401 without a cookie), team isolation (a
-   everyone sees every participant and room), author
+   login/logout, session enforcement (401 without a cookie), room-membership scoping,
+   everyone sees every participant, author
    identity taken from the session rather than the body, message post/read, mention
    resolution, client-id dedupe, tool execution, JSON 404s, a WebSocket
    broadcast, that no web UI is served, and that a client token rejects callers
@@ -752,6 +763,10 @@ Node.js is only needed for the optional browser smoke test.
 | 1.3 | 2026-12-09 | Removed the redundant people icon from the sidebar brand; the Contacts tab is the single participant entry point. |
 | 1.4 | 2026-12-09 | Renamed the tool badge and section label from "TOOL USER" to "TOOL". |
 | 1.5 | 2026-12-11 | Split architecture: the relay now only switches messages, and a client node serves the web UI from the user's own host while proxying `/api/*` and tunnelling `/ws` to the relay. Added `deploy/install-server.sh` and `deploy/install-client.sh` (systemd units, `--dry-run`, `--uninstall`, `--purge`), `DEPLOY.md`, and JSON 404s for unknown `/api` routes. Version 0.2.0. |
+| 1.21 | 2026-12-12 | Workspace cleanup: removed the remaining demo account (New Bie) and the default `team` room from this workspace. Registration no longer creates an implicit general room; newcomers join the existing group rooms. The horizontal three-dot conversation config moved to the right side of the chat header. |
+| 1.20 | 2026-12-12 | Conversation UI cleanup: a 1:1 DM is displayed with the other participant's name (the stored "A & B" name is only a fallback); the chat header replaced the separate members/info buttons with one three-dot conversation config (opens the room drawer). The seeded demo people were removed from this workspace (tools kept). |
+| 1.19 | 2026-12-12 | Settings cleanup: the app icon now sits at the top-left of the Settings card; the user identity row and the Edit my profile button were removed (the rail avatar opens your profile). Settings keeps language, notifications, sign out and the app info. |
+| 1.18 | 2026-12-12 | Sidebar restructure: the brand bar, bottom Chats/Contacts tabs and bottom identity bar were replaced by a 56 px left rail (avatar → profile, Conversations, Contacts, New conversation, Settings at the bottom). Both search boxes were removed. Settings now carries the app info (AllChat, tagline, version). Contacts: clicking a person opens the DM (your own row opens the self-chat); the per-row action buttons were removed; right-click offers a single `View profile` item (your own profile/tool editor, or a read-only card for another person). Human profiles remain self-editable only. |
 | 1.17 | 2026-12-12 | Refined theme with a light WeChat nod: restrained, GitHub-adjacent chrome (white surfaces, grey chrome, hairline borders, one blue accent, thin tab indicators) but WeChat-style bubbles — white for others, green (`#95ec69`) for self (including your own agent's replies) on a light grey canvas. Emoji avatars are back (soft 16 % colour tint, monogram fallback) with the avatar picker restored in registration and the participant editor. Also restyled the notification prompt, agent/tool labels, scrollbars, sign-in card, favicon and icon, removed the redundant blue `live` pill from the chat header (avatar dots carry presence), reduced the composer to a single textarea (no fixed `@` button, no "To: everyone" hint and no Send button — Enter sends), and moved the language switch out of the sidebar brand row into the account settings (English / 中文 picker), moved the agent sparkle action onto teammates' messages (ask your agent to answer them) instead of your own, and added the `/agent <question>` composer command (asks your own agent directly without posting a message, so nothing is dispatched to other agents; the answer is one card with the question and answer in separate sections), agent answers now stream token-by-token from OpenCode's `/api/event` bus (SSE) instead of appearing only when polling finds the finished message, a one-member self-chat (`You`) can be opened from your own Contacts row (your agent answers there like a DM, on the left like another participant, with the streaming preview on the same side so nothing jumps, without chaining on its own replies), and incoming agent replies use the same white bubble as people (the `via agent` chip distinguishes them), and room lists/message endpoints are now scoped to members so DMs and self-chats are not visible to outsiders (posting to a room you are not in returns `404`, not "Author is not in this room"); version 0.8.1. |
 | 1.16 | 2026-12-12 | Removed the team-code model: registration no longer asks for a code, every account shares one workspace, and users/rooms/messages/presence/WebSocket events are no longer partitioned. Existing stores drop their `teamCode` fields on load; registration joins the shared `general` room. Version 0.8.0. |
 | 1.14.16 | 2026-12-12 | Scroll following is tied to intent: replies are followed only while the user is waiting for an answer to a message they sent (scrolling away stops it), otherwise incoming messages never move the view. Unread counts decrement only when a message becomes visible on screen, one per bubble. Version 0.6.16. |

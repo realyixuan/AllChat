@@ -49,7 +49,7 @@ const state = {
   deltas: new Map(), // `${userId}:${roomId}` -> { userId, roomId, messageId, text, at }
   agentFailure: new Map(), // roomId -> { messageId, text, at }
   pendingAsk: new Map(), // `${roomId}:${userId}` -> { userId, question }
-  search: '',
+  settings: {},
   replyTo: null,
   drawerRoomId: null,
   connected: false,
@@ -110,19 +110,17 @@ function lastMessage(room) {
   return room?.lastMessage || state.messages.get(room?.id)?.at(-1) || null;
 }
 
+function roomDisplayName(room) {
+  if (!room) return '';
+  if (room.type === 'dm' && (room.memberIds || []).length > 1) {
+    const other = (room.memberIds || []).map(getUser).find((user) => user && user.id !== state.meId);
+    if (other) return other.displayName;
+  }
+  return room.name;
+}
+
 function sortedRooms() {
-  const needle = state.search.trim().toLowerCase();
-  const rooms = [...state.rooms.values()].filter((room) => {
-    if (!needle) return true;
-    if (room.name.toLowerCase().includes(needle)) return true;
-    if ((room.topic || '').toLowerCase().includes(needle)) return true;
-    return roomMembers(room).some(
-      (u) =>
-        u.handle.toLowerCase().includes(needle) ||
-        u.displayName.toLowerCase().includes(needle) ||
-        (u.role || '').toLowerCase().includes(needle),
-    );
-  });
+  const rooms = [...state.rooms.values()];
   return rooms.sort((a, b) => {
     const ta = lastMessage(a)?.createdAt || a.updatedAt || a.createdAt || 0;
     const tb = lastMessage(b)?.createdAt || b.updatedAt || b.createdAt || 0;
@@ -188,13 +186,14 @@ function bindDom() {
   dom.sidebar = document.getElementById('sidebar');
   dom.sidebarScrim = document.getElementById('sidebar-scrim');
   dom.roomList = document.getElementById('room-list');
-  dom.roomSearch = document.getElementById('room-search');
-  dom.sidebarTabs = document.getElementById('sidebar-tabs');
+  dom.railAvatar = document.getElementById('rail-avatar');
+  dom.railChats = document.getElementById('rail-chats');
+  dom.railContacts = document.getElementById('rail-contacts');
+  dom.railSettings = document.getElementById('rail-settings');
   dom.contactsPane = document.getElementById('contacts-pane');
   dom.contactList = document.getElementById('contact-list');
   dom.addPersonBtn = document.getElementById('add-person-btn');
   dom.addToolBtn = document.getElementById('add-tool-btn');
-  dom.meBar = document.getElementById('me-bar');
   dom.chatHeader = document.getElementById('chat-header');
   dom.chat = document.getElementById('chat');
   dom.jumpLatest = document.getElementById('jump-latest');
@@ -209,12 +208,6 @@ function bindDom() {
   dom.drawer = document.getElementById('drawer');
   dom.live = document.getElementById('live-region');
 
-  dom.roomSearch.addEventListener('input', () => {
-    state.search = dom.roomSearch.value;
-    if (state.sidebarTab === 'contacts') renderContacts();
-    else renderRoomList();
-  });
-
   onLocaleChange(() => {
     applyStatic();
     renderAll();
@@ -224,6 +217,10 @@ function bindDom() {
   });
 
   dom.newRoomBtn.addEventListener('click', openNewRoom);
+  dom.railChats.addEventListener('click', () => setSidebarTab('chats'));
+  dom.railContacts.addEventListener('click', () => setSidebarTab('contacts'));
+  dom.railSettings.addEventListener('click', openAccountMenu);
+  dom.railAvatar.addEventListener('click', () => openProfile(state.meId));
   dom.addPersonBtn?.addEventListener('click', () =>
     openCreateParticipant('human', { onCreated: () => { setSidebarTab('contacts'); renderContacts(); } }),
   );
@@ -232,11 +229,6 @@ function bindDom() {
   );
   dom.agentModeChip.addEventListener('click', openAgentMode);
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
-  dom.meBar.addEventListener('click', openAccountMenu);
-  dom.meBar.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') openAccountMenu();
-  });
-
   dom.composer.addEventListener('input', onComposerInput);
   dom.composer.addEventListener('keydown', onComposerKeyDown);
   dom.composer.addEventListener('click', () => updateMentionPop());
@@ -257,10 +249,6 @@ function bindDom() {
     if (event.key === 'Escape') {
       hideMentionPop();
       if (state.drawerRoomId) closeDrawer();
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-      event.preventDefault();
-      dom.roomSearch.focus();
     }
   });
 
@@ -294,6 +282,7 @@ async function boot() {
     }
     state.online = new Set(data.online || []);
     state.meId = data.me?.id || null;
+    state.settings = data.settings || {};
 
     if (!state.activeRoomId || !state.rooms.has(state.activeRoomId)) {
       state.activeRoomId = sortedRooms()[0]?.id || null;
@@ -636,8 +625,7 @@ function handleSocketEvent(event) {
     case 'user':
       state.users.set(event.user.id, event.user);
       if (event.user.id === state.meId) {
-        renderMeBar();
-      }
+            }
       renderAll();
       break;
     case 'user:removed':
@@ -842,7 +830,6 @@ function renderAll() {
   if (!state.booted) return;
   renderRoomList();
   renderHeader();
-  renderMeBar();
   renderComposer();
   renderDrawer();
   renderMessageList();
@@ -873,7 +860,7 @@ function renderRoomList() {
   const rooms = sortedRooms();
   const fragment = document.createDocumentFragment();
   if (!rooms.length) {
-    fragment.append(el('div', { class: 'empty-state', text: state.search ? 'No conversations match.' : 'No conversations yet.' }));
+    fragment.append(el('div', { class: 'empty-state', text: 'No conversations yet.' }));
   }
   for (const room of rooms) {
     const active = room.id === state.activeRoomId;
@@ -883,7 +870,7 @@ function renderRoomList() {
       class: `room-item${active ? ' active' : ''}`,
       role: 'button',
       tabindex: '0',
-      title: room.topic || room.name,
+      title: room.type === 'dm' ? roomDisplayName(room) : room.topic || room.name,
       onclick: () => openRoom(room.id),
       onkeydown: (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -893,7 +880,7 @@ function renderRoomList() {
       },
     });
 
-    item.append(roomAvatar(room, 42));
+    item.append(roomAvatar(room, 38));
 
     const badges = el('div', { class: 'room-badges' });
     if (hasWorking(room.id)) badges.append(el('span', { class: 'working-dot', title: t('agents.working') }));
@@ -934,7 +921,7 @@ function renderRoomList() {
     ]);
 
     const top = el('div', { class: 'room-top' }, [
-      el('span', { class: 'room-name', text: room.name }),
+      el('span', { class: 'room-name', text: roomDisplayName(room) }),
       el('span', { class: 'room-time', text: fmtRelative(last?.createdAt || room.updatedAt || room.createdAt) }),
     ]);
 
@@ -942,43 +929,38 @@ function renderRoomList() {
     fragment.append(item);
   }
   dom.roomList.replaceChildren(fragment);
-  renderSidebarTabs();
+  renderRail();
 }
 
-function renderSidebarTabs() {
-  if (!dom.sidebarTabs) return;
-  const unread = [...state.unread.values()].reduce((sum, n) => sum + n, 0);
-  const makeTab = (id, iconName, label, badge) => {
-    const active = state.sidebarTab === id;
-    const button = el(
-      'button',
-      {
-        class: `sidebar-tab${active ? ' active' : ''}`,
-        type: 'button',
-        role: 'tab',
-        'aria-selected': active ? 'true' : 'false',
-        onclick: () => setSidebarTab(id),
-      },
-      [
-        icon(iconName, 19),
-        el('span', { text: label }),
-        badge ? el('span', { class: 'tab-badge', text: badge > 99 ? '99+' : String(badge) }) : null,
-      ],
+function renderRail() {
+  const user = me();
+  if (dom.railAvatar) {
+    dom.railAvatar.replaceChildren(
+      user ? avatarEl(user, { size: 34, showStatus: true, online: isOnline(user) }) : icon('users', 18),
     );
-    return button;
+    const label = user ? `${user.displayName} · @${user.handle}` : t('profile.title');
+    dom.railAvatar.title = label;
+    dom.railAvatar.setAttribute('aria-label', label);
+  }
+  const unread = [...state.unread.values()].reduce((sum, n) => sum + n, 0);
+  const paint = (node, iconName, active, badge) => {
+    if (!node) return;
+    const children = [icon(iconName, 20)];
+    if (badge) {
+      children.push(el('span', { class: 'rail-badge', text: badge > 99 ? '99+' : String(badge) }));
+    }
+    node.replaceChildren(...children);
+    node.classList.toggle('active', active);
+    node.setAttribute('aria-selected', active ? 'true' : 'false');
   };
-  dom.sidebarTabs.replaceChildren(
-    makeTab('chats', 'message', t('sidebar.chats'), unread),
-    makeTab('contacts', 'users', t('sidebar.contacts'), 0),
-  );
+  paint(dom.railChats, 'message', state.sidebarTab === 'chats', unread);
+  paint(dom.railContacts, 'users', state.sidebarTab === 'contacts', 0);
+  if (dom.railSettings) dom.railSettings.replaceChildren(icon('settings', 19));
+  if (dom.newRoomBtn) dom.newRoomBtn.replaceChildren(icon('plus', 19));
 }
 
 function setSidebarTab(tab) {
   const next = tab === 'contacts' ? 'contacts' : 'chats';
-  if (next !== state.sidebarTab) {
-    state.search = '';
-    if (dom.roomSearch) dom.roomSearch.value = '';
-  }
   state.sidebarTab = next;
   localStorage.setItem('allchat.sidebarTab', state.sidebarTab);
   syncSidebarView();
@@ -988,11 +970,7 @@ function syncSidebarView() {
   const contacts = state.sidebarTab === 'contacts';
   if (dom.roomList) dom.roomList.hidden = contacts;
   if (dom.contactsPane) dom.contactsPane.hidden = !contacts;
-  if (dom.roomSearch) {
-    dom.roomSearch.placeholder = contacts ? t('sidebar.searchContacts') : t('sidebar.searchConversations');
-    dom.roomSearch.setAttribute('aria-label', contacts ? t('sidebar.searchContacts') : t('sidebar.searchConversations'));
-  }
-  renderSidebarTabs();
+  renderRail();
   if (contacts) renderContacts();
 }
 
@@ -1003,14 +981,7 @@ function showContacts() {
 
 function renderContacts() {
   if (!dom.contactList) return;
-  const q = state.search.trim().toLowerCase();
-  const matches = (u) =>
-    !q ||
-    u.displayName.toLowerCase().includes(q) ||
-    u.handle.toLowerCase().includes(q) ||
-    (u.role || '').toLowerCase().includes(q) ||
-    (u.description || '').toLowerCase().includes(q);
-  const all = [...state.users.values()].filter(matches);
+  const all = [...state.users.values()];
   const humans = all.filter((u) => u.kind === 'human');
   const tools = all.filter((u) => u.kind === 'tool');
 
@@ -1025,7 +996,7 @@ function renderContacts() {
 
   if (!children.length) {
     children.push(
-      el('div', { class: 'empty-state', text: q ? 'No participants match.' : 'No participants yet. Add a person or tool.' }),
+      el('div', { class: 'empty-state', text: 'No participants yet. Add a person or tool.' }),
     );
   }
   dom.contactList.replaceChildren(...children);
@@ -1042,12 +1013,24 @@ function contactRow(user) {
       title: `${user.displayName} · @${user.handle}`,
       onclick: () => {
         if (window.innerWidth <= 900) closeSidebar();
-        openUserEditor(user.id, { onSaved: renderContacts });
+        if (isTool) {
+          openUserEditor(user.id, { onSaved: renderContacts });
+          return;
+        }
+        void openDm(user.id);
+      },
+      oncontextmenu: (event) => {
+        event.preventDefault();
+        openContextMenu(event.clientX, event.clientY, contactMenuItems(user));
       },
       onkeydown: (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           row.click();
+        } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault();
+          const rect = row.getBoundingClientRect();
+          openContextMenu(rect.left + 24, rect.top + 20, contactMenuItems(user));
         }
       },
     },
@@ -1072,25 +1055,64 @@ function contactRow(user) {
     ],
   );
 
-  if (!isTool) {
-    const self = user.id === state.meId;
-    row.append(
-      el('span', { class: 'contact-action' }, [
-        iconBtn('message', {
-          title: self ? t('contacts.messageSelf') : `Message ${user.displayName}`,
-          size: 15,
-          onClick: (event) => {
-            event.stopPropagation();
-            if (window.innerWidth <= 900) closeSidebar();
-            void openDm(user.id);
-          },
-        }),
-      ]),
-    );
-  } else if (isTool) {
-    row.append(el('span', { class: 'contact-action' }, [icon('terminal', 15)]));
-  }
   return row;
+}
+
+/** Right-click menu for a contact row. */
+function contactMenuItems(user) {
+  return [{ label: t('profile.view'), onSelect: () => openProfile(user.id) }];
+}
+
+let contextMenuNode = null;
+let contextMenuBackdrop = null;
+let contextMenuKeyHandler = null;
+
+function closeContextMenu() {
+  contextMenuNode?.remove();
+  contextMenuBackdrop?.remove();
+  if (contextMenuKeyHandler) document.removeEventListener('keydown', contextMenuKeyHandler, true);
+  contextMenuNode = null;
+  contextMenuBackdrop = null;
+  contextMenuKeyHandler = null;
+}
+
+function openContextMenu(x, y, items) {
+  closeContextMenu();
+  const menu = el('div', { class: 'context-menu', role: 'menu' });
+  for (const item of items) {
+    if (!item) continue;
+    if (item.separator) {
+      menu.append(el('div', { class: 'context-menu-separator' }));
+      continue;
+    }
+    menu.append(
+      el('button', {
+        class: 'context-menu-item',
+        type: 'button',
+        role: 'menuitem',
+        text: item.label,
+        onclick: (event) => {
+          event.stopPropagation();
+          closeContextMenu();
+          item.onSelect();
+        },
+      }),
+    );
+  }
+  const backdrop = el('div', { class: 'context-menu-backdrop', onclick: closeContextMenu });
+  document.body.append(backdrop, menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - rect.width - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - rect.height - 6))}px`;
+  contextMenuNode = menu;
+  contextMenuBackdrop = backdrop;
+  contextMenuKeyHandler = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeContextMenu();
+    }
+  };
+  document.addEventListener('keydown', contextMenuKeyHandler, true);
 }
 
 function renderHeader() {
@@ -1152,36 +1174,17 @@ function renderHeader() {
     roomAvatar(room, 38),
     el('div', { class: 'chat-title-wrap' }, [
       el('div', { style: { minWidth: '0' } }, [
-        el('div', { class: 'chat-title', text: room.name }),
+        el('div', { class: 'chat-title', text: roomDisplayName(room) }),
         sub,
       ]),
     ]),
-    el('div', { class: 'chat-actions' }, [
-      iconBtn('users', { title: t('common.members'), onClick: () => openDrawer(room.id) }),
-      iconBtn('info', { title: t('room.info'), onClick: () => openDrawer(room.id) }),
-    ]),
+    iconBtn('more', {
+      title: t('room.info'),
+      onClick: () => openDrawer(room.id),
+      size: 18,
+      className: 'chat-config',
+    }),
   );
-}
-
-function renderMeBar() {
-  if (!dom.meBar) return;
-  const user = me();
-  if (!user) return;
-  const avatar = avatarEl(user, { size: 34, showStatus: true, online: isOnline(user) });
-  const copy = el('div', { class: 'me-copy' }, [
-    el('div', { class: 'me-name', text: user.displayName }),
-    el('div', { class: 'me-role', text: user.agent?.enabled ? `${user.role || t('common.memberFallback')} · ${t('common.agentOn')}` : user.role || t('common.memberFallback') }),
-  ]);
-  const gear = iconBtn('settings', {
-    title: t('profile.settings'),
-    onClick: (event) => {
-      event.stopPropagation();
-      openUserEditor(user.id);
-    },
-    size: 17,
-    className: 'me-gear',
-  });
-  dom.meBar.replaceChildren(avatar, copy, gear);
 }
 
 function renderComposer() {
@@ -1278,7 +1281,7 @@ function renderDrawer() {
       el('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '12px' } }, [
         roomAvatar(room, 46),
         el('div', { style: { minWidth: '0' } }, [
-          el('div', { style: { fontWeight: '650', fontSize: '15px' }, text: room.name }),
+          el('div', { style: { fontWeight: '650', fontSize: '15px' }, text: roomDisplayName(room) }),
           el('div', { style: { fontSize: '11.5px', color: '#999' }, text: room.type === 'dm' ? 'Direct message' : 'Group conversation' }),
         ]),
       ]),
@@ -1415,7 +1418,7 @@ function appendTransientRows(fragment, room, typing) {
         el('h3', {
           text: isSelfChat
             ? t('room.welcomeSelf')
-            : t('room.welcome', { name: room.type === 'dm' ? room.name : `#${room.name}` }),
+            : t('room.welcome', { name: room.type === 'dm' ? roomDisplayName(room) : `#${room.name}` }),
         }),
         el('p', { text: t(isSelfChat ? 'room.emptySelf' : room.type === 'dm' ? 'room.emptyDm' : 'room.emptyGroup') }),
       ]),
@@ -2165,17 +2168,16 @@ function openAgentMode() {
 function openAccountMenu() {
   const me = getUser(state.meId);
   if (!me) return;
+  const appMark = el('div', {
+    class: 'app-mark',
+    'aria-hidden': 'true',
+    html: '<svg viewBox="0 0 32 32" width="20" height="20"><path d="M5 6h22a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H15l-7 5v-5H5a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z" fill="currentColor"/><circle cx="11" cy="15" r="2" fill="#fff"/><circle cx="19" cy="15" r="2" fill="#fff"/><circle cx="27" cy="15" r="2" fill="#fff"/></svg>',
+  });
   const modal = openModal({
-    title: t('account.title'),
+    title: t('settings.title'),
     subtitle: t('account.subtitle'),
+    icon: appMark,
     body: el('div', {}, [
-      el('div', { class: 'list-row', style: { borderRadius: '7px', padding: '8px', border: '0' } }, [
-        avatarEl(me, { size: 44, showStatus: true, online: true }),
-        el('div', { class: 'list-main' }, [
-          el('div', { class: 'list-name', text: me.displayName }),
-          el('div', { class: 'list-sub', text: `${me.role || t('common.memberFallback')} · @${me.handle}` }),
-        ]),
-      ]),
       el('div', { class: 'account-row' }, [
         el('div', { class: 'account-row-title', text: t('settings.language') }),
         (() => {
@@ -2245,18 +2247,15 @@ function openAccountMenu() {
       ]),
       el('div', { class: 'inline-actions', style: { marginTop: '14px' } }, [
         el('button', {
-          class: 'btn primary',
-          text: t('profile.editMine'),
-          onclick: () => {
-            modal.close();
-            openUserEditor(state.meId);
-          },
-        }),
-        el('button', {
           class: 'btn',
           text: t('account.signOut'),
           onclick: () => void signOut(),
         }),
+      ]),
+      el('div', { class: 'app-info' }, [
+        el('span', { class: 'app-info-name', text: 'AllChat' }),
+        el('span', { class: 'app-info-sub', text: t('brand.subtitle') }),
+        el('span', { class: 'app-info-meta', text: `v${state.settings?.version || '—'}` }),
       ]),
     ]),
     footer: null,
@@ -2390,7 +2389,7 @@ function openNewRoom() {
           state.rooms.set(data.room.id, data.room);
           modal.close();
           await openRoom(data.room.id, { load: true, forceScroll: true });
-          toast(t('room.created', { name: data.room.name }), 'success');
+          toast(t('room.created', { name: roomDisplayName(data.room) }), 'success');
         } catch (error) {
           toast(error.message, 'error');
         }
@@ -2545,6 +2544,30 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
  * Editable participant card. Handles both humans (with agent config) and tools
  * (with command + test runner).
  */
+function openProfile(userId) {
+  const user = getUser(userId);
+  if (!user) return;
+  if (user.id === state.meId || user.kind === 'tool') {
+    openUserEditor(user.id);
+    return;
+  }
+  const modal = openModal({
+    title: `${user.displayName} · @${user.handle}`,
+    subtitle: user.role || t('common.memberFallback'),
+    body: el('div', { class: 'profile-view' }, [
+      el('div', { class: 'profile-view-head' }, [
+        avatarEl(user, { size: 56 }),
+        el('div', {}, [
+          el('div', { class: 'profile-view-name', text: user.displayName }),
+          user.role ? el('div', { class: 'profile-view-role', text: user.role }) : null,
+        ]),
+      ]),
+      user.description ? el('p', { class: 'profile-view-desc', text: user.description }) : null,
+    ]),
+    footer: el('button', { class: 'btn', text: t('common.close'), onclick: () => modal.close() }),
+  });
+}
+
 function openUserEditor(userId, { onSaved } = {}) {
   const user = getUser(userId);
   if (!user) return;

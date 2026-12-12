@@ -32,6 +32,7 @@ const ICON_PATHS = {
   power:
     '<path d="M12 3v8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
   chevron: '<path d="m8 10 4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  more: '<circle cx="5.2" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="18.8" cy="12" r="1.6" fill="currentColor"/>',
   arrowLeft:
     '<path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
 };
@@ -196,6 +197,7 @@ export function openModal({
   wide = false,
   onClose,
   headExtra = null,
+  icon = null,
 } = {}) {
   const root = document.getElementById('modal-root');
   root.innerHTML = '';
@@ -213,6 +215,7 @@ export function openModal({
 
   const dialog = el('div', { class: `modal${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true' }, [
     el('div', { class: 'modal-head' }, [
+      icon,
       el('div', { style: { flex: '1', minWidth: '0' } }, [
         el('div', { class: 'modal-title', text: title || '' }),
         subtitleEl,

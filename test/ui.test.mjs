@@ -214,6 +214,8 @@ async function main() {
       `re-entering restores the reading position (${leftTop} -> ${backTop})`,
     );
     check((await page.$$('.room-item')).length >= 3, 'seeded conversations are listed');
+    check((await page.$$('.search-wrap')).length === 0, 'sidebar has no search box');
+    check((await page.$$('#rail .rail-btn')).length >= 3, 'left rail carries the navigation');
     check((await page.$$('#message-list .md table')).length >= 1, 'Markdown tables render');
     check(
       await page.evaluate(() => Boolean(document.querySelector('.avatar.tool'))),
@@ -259,15 +261,14 @@ async function main() {
     );
     check(await page.evaluate(() => window.__xss === undefined), 'injected JavaScript did not execute');
 
-    // The account menu replaced identity switching.
-    check(
-      (await page.$eval('.me-name', (n) => n.textContent)) === 'Alice Chen',
-      'signed-in identity is the session user',
-    );
-    await page.click('#me-bar');
+    // The settings menu replaced identity switching.
+    await page.click('#rail-settings');
     await page.waitForSelector('.modal', { timeout: 5_000 });
     const accountText = await page.$eval('.modal', (n) => n.innerText);
-    check(/Signed in on this relay/i.test(accountText), 'account menu names the relay');
+    check(!/Alice Chen/.test(accountText), 'settings hides user info');
+    check((await page.$$('.modal-head .app-mark')).length === 1, 'settings shows the app icon');
+    check(/Signed in on this relay/i.test(accountText), 'settings names the relay');
+    check(/AllChat/.test(accountText) && /v\d/.test(accountText), 'settings shows the app info');
     check(/Sign out/i.test(accountText), 'account menu offers sign out');
     check(
       !/Bob Li/.test(accountText),
@@ -276,8 +277,8 @@ async function main() {
     await page.evaluate(() => document.querySelector('.modal-head .icon-btn').click());
     await sleep(250);
 
-    // Profile editor for the signed-in user.
-    await page.click('.me-gear');
+    // Profile editor for the signed-in user, from the rail avatar.
+    await page.click('#rail-avatar');
     await page.waitForSelector('.modal', { timeout: 5_000 });
     check(
       (await page.$eval('.modal-title', (n) => n.textContent)).includes('@alice'),
@@ -290,13 +291,8 @@ async function main() {
     await page.evaluate(() => document.querySelector('.modal-head .icon-btn').click());
     await sleep(250);
 
-    // Contacts live in the sidebar (WeChat style), not a modal.
-    await page.evaluate(() => {
-      const tab = [...document.querySelectorAll('#sidebar-tabs .sidebar-tab')].find((node) =>
-        /Contacts/.test(node.innerText),
-      );
-      tab?.click();
-    });
+    // Contacts live in the sidebar, selected from the rail.
+    await page.click('#rail-contacts');
     await page.waitForSelector('#contacts-pane:not([hidden])', { timeout: 5_000 });
     check(
       await page.evaluate(() => document.querySelectorAll('.modal').length === 0),
@@ -317,14 +313,38 @@ async function main() {
       'tools appear in the sidebar contact list',
     );
     check(
-      await page.evaluate(() =>
-        [...document.querySelectorAll('#sidebar-tabs .sidebar-tab')].some(
-          (tab) => tab.classList.contains('active') && /Contacts/.test(tab.innerText),
-        ),
-      ),
-      'Contacts tab is active in the sidebar',
+      (await page.$$('#contact-list .contact-action')).length === 0,
+      'contact rows carry no inline action button',
     );
-    await page.click('#sidebar-tabs .sidebar-tab');
+    const contactMenu = await page.evaluate(() => {
+      const row = document.querySelector('#contact-list .contact-item');
+      if (!row) return null;
+      const rect = row.getBoundingClientRect();
+      row.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          clientX: rect.left + 30,
+          clientY: rect.top + 10,
+        }),
+      );
+      return [...document.querySelectorAll('.context-menu-item')].map((node) => node.textContent);
+    });
+    check(
+      Array.isArray(contactMenu) && contactMenu.length === 1 && /View profile/i.test(contactMenu[0]),
+      'right-click on a contact offers View profile',
+    );
+    await page.evaluate(() => document.querySelector('.context-menu-item')?.click());
+    await page.waitForSelector('.modal', { timeout: 5_000 });
+    check(
+      await page.evaluate(() => document.querySelectorAll('.modal').length === 1),
+      'View profile opens the profile card',
+    );
+    await page.keyboard.press('Escape');
+    check(
+      await page.$eval('#rail-contacts', (node) => node.classList.contains('active')),
+      'Contacts rail button is active',
+    );
+    await page.click('#rail-chats');
     await page.waitForSelector('#room-list:not([hidden])', { timeout: 5_000 });
     await sleep(150);
 
@@ -381,7 +401,7 @@ async function main() {
     });
 
     // --- desktop notifications for other rooms --------------------------
-    await page.click('#me-bar');
+    await page.click('#rail-settings');
     await page.waitForSelector('.account-row', { timeout: 5_000 });
     // The context grants permission up front, so notifications may already be on;
     // only click when the menu is offering to enable them.
@@ -401,7 +421,7 @@ async function main() {
     await sleep(200);
 
     // The account menu can fire a notification on demand (OS path check).
-    await page.evaluate(() => document.getElementById('me-bar').click());
+    await page.evaluate(() => document.getElementById('rail-settings').click());
     await page.waitForSelector('.account-row', { timeout: 5_000 });
     const beforeTest = await page.evaluate(() => window.__allchatNotified || 0);
     await page.evaluate(() => {
@@ -818,7 +838,7 @@ async function main() {
     );
 
     // Language lives in the account menu now.
-    await page.click('#me-bar');
+    await page.click('#rail-settings');
     await page.waitForSelector('.account-select');
     await page.select('.account-select', 'zh');
     await sleep(350);
@@ -839,7 +859,7 @@ async function main() {
     await page.screenshot({ path: zhShot });
     console.log(`  · screenshot (zh): ${zhShot}`);
 
-    await page.click('#me-bar');
+    await page.click('#rail-settings');
     await page.waitForSelector('.account-select');
     await page.select('.account-select', 'en');
     await sleep(350);
