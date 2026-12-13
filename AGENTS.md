@@ -71,7 +71,7 @@ web/index.html          Shell markup
 web/css/styles.css      Theme: base layout + refined override block
 web/js/*.js             api, state, render, markdown, agent runtime, app
 web/vendor/             marked + DOMPurify
-tools/*.py              Demo tool scripts (redis, ops, ci)
+tools/*.py              Demo tool scripts (redis, ops, ci, files)
 tests/*.py              unittest: router, tools, relay, client node, installers
 deploy/install-*.sh     systemd installers (venv + unit, --token)
 deploy/dev.sh           run relay + client together for local work

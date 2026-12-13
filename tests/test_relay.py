@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -12,7 +14,16 @@ import unittest
 import httpx
 import websockets
 
-from tests.helpers import DEMO_PASSWORD, Api, free_port, http_json, start_relay, wait_for, wait_health
+from tests.helpers import (
+    DEMO_PASSWORD,
+    PROJECT_ROOT,
+    Api,
+    free_port,
+    http_json,
+    start_relay,
+    wait_for,
+    wait_health,
+)
 
 
 class RelayTest(unittest.TestCase):
@@ -750,6 +761,79 @@ class RelayTest(unittest.TestCase):
             if m["kind"] == "tool" and m["createdAt"] > prose["message"]["createdAt"]
         ]
         self.assertEqual(after, [])
+
+    def test_filesystem_tool_is_confined_to_its_cwd(self):
+        workdir = pathlib.Path(tempfile.mkdtemp())
+        outside = pathlib.Path(tempfile.mkdtemp())
+        (outside / "secret.txt").write_text("outside", encoding="utf-8")
+        try:
+            status, tool, _ = self.api.post(
+                "/api/users",
+                json={
+                    "kind": "tool",
+                    "handle": "filebox",
+                    "displayName": "File box",
+                    "description": "Files confined to one directory.",
+                    "tool": {
+                        "command": f"{sys.executable} {PROJECT_ROOT / 'tools' / 'files_tool.py'}",
+                        "cwd": str(workdir),
+                        "timeoutMs": 5000,
+                    },
+                },
+            )
+            self.assertEqual(status, 201, tool)
+            tool_id = tool["user"]["id"]
+            status, room, _ = self.api.post(
+                "/api/rooms",
+                json={"name": "file-tool-room", "memberIds": [self.api.user["id"], tool_id]},
+            )
+            self.assertEqual(status, 201, room)
+            room_id = room["room"]["id"]
+
+            self.api.post(
+                f"/api/rooms/{room_id}/messages",
+                json={"text": "@filebox write --mkdir note.txt\nhello from the tool"},
+            )
+
+            def written():
+                _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+                return next(
+                    (
+                        message
+                        for message in listing["messages"]
+                        if message["kind"] == "tool" and message["authorId"] == tool_id
+                    ),
+                    None,
+                )
+
+            message = wait_for(written, label="files tool write")
+            self.assertIn("Wrote", message["text"])
+            self.assertEqual((workdir / "note.txt").read_text(), "hello from the tool")
+
+            # The tool's cwd is the sandbox root; a parent escape is refused.
+            self.api.post(
+                f"/api/rooms/{room_id}/messages",
+                json={"text": "@filebox read ../secret.txt"},
+            )
+
+            def refused():
+                _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+                return next(
+                    (
+                        m
+                        for m in listing["messages"]
+                        if m["kind"] == "tool"
+                        and m["authorId"] == tool_id
+                        and m["createdAt"] > message["createdAt"]
+                    ),
+                    None,
+                )
+
+            denied = wait_for(refused, label="files tool refusal")
+            self.assertIn("escapes", denied["text"])
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(outside, ignore_errors=True)
 
     # -- websocket ------------------------------------------------------
     def test_websocket_requires_a_session(self):

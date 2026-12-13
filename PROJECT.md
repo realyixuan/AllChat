@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.41 · **Status:** Implemented (v0.9.5, Python) · **Last updated:** 2026-12-13
+> **Version:** 1.42 · **Status:** Implemented (v0.10.0, Python) · **Last updated:** 2026-12-13
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -250,6 +250,34 @@ Safety rules:
 - Output is truncated to 16 KB; non-zero exit codes and duration are recorded.
 - A tool reply is posted as `kind: "tool"` with `meta.tool = {command, exitCode,
   durationMs}` and rendered as a terminal card.
+
+### Filesystem tool (optional)
+
+`tools/files_tool.py` lets an agent do file work without giving the agent
+process direct filesystem access. Create a **tool participant** with:
+
+```text
+command: python3 /absolute/path/to/AllChat/tools/files_tool.py
+cwd:     /absolute/path/to/the/allowed/directory
+```
+
+The script path must be **absolute**: the command runs with `cwd` set to the
+sandbox, so a relative `tools/files_tool.py` would be looked up inside the
+allowed directory.
+
+Add that tool to the room (agents and tools are both participants). The agent
+then calls commands such as `@files ls src`, `@files read README.md`,
+`@files write --mkdir notes/todo.md` (body on the following lines),
+`@files grep TODO src`, `@files rm old.txt`. The tool runs on the **relay
+host** with `cwd` as its root; the agent only receives the posted tool output.
+This is how an isolated agent (container, another OS user, scratch working
+directory) can still work on a mounted/selected directory.
+
+All paths resolve inside `cwd`; absolute paths, `..` escapes and symlinks that
+leave the root are refused. Reads/writes are capped at 256 KB, binary files are
+not printed, `grep` skips dependency/cache directories, and `rm` refuses the
+root and symlinks. Configure only a directory whose exposure to the agent is
+intended.
 - If a tool answers an agent's message, the owning agent is re-invoked with the
   tool output so it can finish its answer.
 
@@ -856,6 +884,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.42 | 2026-12-13 | Added the confined filesystem tool (`tools/files_tool.py`). Configure a tool user with `command: python3 tools/files_tool.py` and `cwd: /allowed/dir`; add it to a room and the agent can `ls`, `read`, `write`, `append`, `mkdir`, `rm`, `mv`, `cp`, `grep` and `stat` inside that directory. The tool runs on the relay host, so the agent process can stay isolated (container/other user) and see only the tool replies. Paths are confined to `cwd` (no absolute/`..`/escaping-symlink access), reads/writes cap at 256 KB. Version 0.10.0. |
 | 1.41 | 2026-12-13 | Polished the group-triage waiting zone: a transparent row (no card background) with a sparkle label (*Agents deciding*) and compact name-only pill chips (*waiting* / *thinking* with animated dots), a short fade-in, and wrapping on narrow screens. Version 0.9.5. |
 | 1.40 | 2026-12-13 | Stop accidental tool execution from agent prose. An agent's tool call now has to start its own line (a leading markdown list marker is allowed); a tool mentioned mid-sentence, such as "the same one @ci reports on", no longer runs with the whole sentence as its command. Human messages can still mention a tool anywhere. The prompt also tells agents to use `@tool` in backticks when discussing a tool. Version 0.9.2. |
 | 1.39 | 2026-12-13 | The presence dot on the avatar's bottom-right corner is no longer clipped by the avatar tile; the photo and gloss keep their rounded corners individually. Version 0.9.1. |
