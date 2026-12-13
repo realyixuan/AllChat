@@ -1505,13 +1505,19 @@ function renderTriage() {
             title: t('triage.chipTitle', { name: user.displayName }),
           },
           [
-            avatarEl(user, { size: 18 }),
             el('span', { class: 'triage-name', text: user.displayName }),
-            el('span', {
-              class: 'triage-state',
-              text: t(entry.thinking ? 'triage.analyzing' : 'triage.waiting'),
-            }),
-            el('span', { class: 'triage-pulse', 'aria-hidden': 'true' }),
+            el('span', { class: 'triage-state' }, [
+              el('span', {
+                text: t(entry.thinking ? 'triage.analyzing' : 'triage.waiting'),
+              }),
+              entry.thinking
+                ? el('span', { class: 'triage-dots', 'aria-hidden': 'true' }, [
+                    el('i'),
+                    el('i'),
+                    el('i'),
+                  ])
+                : el('span', { class: 'triage-pending', 'aria-hidden': 'true' }),
+            ]),
           ],
         ),
       );
@@ -1524,8 +1530,11 @@ function renderTriage() {
   }
   dom.triageBar.hidden = false;
   dom.triageBar.replaceChildren(
-    el('span', { class: 'triage-label', text: t('triage.title') }),
-    ...chips,
+    el('span', { class: 'triage-label' }, [
+      icon('sparkles', 13),
+      el('span', { text: t('triage.title') }),
+    ]),
+    el('span', { class: 'triage-chips' }, chips),
   );
 }
 

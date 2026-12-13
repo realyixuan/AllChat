@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.40 · **Status:** Implemented (v0.9.2, Python) · **Last updated:** 2026-12-13
+> **Version:** 1.41 · **Status:** Implemented (v0.9.5, Python) · **Last updated:** 2026-12-13
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -655,9 +655,10 @@ team; presence lists only show teammates.
   carries the keyboard hint and the agent-mode chip; the mention popup opens above
   the caret with avatar + role.
 - **Waiting zone**: an unaddressed group message that several agents are triaging
-  shows a thin row of chips directly above the composer (below the reply bar),
-  each with an 18 px avatar, the owner's name, a state word (*queued* /
-  *considering…*) and a pulsing dot. It never becomes a message, creates no typing
+  shows a transparent row directly above the composer (below the reply bar, no
+  card background): a sparkle + *Agents deciding* label, then compact
+  name-only pill chips with a state (*waiting* with a grey dot, *thinking* with
+  three animated accent dots). The row fades in and wraps on narrow screens. It never becomes a message, creates no typing
   row, and disappears chip-by-chip as each agent decides; it is per-room, so
   switching conversations shows the other room's batch.
 - **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
@@ -855,6 +856,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.41 | 2026-12-13 | Polished the group-triage waiting zone: a transparent row (no card background) with a sparkle label (*Agents deciding*) and compact name-only pill chips (*waiting* / *thinking* with animated dots), a short fade-in, and wrapping on narrow screens. Version 0.9.5. |
 | 1.40 | 2026-12-13 | Stop accidental tool execution from agent prose. An agent's tool call now has to start its own line (a leading markdown list marker is allowed); a tool mentioned mid-sentence, such as "the same one @ci reports on", no longer runs with the whole sentence as its command. Human messages can still mention a tool anywhere. The prompt also tells agents to use `@tool` in backticks when discussing a tool. Version 0.9.2. |
 | 1.39 | 2026-12-13 | The presence dot on the avatar's bottom-right corner is no longer clipped by the avatar tile; the photo and gloss keep their rounded corners individually. Version 0.9.1. |
 | 1.38 | 2026-12-13 | Real photo avatars: the profile editor can upload an image (PNG/JPEG/WebP/GIF, max 2 MB) or point at an http(s) image URL; the emoji remains the fallback. Uploads are stored under `data/avatars/`, magic-byte validated, served by `GET /api/avatars/:name` behind the session, and deleted when replaced or when the account is removed. `POST /api/avatars` accepts a raw body. Version 0.9.0. |

@@ -279,9 +279,9 @@ const en = {
   'agent.triggerOffShort': 'agent · manual only',
   'agent.speaksWhenMentioned': '@{handle} · speaks when mentioned',
 
-  'triage.title': 'Agents considering a reply',
-  'triage.waiting': 'queued',
-  'triage.analyzing': 'considering…',
+  'triage.title': 'Agents deciding',
+  'triage.waiting': 'waiting',
+  'triage.analyzing': 'thinking',
   'triage.chipTitle': "{name}'s agent is considering a reply",
 
   'tool.section': 'Tool executor',
@@ -579,9 +579,9 @@ const zh = {
   'agent.triggerOffShort': '智能体 · 仅手动',
   'agent.speaksWhenMentioned': '@{handle} · 被提及时发言',
 
-  'triage.title': '正在判断是否回复的智能体',
-  'triage.waiting': '排队中',
-  'triage.analyzing': '判断中…',
+  'triage.title': '智能体正在判断',
+  'triage.waiting': '等待中',
+  'triage.analyzing': '思考中',
   'triage.chipTitle': '{name} 的智能体正在判断是否回复',
 
   'tool.section': '工具执行器',
