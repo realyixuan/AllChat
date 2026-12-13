@@ -1696,7 +1696,7 @@ function buildAgentFailureRow(room, failure) {
   ]);
 }
 
-const rendered = { roomId: null, ids: [], lastDay: null, transient: '' };
+const rendered = { roomId: null, ids: [], lastDay: null, transient: '', people: '' };
 // Opening a room scrolls programmatically; ignore those scroll events so the
 // unread marker is not advanced just by arriving.
 let ignoreReadSyncUntil = 0;
@@ -1801,6 +1801,12 @@ function renderMessageList({ forceScroll = false } = {}) {
   const deltasForRoom = [...state.deltas.values()]
     .filter((delta) => delta.roomId === room.id)
     .map((delta) => [delta.userId, delta.text]);
+  // Avatars and names live inside cached rows; rebuild them when a profile
+  // changes (for example after uploading a photo) instead of waiting for a
+  // room switch or a page reload.
+  const peopleSignature = [...state.users.values()]
+    .map((user) => `${user.id}:${user.displayName}:${user.avatar?.emoji || ''}:${user.avatar?.imageUrl || ''}`)
+    .join('|');
   const transient = JSON.stringify([
     [...typing.entries()].map(([userId, entry]) => [userId, entry.kind]),
     state.agentFailure.get(room.id)?.text || '',
@@ -1812,6 +1818,7 @@ function renderMessageList({ forceScroll = false } = {}) {
   // rebuilding the list (rebuilding flashes and loses the scroll position).
   const prefixMatches =
     rendered.roomId === room.id &&
+    rendered.people === peopleSignature &&
     rendered.ids.length <= messages.length &&
     rendered.ids.every((id, index) => messages[index]?.id === id);
 
@@ -1832,6 +1839,7 @@ function renderMessageList({ forceScroll = false } = {}) {
     if (fragment.childNodes.length) dom.messageList.append(fragment);
     rendered.ids = messages.map((message) => message.id);
     rendered.transient = transient;
+    rendered.people = peopleSignature;
   } else {
     const fragment = document.createDocumentFragment();
     const lastDay = appendMessageRows(fragment, messages, 0, null);
@@ -1841,6 +1849,7 @@ function renderMessageList({ forceScroll = false } = {}) {
     rendered.ids = messages.map((message) => message.id);
     rendered.lastDay = lastDay;
     rendered.transient = transient;
+    rendered.people = peopleSignature;
   }
 
   sizeReplyQuotes();
@@ -2958,6 +2967,44 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
   });
 }
 
+const AVATAR_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+
+function isAllowedAvatarUrl(value) {
+  const text = String(value || '').trim();
+  if (!text) return true;
+  if (text.startsWith('/api/avatars/')) return true;
+  try {
+    const url = new URL(text);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** Upload raw image bytes (the relay validates magic bytes and the 2 MB cap). */
+async function uploadAvatarImage(file) {
+  let response;
+  try {
+    response = await fetch('/api/avatars', {
+      method: 'POST',
+      headers: { 'Content-Type': file.type },
+      body: file,
+    });
+  } catch (error) {
+    throw new ApiError(`Network error: ${error.message}`, 0);
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      data?.error?.message || `Upload failed (${response.status})`,
+      response.status,
+      data,
+    );
+  }
+  return data;
+}
+
 /**
  * Editable participant card. Handles both humans (with agent config) and tools
  * (with command + test runner).
@@ -2996,24 +3043,132 @@ function openUserEditor(userId, { onSaved } = {}) {
   const nameInput = el('input', { type: 'text', value: user.displayName, maxlength: '80' });
   const roleInput = el('input', { type: 'text', value: user.role || '', maxlength: '80' });
   const descInput = el('input', { type: 'text', value: user.description || '', maxlength: '400' });
+  const fallbackEmoji = isTool ? '🧰' : '🙂';
   const emojiInput = el('input', {
     class: 'emoji-input',
     type: 'text',
-    value: user.avatar?.emoji || (isTool ? '🧰' : '🙂'),
+    value: user.avatar?.emoji || fallbackEmoji,
     maxlength: '4',
-    'aria-label': t('profile.avatar'),
-    title: t('profile.avatar'),
+    'aria-label': t('profile.avatarEmoji'),
+    title: t('profile.avatarEmoji'),
   });
-  // The emoji input doubles as the live preview: one tile, no duplicate avatar.
-  const refreshPreview = () => {
-    emojiInput.classList.toggle('is-empty', !emojiInput.value.trim());
-  };
-  emojiInput.addEventListener('input', refreshPreview);
-  refreshPreview();
+  const avatarPreview = el('div', { class: 'profile-avatar-preview' });
+  const avatarUrlInput = el('input', {
+    type: 'url',
+    placeholder: t('profile.avatarUrlPlaceholder'),
+    value: typeof user.avatar?.imageUrl === 'string' ? user.avatar.imageUrl : '',
+    maxlength: '1200',
+  });
+  const avatarFileInput = el('input', {
+    type: 'file',
+    accept: 'image/png,image/jpeg,image/webp,image/gif',
+    hidden: true,
+  });
+  const uploadAvatarBtn = el('button', {
+    class: 'btn small',
+    type: 'button',
+    text: t('profile.avatarUpload'),
+    onclick: () => avatarFileInput.click(),
+  });
+  const removeAvatarBtn = el('button', {
+    class: 'btn small',
+    type: 'button',
+    text: t('profile.avatarRemove'),
+  });
 
-  const avatarField = el('div', { class: 'field profile-avatar-head' }, [emojiInput]);
+  let avatarImage = typeof user.avatar?.imageUrl === 'string' ? user.avatar.imageUrl : '';
+  let pendingAvatar = null;
+  let previewBlob = null;
+
+  const renderAvatarPreview = () => {
+    avatarPreview.replaceChildren(
+      avatarEl(
+        {
+          kind: user.kind,
+          displayName: user.displayName,
+          handle: user.handle,
+          avatar: {
+            ...(user.avatar || {}),
+            emoji: emojiInput.value || fallbackEmoji,
+            imageUrl: previewBlob || avatarImage,
+          },
+        },
+        { size: 64 },
+      ),
+    );
+    emojiInput.classList.toggle('is-empty', !emojiInput.value.trim());
+    removeAvatarBtn.hidden = !(previewBlob || avatarImage);
+  };
+
+  avatarFileInput.addEventListener('change', () => {
+    const file = avatarFileInput.files?.[0];
+    if (!file) return;
+    if (!AVATAR_IMAGE_TYPES.has(file.type)) {
+      toast(t('profile.avatarType'), 'error');
+      avatarFileInput.value = '';
+      return;
+    }
+    if (file.size > AVATAR_MAX_BYTES) {
+      toast(t('profile.avatarTooLarge'), 'error');
+      avatarFileInput.value = '';
+      return;
+    }
+    if (previewBlob) URL.revokeObjectURL(previewBlob);
+    pendingAvatar = file;
+    previewBlob = URL.createObjectURL(file);
+    avatarImage = '';
+    avatarUrlInput.value = '';
+    renderAvatarPreview();
+  });
+
+  avatarUrlInput.addEventListener('input', () => {
+    const value = avatarUrlInput.value.trim();
+    if (value) {
+      pendingAvatar = null;
+      avatarFileInput.value = '';
+      if (previewBlob) {
+        URL.revokeObjectURL(previewBlob);
+        previewBlob = null;
+      }
+    }
+    avatarImage = value;
+    renderAvatarPreview();
+  });
+
+  removeAvatarBtn.addEventListener('click', () => {
+    pendingAvatar = null;
+    avatarFileInput.value = '';
+    avatarUrlInput.value = '';
+    if (previewBlob) {
+      URL.revokeObjectURL(previewBlob);
+      previewBlob = null;
+    }
+    avatarImage = '';
+    renderAvatarPreview();
+  });
+
+  emojiInput.addEventListener('input', renderAvatarPreview);
+  renderAvatarPreview();
+
+  const avatarField = el('div', { class: 'field full avatar-field' }, [
+    el('label', { text: t('profile.avatar') }),
+    el('div', { class: 'avatar-picker-main' }, [
+      el('div', { class: 'inline-actions' }, [
+        uploadAvatarBtn,
+        removeAvatarBtn,
+        avatarFileInput,
+      ]),
+      avatarUrlInput,
+      el('div', { class: 'hint', text: t('profile.avatarHint') }),
+      el('div', { class: 'avatar-fallback' }, [
+        el('span', { class: 'avatar-fallback-label', text: t('profile.avatarEmoji') }),
+        emojiInput,
+      ]),
+    ]),
+  ]);
 
   form.append(
+    avatarField,
     el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
     el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
     el('div', { class: 'field full' }, [el('label', { text: t('profile.description') }), descInput]),
@@ -3267,11 +3422,22 @@ function openUserEditor(userId, { onSaved } = {}) {
       text: t('profile.saveProfile'),
       onclick: async () => {
         try {
+          let imageUrl = (avatarImage || '').trim();
+          if (pendingAvatar) {
+            imageUrl = (await uploadAvatarImage(pendingAvatar)).url;
+          }
+          if (!isAllowedAvatarUrl(imageUrl)) {
+            toast(t('profile.avatarInvalid'), 'error');
+            return;
+          }
           const body = {
             displayName: nameInput.value.trim(),
             role: roleInput.value.trim(),
             description: descInput.value.trim(),
-            avatar: { emoji: emojiInput.value || (isTool ? '🧰' : '🙂') },
+            avatar: {
+              emoji: emojiInput.value || fallbackEmoji,
+              imageUrl,
+            },
           };
           if (isTool) body.tool = form._collectTool();
           else body.agent = form._collectAgent();
@@ -3292,10 +3458,13 @@ function openUserEditor(userId, { onSaved } = {}) {
   const modal = openModal({
     title: `${user.displayName} · @${user.handle}`,
     subtitle: isTool ? t('profile.toolHint') : t('profile.humanHint'),
-    icon: avatarField,
+    icon: avatarPreview,
     wide: true,
     body: form,
     footer,
+    onClose: () => {
+      if (previewBlob) URL.revokeObjectURL(previewBlob);
+    },
   });
   modal.dialog.classList.add('profile-modal');
 }

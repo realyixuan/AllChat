@@ -263,6 +263,79 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(human["message"]["hops"], {})
         self.assertEqual(human["message"]["responders"], [])
 
+    def test_avatar_upload_and_profile_image(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        status, body, _ = self.api.post(
+            "/api/avatars", content=png, headers={"Content-Type": "image/png"}
+        )
+        self.assertEqual(status, 201, body)
+        url = body["url"]
+        self.assertTrue(url.startswith("/api/avatars/"))
+        self.assertEqual(body["contentType"], "image/png")
+
+        fetched = self.api.http.get(url)
+        self.assertEqual(fetched.status_code, 200)
+        self.assertEqual(fetched.content, png)
+        self.assertEqual(fetched.headers["content-type"], "image/png")
+
+        status, updated, _ = self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={"avatar": {"emoji": "🙂", "imageUrl": url}},
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["user"]["avatar"]["imageUrl"], url)
+        _, bootstrap, _ = self.api.get("/api/bootstrap")
+        me = next(user for user in bootstrap["users"] if user["id"] == self.api.user["id"])
+        self.assertEqual(me["avatar"]["imageUrl"], url)
+
+        # Clearing the photo removes the stored file too.
+        status, _, _ = self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={"avatar": {"emoji": "🙂", "imageUrl": ""}},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.api.http.get(url).status_code, 404)
+
+    def test_avatar_upload_rejects_non_images_and_oversize(self):
+        status, _, _ = self.api.post(
+            "/api/avatars", content=b"not an image", headers={"Content-Type": "text/plain"}
+        )
+        self.assertEqual(status, 400)
+
+        big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (2 * 1024 * 1024)
+        status, _, _ = self.api.post(
+            "/api/avatars", content=big, headers={"Content-Type": "image/png"}
+        )
+        self.assertEqual(status, 413)
+
+    def test_avatar_urls_are_validated(self):
+        for bad in (
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "/api/avatars/../store.json",
+            "file:///etc/passwd",
+        ):
+            status, body, _ = self.api.patch(
+                f"/api/users/{self.api.user['id']}",
+                json={"avatar": {"emoji": "🙂", "imageUrl": bad}},
+            )
+            self.assertEqual(status, 400, (bad, body))
+
+        status, body, _ = self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={"avatar": {"emoji": "🙂", "imageUrl": "https://example.com/a.png"}},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["user"]["avatar"]["imageUrl"], "https://example.com/a.png")
+        self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={"avatar": {"emoji": "🙂", "imageUrl": ""}},
+        )
+
+    def test_avatar_paths_cannot_escape(self):
+        status, _, _ = self.api.get("/api/avatars/..%2F..%2Fstore.json")
+        self.assertEqual(status, 404)
+
     def test_dm_cannot_be_deleted(self):
         status, body, _ = self.api.post(
             "/api/rooms",

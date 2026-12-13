@@ -288,6 +288,14 @@ async function main() {
       await page.evaluate(() => Boolean(document.querySelector('.modal input[type="password"]'))),
       'agent settings expose the Basic-auth password field',
     );
+    check(
+      await page.evaluate(() => Boolean(document.querySelector('.modal .avatar-picker-main input[type="file"]'))),
+      'profile editor offers an avatar photo upload',
+    );
+    check(
+      await page.evaluate(() => Boolean(document.querySelector('.modal .profile-avatar-preview .avatar'))),
+      'profile editor previews the avatar',
+    );
     await page.evaluate(() => document.querySelector('.modal-head .icon-btn').click());
     await sleep(250);
 

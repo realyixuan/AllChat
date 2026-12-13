@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from shared.config import (
     DATA_DIR,
@@ -45,10 +45,12 @@ from server.router import extract_mentions, plan_dispatch, strip_mentions
 from server.store import Store
 from server.tools import format_tool_output, run_tool_script
 from shared.util import (
+    AVATAR_NAME_RE,
     ApiError,
     as_string,
     hash_password,
     is_safe_agent_url,
+    is_safe_avatar_image_url,
     is_valid_handle,
     new_id,
     now_ms,
@@ -70,6 +72,32 @@ LEGACY_TRIGGERS = {"all": "mention"}
 def normalize_trigger(value: Any) -> str:
     value = LEGACY_TRIGGERS.get(value, value)
     return value if value in AGENT_TRIGGERS else "mention"
+
+
+# Avatar photos are uploaded as raw bytes (no multipart dependency), validated
+# by magic bytes, capped at 2 MB and stored under data/avatars/.
+AVATAR_PREFIX = "/api/avatars/"
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+AVATAR_MEDIA = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+def detect_avatar_ext(raw: bytes) -> str | None:
+    """Return the file extension for a supported image, judged by its header."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 def _room_payload(store: Store, room: dict) -> dict:
@@ -183,6 +211,7 @@ def create_app(
     client_token: str | None = None,
 ) -> FastAPI:
     data_dir = pathlib.Path(data_dir or DATA_DIR)
+    avatar_dir = data_dir / "avatars"
     project_root = pathlib.Path(project_root or PROJECT_ROOT)
     if autodetect is None:
         autodetect = not os.environ.get("ALLCHAT_DISABLE_AUTODETECT")
@@ -201,6 +230,16 @@ def create_app(
         task = asyncio.create_task(coro)
         background.add(task)
         task.add_done_callback(background.discard)
+
+    def remove_local_avatar(image_url: str) -> None:
+        """Delete an uploaded avatar file when a profile stops using it."""
+        if not isinstance(image_url, str) or not image_url.startswith(AVATAR_PREFIX):
+            return
+        name = image_url[len(AVATAR_PREFIX):]
+        if not AVATAR_NAME_RE.match(name):
+            return
+        with contextlib.suppress(OSError):
+            (avatar_dir / name).unlink()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -697,6 +736,10 @@ def create_app(
             raise ApiError(password_error)
 
         avatar = body.get("avatar") or {}
+        registered_image = as_string(avatar.get("imageUrl"), 1200).strip()
+        if registered_image and not is_safe_avatar_image_url(registered_image):
+            raise ApiError("Avatar image must be an http(s) URL or an uploaded avatar.")
+
         user = {
             "id": new_id("u"),
             "handle": handle,
@@ -707,6 +750,7 @@ def create_app(
             "avatar": {
                 "emoji": as_string(avatar.get("emoji"), 8) or "🙂",
                 "color": as_string(avatar.get("color"), 16) or "#7c5cff",
+                **({"imageUrl": registered_image} if registered_image else {}),
             },
             "status": "online",
             "createdAt": now_ms(),
@@ -917,10 +961,22 @@ def create_app(
             user["status"] = body["status"]
         if body.get("avatar"):
             avatar = body["avatar"]
+            old_avatar = user.get("avatar") or {}
+            old_image = old_avatar.get("imageUrl") or ""
+            if "imageUrl" in avatar:
+                image_url = as_string(avatar.get("imageUrl"), 1200).strip()
+                if image_url and not is_safe_avatar_image_url(image_url):
+                    raise ApiError("Avatar image must be an http(s) URL or an uploaded avatar.")
+            else:
+                image_url = old_image
             user["avatar"] = {
-                "emoji": as_string(avatar.get("emoji"), 8) or (user.get("avatar") or {}).get("emoji") or "🙂",
-                "color": as_string(avatar.get("color"), 16) or (user.get("avatar") or {}).get("color") or "#7c5cff",
+                "emoji": as_string(avatar.get("emoji"), 8) or old_avatar.get("emoji") or "🙂",
+                "color": as_string(avatar.get("color"), 16) or old_avatar.get("color") or "#7c5cff",
             }
+            if image_url:
+                user["avatar"]["imageUrl"] = image_url
+            if image_url != old_image:
+                remove_local_avatar(old_image)
 
         if user.get("kind") == "human" and body.get("agent"):
             incoming = body["agent"]
@@ -1016,9 +1072,55 @@ def create_app(
         me = actor(request)
         if user.get("kind") == "human" and user["id"] != me["id"]:
             raise ApiError("You can only remove your own account.", 403)
+        old_image = (user.get("avatar") or {}).get("imageUrl") or ""
         store.remove_user(user_id)
+        remove_local_avatar(old_image)
         await hub.broadcast({"type": "user:removed", "userId": user_id})
         return {"ok": True}
+
+    @app.post("/api/avatars", status_code=201)
+    async def upload_avatar(request: Request) -> dict:
+        """Accept a raw image body (PNG/JPEG/WebP/GIF) and store it for the user."""
+        actor(request)
+        declared = request.headers.get("content-length")
+        if declared:
+            with contextlib.suppress(ValueError):
+                if int(declared) > MAX_AVATAR_BYTES:
+                    raise ApiError("Avatar must be 2 MB or smaller.", 413)
+        raw = await request.body()
+        if not raw:
+            raise ApiError("Empty avatar upload.")
+        if len(raw) > MAX_AVATAR_BYTES:
+            raise ApiError("Avatar must be 2 MB or smaller.", 413)
+        ext = detect_avatar_ext(raw)
+        if not ext:
+            raise ApiError("Avatar must be a PNG, JPEG, WebP or GIF image.")
+        avatar_dir.mkdir(parents=True, exist_ok=True)
+        name = f"{new_id('img')}.{ext}"
+        path = avatar_dir / name
+        path.write_bytes(raw)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+        return {
+            "url": f"{AVATAR_PREFIX}{name}",
+            "bytes": len(raw),
+            "contentType": AVATAR_MEDIA[ext],
+        }
+
+    @app.get("/api/avatars/{name}")
+    async def get_avatar(name: str) -> FileResponse:
+        """Serve an uploaded avatar. Same-origin, session-protected, immutable."""
+        if not AVATAR_NAME_RE.match(name):
+            raise ApiError("Unknown avatar.", 404)
+        path = avatar_dir / name
+        if not path.is_file():
+            raise ApiError("Unknown avatar.", 404)
+        ext = path.suffix.lower().lstrip(".")
+        return FileResponse(
+            path,
+            media_type=AVATAR_MEDIA.get(ext, "application/octet-stream"),
+            headers={"Cache-Control": "private, max-age=31536000, immutable"},
+        )
 
     @app.get("/api/rooms")
     async def list_rooms(request: Request) -> dict:

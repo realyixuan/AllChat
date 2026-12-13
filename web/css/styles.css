@@ -535,7 +535,9 @@ a {
   color: #fff;
   position: relative;
   flex: none;
-  overflow: hidden;
+  /* The presence dot sits on the corner and must stay fully visible. The
+     photo and gradient are rounded individually instead of clipped here. */
+  overflow: visible;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
 }
 
@@ -543,6 +545,7 @@ a {
   content: "";
   position: absolute;
   inset: 0;
+  border-radius: inherit;
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.3), transparent 55%);
   pointer-events: none;
 }
@@ -3852,4 +3855,46 @@ body[data-auth-tab="login"] .auth-card {
 .field input.emoji-input,
 .field input.emoji-input.is-empty {
   background: #ffffff;
+}
+
+/* Uploaded avatar photos fill the tile; emoji/monogram is the fallback. */
+.avatar > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+  z-index: 0;
+}
+
+.profile-avatar-preview {
+  flex: none;
+  line-height: 0;
+}
+
+.profile-avatar-preview .avatar {
+  --size: 64px;
+}
+
+.avatar-picker-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.avatar-field input[type="url"] {
+  width: 100%;
+}
+
+.avatar-fallback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.avatar-fallback-label {
+  font-size: 11.5px;
+  color: var(--muted);
 }

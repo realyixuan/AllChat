@@ -15,6 +15,9 @@ from .config import MAX_TOOL_OUTPUT
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+AVATAR_NAME_RE = re.compile(
+    r"^[a-z0-9][a-z0-9._-]{0,80}\.(?:png|jpe?g|webp|gif)$", re.IGNORECASE
+)
 METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "fd00:ec2::254"}
 
 
@@ -74,6 +77,26 @@ def is_valid_http_url(value: Any) -> bool:
     except ValueError:
         return False
     return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def is_safe_avatar_image_url(value: Any) -> bool:
+    """Accept an uploaded avatar path (/api/avatars/...) or an http(s) URL.
+
+    Images are only loaded by the browser, never fetched by the relay, so an
+    external URL does not create an SSRF surface. Everything else (data:,
+    javascript:, file:, protocol-relative) is refused.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return True
+    prefix = "/api/avatars/"
+    if text.startswith(prefix):
+        return bool(AVATAR_NAME_RE.match(text[len(prefix):]))
+    return is_valid_http_url(text)
 
 
 def is_safe_agent_url(value: Any) -> bool:

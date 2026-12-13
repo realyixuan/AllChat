@@ -87,13 +87,25 @@ export function initials(name = '') {
 
 export function avatarEl(user, { size = 40, online = false, showStatus = false } = {}) {
   const emoji = user?.avatar?.emoji || '';
+  const imageUrl =
+    typeof user?.avatar?.imageUrl === 'string' ? user.avatar.imageUrl.trim() : '';
   const node = el('div', {
     class: `avatar${user?.kind === 'tool' ? ' tool' : ''}${emoji ? ' emoji' : ''}`,
     style: { '--size': `${size}px` },
     'aria-hidden': 'true',
   });
-  // Emoji avatar when the participant chose one, otherwise a monogram.
-  node.textContent = emoji || initials(user?.displayName || user?.handle);
+  if (imageUrl) {
+    const img = el('img', { src: imageUrl, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
+    // Fall back to the emoji/monogram if the photo cannot load.
+    img.addEventListener('error', () => {
+      img.remove();
+      node.textContent = emoji || initials(user?.displayName || user?.handle);
+    });
+    node.append(img);
+  } else {
+    // Emoji avatar when the participant chose one, otherwise a monogram.
+    node.textContent = emoji || initials(user?.displayName || user?.handle);
+  }
   if (showStatus) {
     node.append(el('span', { class: `status-dot${online ? ' online' : ''}` }));
   }

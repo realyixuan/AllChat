@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.37 · **Status:** Implemented (v0.8.14, Python) · **Last updated:** 2026-12-13
+> **Version:** 1.39 · **Status:** Implemented (v0.9.1, Python) · **Last updated:** 2026-12-13
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -91,7 +91,7 @@ AllChat closes that gap by making agents and tools first-class room participants
    command on the host and posts the output back into the room.
 5. Agents may call tools by mentioning them, receive the tool output, and continue.
 6. Markdown is rendered beautifully; the UI is a restrained, professional chat
-   (conversation list, flat bubbles, emoji avatars, unread badges, typing
+   (conversation list, flat bubbles, photo/emoji avatars, unread badges, typing
    indicators) with a light nod to WeChat.
 7. Runs locally on the LAN, persists across restarts, zero build step.
 
@@ -110,7 +110,8 @@ AllChat closes that gap by making agents and tools first-class room participants
 ### FR-1 Participants
 
 - **Human**: handle, display name, role (free text: Frontend Engineer, QA, Team
-  Lead, IT Ops, …), an optional emoji avatar on a neutral white tile, and an
+  Lead, IT Ops, …), an optional photo (or emoji fallback) avatar on a neutral
+  white tile, and an
   optional agent attachment. Participants without an emoji fall back to a
   monogram derived from the display name.
 - **Tool**: handle, description, execution config (command template, cwd,
@@ -490,7 +491,7 @@ Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
 User {
   id, handle, displayName, kind: "human"|"tool",
   role, description, status: "online"|"away"|"offline",
-  avatar: { emoji, color },          // emoji; color stored but not rendered
+  avatar: { emoji, color, imageUrl? }, // photo URL or /api/avatars/…; emoji fallback
   createdAt,
   agent?: {                       // humans only
     enabled, url, username, password,            // password never serialized to clients
@@ -518,7 +519,6 @@ Message {
   parentId, depth, chainId,
   hops: { [userId]: count },     // agent-owner messages in the current round (tools excluded)
   responders: [userId],          // author dedupe for the current round
-  responders: [userId],           // server-only chain guard
   meta: { clientId, viaAgent, agentName, model, question, tool: { command, exitCode, durationMs, timedOut }, error, seeded }
 }
 ```
@@ -541,6 +541,8 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | GET | `/api/bootstrap` | me, users, rooms (with unread), settings, agent defaults |
 | GET | `/api/users` | sanitized participants of my team |
 | POST | `/api/users` | create a **tool** in my team (people register instead) |
+| POST | `/api/avatars` | upload a raw image body (PNG/JPEG/WebP/GIF, max 2 MB); returns `{url}` |
+| GET | `/api/avatars/:name` | serve an uploaded avatar (session-protected, immutable cache) |
 | PATCH | `/api/users/:id` | edit my profile/agent, or a tool in my team; `password` changes mine |
 | DELETE | `/api/users/:id` | delete my account, or a tool in my team |
 | GET | `/api/rooms` | rooms you belong to + last message |
@@ -615,7 +617,7 @@ team; presence lists only show teammates.
   both the count and the marker.
 - **Sidebar (344 px)**: a 56 px left rail — avatar (profile), Conversations
   (unread badge), Contacts, New conversation, and Settings at the bottom — next to
-  the list. Conversations use full-bleed rows with 38 px emoji avatars, name,
+  the list. Conversations use full-bleed rows with 38 px avatars, name,
   relative timestamp, one-line preview (`Alice: …`), neutral grey unread pill and an
   agent working dot. No search boxes. Settings carries the app icon and info (name,
   tagline, version), language, notifications and sign out; it does not show user
@@ -624,7 +626,7 @@ team; presence lists only show teammates.
   horizontal three-dot conversation config at the **right** (opens the room
   info/members drawer). There are no separate members/info buttons. Shows agent
   activity ("Alice's agent is working…").
-- **Messages**: 74 % max width, flat 8 px bubbles, 36 px emoji avatars, name/role
+- **Messages**: 74 % max width, flat 8 px bubbles, 36 px avatars, name/role
   line above others' bubbles, hover actions (reply, ask my agent, copy). Self
   bubbles are right-aligned in WeChat green with **no name label** (WeChat does not
   show "You" above your own messages); incoming messages are white, including
@@ -653,6 +655,14 @@ team; presence lists only show teammates.
   row, and disappears chip-by-chip as each agent decides; it is per-room, so
   switching conversations shows the other room's batch.
 - **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
+  The profile editor's avatar picker shows a 64 px live preview and offers
+  **Upload photo** (PNG/JPEG/WebP/GIF, max 2 MB), an image URL field, **Remove
+  photo**, and the emoji fallback. Uploads go to the relay as raw bytes, are
+  validated by magic bytes, stored under `data/avatars/`, and served through
+  `GET /api/avatars/:name`. An avatar photo fills the tile; if it fails to load,
+  the emoji/monogram is shown instead. The avatar tile does not clip its
+  content, so the presence dot on the bottom-right corner is a complete circle
+  (the photo and gloss layer are rounded individually).
 - **Settings**: the account menu carries the language picker (English / 中文) and
   the desktop-notification control; a language change rebuilds the message rows
   (not just the chrome), so labels such as `via agent` / `You` switch too, and is
@@ -839,6 +849,8 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.39 | 2026-12-13 | The presence dot on the avatar's bottom-right corner is no longer clipped by the avatar tile; the photo and gloss keep their rounded corners individually. Version 0.9.1. |
+| 1.38 | 2026-12-13 | Real photo avatars: the profile editor can upload an image (PNG/JPEG/WebP/GIF, max 2 MB) or point at an http(s) image URL; the emoji remains the fallback. Uploads are stored under `data/avatars/`, magic-byte validated, served by `GET /api/avatars/:name` behind the session, and deleted when replaced or when the account is removed. `POST /api/avatars` accepts a raw body. Version 0.9.0. |
 | 1.37 | 2026-12-13 | Own messages no longer show a "You" / 你 label above the bubble (WeChat-style); your display name is used instead when your message appears inside a quote. Version 0.8.14. |
 | 1.36 | 2026-12-13 | Avatar presence is live-only: an offline person no longer stays green because their stored profile `status` was set to `online` at registration. The Contacts pane and drawer re-render on every `presence`/`hello` event, so the dot flips to grey as soon as the last tab disconnects. Version 0.8.13. |
 | 1.35 | 2026-12-13 | The quoted original is capped to 70% of the maximum message-bubble width (independent of the current reply width, so short replies keep a readable quote); agent (`via agent`) replies now show the same quote as human replies. Version 0.8.11. |
