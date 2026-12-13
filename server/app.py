@@ -41,7 +41,7 @@ from server.opencode import (
     parse_model_ref,
     summarize_models,
 )
-from server.router import extract_mentions, plan_dispatch, strip_mentions
+from server.router import extract_mentions, plan_dispatch, strip_mentions, tool_command_line
 from server.store import Store
 from server.tools import format_tool_output, run_tool_script
 from shared.util import (
@@ -482,9 +482,16 @@ def create_app(
         executed_tools[key] = now_ms()
 
         author = store.user_by_id(message.get("authorId"))
-        command_text = strip_mentions(
-            message.get("text"), store.users
-        )
+        if message.get("kind") == "agent":
+            # Only the call line is the command; prose before it must not leak
+            # into the tool (it would become the first word of the command).
+            command_text = tool_command_line(message.get("text"), tool.get("handle") or "")
+            if command_text is None:
+                command_text = strip_mentions(message.get("text"), store.users)
+        else:
+            command_text = strip_mentions(
+                message.get("text"), store.users
+            )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "start", "kind": "tool"},
             user_ids=room.get("memberIds") or [],

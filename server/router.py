@@ -49,6 +49,42 @@ def extract_mentions(text: Any, users: Iterable[dict]) -> dict:
     return {"mentionedIds": mentioned, "mentionAll": mention_all, "unknownHandles": unknown}
 
 
+def tool_command_line(text: Any, handle: str) -> str | None:
+    """Return the command on the line that starts with ``@handle``.
+
+    Used for agent messages: the agent may write an explanation before the
+    call, but only the call line is the command. Fenced code is skipped.
+    """
+    pattern = re.compile(
+        rf"^[ \t]*(?:[-*+>][ \t]*)*@{re.escape(handle)}\b(.*)$", re.IGNORECASE
+    )
+    in_fence = False
+    for line in str(text or "").splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = pattern.match(line)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def tool_mention_on_own_line(text: Any, handle: str) -> bool:
+    """True when ``@handle`` starts a line (optionally after a list marker).
+
+    Agents are told to put a tool call on its own line. A tool named in prose
+    ("the same one @ci reports on") must not execute: the whole sentence would
+    otherwise become the tool's command.
+    """
+    scan = strip_code(text)
+    pattern = re.compile(
+        rf"^\s*(?:[-*+>]\s*)*@{re.escape(handle)}\b", re.IGNORECASE | re.MULTILINE
+    )
+    return bool(pattern.search(scan))
+
+
 def strip_mentions(text: Any, users: Iterable[dict]) -> str:
     """Turn ``"@redis GET deploy:version"`` into ``"GET deploy:version"``."""
     known = {user["handle"].lower() for user in users}
@@ -112,8 +148,13 @@ def plan_dispatch(
             continue
 
         if member.get("kind") == "tool":
-            # Tools have no hop budget: they run whenever they are mentioned.
-            if member_id in explicit:
+            # Tools have no hop budget. A human may mention one anywhere; an
+            # agent's prose mention must not become a command, so for agent
+            # messages the call has to start its own line.
+            if member_id in explicit and (
+                not is_agent_message
+                or tool_mention_on_own_line(message.get("text"), member["handle"])
+            ):
                 plan["toolJobs"].append({"user": member, "reason": "mention"})
             continue
 

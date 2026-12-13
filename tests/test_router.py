@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import unittest
 
-from server.router import extract_mentions, is_agent_eligible, is_addressed, plan_dispatch, strip_mentions
+from server.router import (
+    extract_mentions,
+    is_agent_eligible,
+    is_addressed,
+    plan_dispatch,
+    strip_mentions,
+    tool_command_line,
+    tool_mention_on_own_line,
+)
 from server.opencode import build_agent_prompt, is_no_reply
 
 
@@ -85,6 +93,20 @@ class StripMentionsTest(unittest.TestCase):
 
     def test_collapses_spaces(self):
         self.assertEqual(strip_mentions("@bob   @alice   hi", USERS), "hi")
+
+
+class ToolCommandLineTest(unittest.TestCase):
+    def test_command_comes_from_the_call_line(self):
+        self.assertEqual(tool_command_line("Checking now.\n@ci status", "ci"), "status")
+        self.assertEqual(tool_command_line("Options:\n- @redis GET deploy:version", "redis"), "GET deploy:version")
+
+    def test_fenced_code_is_ignored(self):
+        self.assertEqual(tool_command_line("```\n@ci fake\n```\n@ci status", "ci"), "status")
+
+    def test_prose_mention_has_no_command_line(self):
+        self.assertIsNone(tool_command_line("the same one @ci reports on", "ci"))
+        self.assertFalse(tool_mention_on_own_line("the same one @ci reports on", "ci"))
+        self.assertTrue(tool_mention_on_own_line("Checking now.\n@ci status", "ci"))
 
 
 class DispatchPlanTest(unittest.TestCase):
@@ -219,6 +241,56 @@ class DispatchPlanTest(unittest.TestCase):
         )
         plan = plan_dispatch(message=third_party, room=ROOM, users=USERS, parent=parent)
         self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_a"])
+
+    def test_agent_prose_tool_mention_does_not_execute(self):
+        # Regression: the agent wrote "the same one @ci reports on" and the
+        # whole sentence was sent to the CI tool as the command "the".
+        plan = plan_dispatch(
+            message=message(
+                kind="agent",
+                authorId="u_c",
+                text="the same store @redis reports on is untied to a project",
+                mentions=["u_t"],
+            ),
+            room=ROOM,
+            users=USERS,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+
+    def test_agent_tool_call_must_start_its_own_line(self):
+        plan = plan_dispatch(
+            message=message(
+                kind="agent",
+                authorId="u_c",
+                text="Checking now.\n@redis GET deploy:version",
+                mentions=["u_t"],
+            ),
+            room=ROOM,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
+
+        bullet = plan_dispatch(
+            message=message(
+                kind="agent",
+                authorId="u_c",
+                text="Options:\n- @redis GET deploy:version",
+                mentions=["u_t"],
+            ),
+            room=ROOM,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in bullet["toolJobs"]], ["u_t"])
+
+    def test_human_prose_tool_mention_still_runs(self):
+        plan = plan_dispatch(
+            message=message(
+                kind="human", authorId="u_a", text="please @redis PING now", mentions=["u_t"]
+            ),
+            room=ROOM,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
 
     def test_tool_result_calls_back_only_its_agent(self):
         parent = message(kind="agent", authorId="u_b")

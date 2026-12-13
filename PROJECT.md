@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.39 · **Status:** Implemented (v0.9.1, Python) · **Last updated:** 2026-12-13
+> **Version:** 1.40 · **Status:** Implemented (v0.9.2, Python) · **Last updated:** 2026-12-13
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -218,6 +218,12 @@ Safety rules:
   escalate. The prompt also tells agents not to mention someone just to greet.
 - Agent messages only escalate other agents via explicit `@mention`, never via
   `all`, preventing broadcast storms.
+- An **agent** runs a tool only when the tool's `@handle` starts a line
+  (optionally after a list marker). A tool named in prose — "the same one
+  `@ci` reports on" — is ignored, because otherwise the whole sentence becomes
+  the command. Human messages keep the permissive behaviour: a tool mentioned
+  anywhere in the text runs. The prompt also asks agents to wrap a tool name in
+  backticks when discussing it.
 - A participant can appear at most once per **round** (`meta.responders`).
 - Hop budgets are **per agent owner**, not global: an agent's reply increments
   only its owner's `hops` count. Other people's replies never consume your
@@ -849,6 +855,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.40 | 2026-12-13 | Stop accidental tool execution from agent prose. An agent's tool call now has to start its own line (a leading markdown list marker is allowed); a tool mentioned mid-sentence, such as "the same one @ci reports on", no longer runs with the whole sentence as its command. Human messages can still mention a tool anywhere. The prompt also tells agents to use `@tool` in backticks when discussing a tool. Version 0.9.2. |
 | 1.39 | 2026-12-13 | The presence dot on the avatar's bottom-right corner is no longer clipped by the avatar tile; the photo and gloss keep their rounded corners individually. Version 0.9.1. |
 | 1.38 | 2026-12-13 | Real photo avatars: the profile editor can upload an image (PNG/JPEG/WebP/GIF, max 2 MB) or point at an http(s) image URL; the emoji remains the fallback. Uploads are stored under `data/avatars/`, magic-byte validated, served by `GET /api/avatars/:name` behind the session, and deleted when replaced or when the account is removed. `POST /api/avatars` accepts a raw body. Version 0.9.0. |
 | 1.37 | 2026-12-13 | Own messages no longer show a "You" / 你 label above the bubble (WeChat-style); your display name is used instead when your message appears inside a quote. Version 0.8.14. |

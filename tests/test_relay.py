@@ -696,6 +696,61 @@ class RelayTest(unittest.TestCase):
         # Tools are unlimited and never consume a hop budget.
         self.assertEqual(message["hops"], {})
 
+    def test_agent_tool_call_uses_only_its_call_line(self):
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": "echo2",
+                "displayName": "Echo 2",
+                "tool": {"command": 'printf "echo:%s" "$ALLCHAT_COMMAND"', "timeoutMs": 5000},
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+        status, room, _ = self.api.post(
+            "/api/rooms",
+            json={"name": "echo-line-room", "memberIds": [self.api.user["id"], tool_id]},
+        )
+        self.assertEqual(status, 201, room)
+        room_id = room["room"]["id"]
+
+        # An agent may explain first; only the call line is the command.
+        status, parent, _ = self.api.post(
+            f"/api/rooms/{room_id}/messages",
+            json={
+                "text": "Checking now.\n@echo2 hello",
+                "meta": {"viaAgent": True},
+            },
+        )
+        self.assertEqual(status, 201, parent)
+
+        def reply():
+            _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+            return next(
+                (m for m in listing["messages"] if m["kind"] == "tool" and m["authorId"] == tool_id),
+                None,
+            )
+
+        message = wait_for(reply, label="agent tool reply")
+        self.assertEqual(message["text"], "echo:hello")
+        self.assertEqual(message["meta"]["tool"]["command"], "hello")
+
+        # A prose mention is not a call.
+        status, prose, _ = self.api.post(
+            f"/api/rooms/{room_id}/messages",
+            json={"text": "the same store @echo2 reports on is just a demo", "meta": {"viaAgent": True}},
+        )
+        self.assertEqual(status, 201, prose)
+        time.sleep(1.2)
+        _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+        after = [
+            m
+            for m in listing["messages"]
+            if m["kind"] == "tool" and m["createdAt"] > prose["message"]["createdAt"]
+        ]
+        self.assertEqual(after, [])
+
     # -- websocket ------------------------------------------------------
     def test_websocket_requires_a_session(self):
         async def scenario():
