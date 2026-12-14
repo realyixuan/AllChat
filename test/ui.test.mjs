@@ -166,6 +166,41 @@ async function main() {
     );
     check(scrollBehavior === 'auto', `the log jumps to the bottom instead of animating (${scrollBehavior})`);
 
+    // IME composition: Enter confirms a Chinese candidate and must not send.
+    const rowsBeforeIme = await page.$$eval('.msg-row', (rows) => rows.length);
+    await page.click('#composer');
+    await page.type('#composer', 'nihao');
+    await page.evaluate(() => {
+      const ta = document.getElementById('composer');
+      ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      ta.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 229,
+          which: 229,
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+        }),
+      );
+      ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    await sleep(500);
+    const imeState = await page.evaluate(() => ({
+      rows: document.querySelectorAll('.msg-row').length,
+      value: document.getElementById('composer').value,
+    }));
+    check(
+      imeState.rows === rowsBeforeIme && imeState.value === 'nihao',
+      `Enter during IME composition does not send (${JSON.stringify(imeState)})`,
+    );
+    await page.evaluate(() => {
+      const ta = document.getElementById('composer');
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
     // Sending appends one row instead of rebuilding the whole list (no flash).
     await page.evaluate(() => {
       window.__churn = { removed: 0, added: 0 };
@@ -348,6 +383,22 @@ async function main() {
       'View profile opens the profile card',
     );
     await page.keyboard.press('Escape');
+    await sleep(200);
+    const roomBeforeProfileClick = await activeRoomNow();
+    await page.evaluate(() => {
+      const row = [...document.querySelectorAll('#contact-list .contact-item')].find((node) =>
+        /Bob Li/.test(node.innerText),
+      );
+      row?.querySelector('.avatar')?.click();
+    });
+    await page.waitForSelector('.modal .profile-view', { timeout: 5_000 });
+    check(
+      (await page.$eval('.modal-title', (n) => n.textContent)).includes('@') &&
+        (await activeRoomNow()) === roomBeforeProfileClick,
+      'left-clicking a contact avatar opens their profile without opening a DM',
+    );
+    await page.keyboard.press('Escape');
+    await sleep(200);
     check(
       await page.$eval('#rail-contacts', (node) => node.classList.contains('active')),
       'Contacts rail button is active',
@@ -366,6 +417,31 @@ async function main() {
       }),
       'room info drawer lists all participants including tools',
     );
+    check(
+      await page.evaluate(() =>
+        [...document.querySelectorAll('#drawer button')].some((node) =>
+          /Edit group/i.test(node.textContent),
+        ),
+      ),
+      'group drawer offers an Edit group button',
+    );
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#drawer button')]
+        .find((node) => /Edit group/i.test(node.textContent))
+        ?.click();
+    });
+    await page.waitForSelector('.modal .member-checks', { timeout: 5_000 });
+    check(
+      await page.evaluate(
+        () =>
+          Boolean(document.querySelector('.modal input[maxlength="60"]')) &&
+          Boolean(document.querySelector('.modal input[maxlength="200"]')) &&
+          document.querySelectorAll('.modal .member-checks input[type="checkbox"]').length >= 2,
+      ),
+      'edit group modal edits fields and members',
+    );
+    await page.keyboard.press('Escape');
+    await sleep(200);
     await page.evaluate(() => document.querySelector('#drawer .drawer-head .icon-btn').click());
     await sleep(200);
 
@@ -878,7 +954,10 @@ async function main() {
       await page.setRequestInterception(false);
       await page.evaluate(() => document.querySelector('.agent-failure .btn.primary').click());
       await page.waitForFunction(
-        (text) => [...document.querySelectorAll('.msg-row')].some((node) => node.innerText.includes(text)),
+        (text) =>
+          [...document.querySelectorAll('.msg-row')].some((node) =>
+            node.innerText.includes(text),
+          ) && !document.querySelector('.agent-failure'),
         { timeout: 10_000 },
         rescueText,
       );

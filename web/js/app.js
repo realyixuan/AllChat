@@ -77,6 +77,10 @@ const scrollMemory = new Map();
 let typingStopTimer = null;
 let lastTypingSent = 0;
 let observedRoomId = null;
+// IME state: confirming a Chinese/Japanese candidate with Enter fires a
+// keydown that must not send the message.
+let imeComposing = false;
+let compositionEndedAt = 0;
 
 
 // ---------------------------------------------------------------------------
@@ -249,6 +253,13 @@ function bindDom() {
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
   dom.composer.addEventListener('input', onComposerInput);
   dom.composer.addEventListener('keydown', onComposerKeyDown);
+  dom.composer.addEventListener('compositionstart', () => {
+    imeComposing = true;
+  });
+  dom.composer.addEventListener('compositionend', () => {
+    imeComposing = false;
+    compositionEndedAt = performance.now();
+  });
   dom.composer.addEventListener('click', () => updateMentionPop());
   dom.composer.addEventListener('blur', () => {
     setTimeout(() => hideMentionPop(), 120);
@@ -1159,6 +1170,14 @@ function renderContacts() {
 
 function contactRow(user) {
   const isTool = user.kind === 'tool';
+  const avatar = avatarEl(user, { size: 36, showStatus: true, online: isOnline(user) });
+  avatar.style.cursor = 'pointer';
+  avatar.title = t('profile.view');
+  avatar.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (window.innerWidth <= 900) closeSidebar();
+    openProfile(user.id);
+  });
   const row = el(
     'div',
     {
@@ -1190,7 +1209,7 @@ function contactRow(user) {
       },
     },
     [
-      avatarEl(user, { size: 36, showStatus: true, online: isOnline(user) }),
+      avatar,
       el('div', { class: 'contact-main' }, [
         el('div', { class: 'contact-name' }, [
           el('span', { text: user.displayName }),
@@ -1329,6 +1348,82 @@ function groupMenuItems(room) {
     items.push({ separator: true }, { label: t('room.delete'), onSelect: () => void deleteGroup(room) });
   }
   return items;
+}
+
+function openEditGroup(roomId) {
+  const room = getRoom(roomId);
+  if (!room || room.type !== 'group') return;
+  const isCreator = room.createdBy === state.meId;
+  // The creator cannot remove themselves; other members cannot remove anyone
+  // (the relay enforces this too). Everyone can add new members and edit the
+  // group's name and topic.
+  const lockedIds = new Set(isCreator ? [room.createdBy] : room.memberIds);
+  const checklist = memberChecklist([...state.users.values()], room.memberIds, { lockedIds });
+  const nameInput = el('input', {
+    type: 'text',
+    value: room.name,
+    maxlength: '60',
+    placeholder: t('room.namePlaceholder'),
+  });
+  const topicInput = el('input', {
+    type: 'text',
+    value: room.topic || '',
+    maxlength: '200',
+    placeholder: t('room.topicPlaceholder'),
+  });
+  const memberCount = el('span', { class: 'member-count' });
+  const refreshCount = () => {
+    memberCount.textContent = t('room.membersSelected', { count: checklist.values().length });
+  };
+  checklist.node.addEventListener('change', refreshCount);
+  refreshCount();
+  const footer = el('div', { style: { display: 'flex', gap: '8px' } }, [
+    el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
+    el('button', {
+      class: 'btn primary',
+      text: t('common.save'),
+      onclick: async () => {
+        const memberIds = checklist.values();
+        if (memberIds.length < 2) return toast(t('room.pickTwo'), 'warn');
+        try {
+          const data = await api(`/api/rooms/${encodeURIComponent(roomId)}`, {
+            method: 'PATCH',
+            body: {
+              name: nameInput.value.trim() || room.name,
+              topic: topicInput.value.trim(),
+              memberIds,
+            },
+          });
+          state.rooms.set(data.room.id, data.room);
+          modal.close();
+          renderDrawer();
+          renderHeader();
+          renderRoomList();
+          toast(t('room.updated'), 'success');
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      },
+    }),
+  ]);
+  const modal = openModal({
+    title: t('room.edit'),
+    subtitle: `#${room.name}`,
+    body: el('div', { class: 'form-grid' }, [
+      el('div', { class: 'field full' }, [el('label', { text: t('room.name') }), nameInput]),
+      el('div', { class: 'field full' }, [el('label', { text: t('room.topic') }), topicInput]),
+      el('div', { class: 'field full' }, [
+        el('div', { class: 'members-head' }, [
+          el('label', { text: t('common.members') }),
+          memberCount,
+        ]),
+        checklist.node,
+        !isCreator ? el('div', { class: 'hint', text: t('room.editHint') }) : null,
+      ]),
+    ]),
+    footer,
+  });
+  modal.dialog.classList.add('group-edit-modal');
 }
 
 async function deleteGroup(room) {
@@ -1567,9 +1662,13 @@ function renderDrawer() {
             }),
           ])
         : null;
+    const memberAvatar = avatarEl(user, { size: 34, showStatus: true, online: isOnline(user) });
+    memberAvatar.style.cursor = 'pointer';
+    memberAvatar.title = t('profile.view');
+    memberAvatar.addEventListener('click', () => openProfile(user.id));
     return el('div', { class: 'member-row' }, [
-      avatarEl(user, { size: 34, showStatus: true, online: isOnline(user) }),
-      el('div', { class: 'member-copy' }, [
+      memberAvatar,
+      el('div', { class: 'member-copy member-copy-click', onclick: () => openProfile(user.id) }, [
         el('div', { class: 'member-name' }, [
           el('span', { text: user.displayName }),
           user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
@@ -1607,8 +1706,8 @@ function renderDrawer() {
         ? el('button', {
             class: 'btn',
             style: { marginTop: '16px' },
-            text: t('room.addMembers'),
-            onclick: () => openAddMembers(room.id),
+            text: t('room.edit'),
+            onclick: () => openEditGroup(room.id),
           })
         : null,
       room.type === 'group' && room.createdBy === state.meId
@@ -1958,9 +2057,7 @@ function buildMessageRow(message) {
   const avatar = avatarEl(author, { size: 36, showStatus: false });
   avatar.style.cursor = 'pointer';
   avatar.title = `${author.displayName}${author.role ? ` · ${author.role}` : ''}`;
-  avatar.addEventListener('click', () => {
-    if (author.id !== state.meId) toast(t('profile.onlySelf'), 'info');
-  });
+  avatar.addEventListener('click', () => openProfile(author.id));
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
 
   const meta = el('div', { class: 'msg-meta' }, [
@@ -2388,6 +2485,11 @@ function onComposerInput() {
 }
 
 function onComposerKeyDown(event) {
+  // While an IME is composing, Enter confirms the candidate (and arrows/Escape
+  // navigate it); never send or pick a mention from that keydown.
+  if (imeComposing || event.isComposing || event.keyCode === 229) return;
+  // Safari can fire the confirming Enter just after compositionend.
+  if (event.key === 'Enter' && performance.now() - compositionEndedAt < 80) return;
   if (state.mention.open) {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
@@ -2769,25 +2871,41 @@ function closeSidebar() {
 // Modals: new room, add members, team, user/tool editor
 // ---------------------------------------------------------------------------
 
-function memberChecklist(users, selectedIds, { include } = {}) {
+function memberChecklist(users, selectedIds, { include, lockedIds } = {}) {
   const box = el('div', { class: 'member-checks' });
+  const locked = lockedIds instanceof Set ? lockedIds : new Set(lockedIds || []);
   const candidates = users.filter((u) => (include ? include(u) : true));
   if (!candidates.length) box.append(el('div', { class: 'empty-state', text: t('room.nobodyLeft') }));
   for (const user of candidates) {
-    const checkbox = el('input', { type: 'checkbox', value: user.id, checked: selectedIds.includes(user.id) });
+    const isLocked = locked.has(user.id);
+    const checkbox = el('input', {
+      type: 'checkbox',
+      value: user.id,
+      checked: selectedIds.includes(user.id),
+      disabled: isLocked,
+    });
+    const roleText =
+      user.role && user.role !== 'Tool' ? user.role : user.description || '';
     box.append(
-      el('label', { class: 'check-row' }, [
-        checkbox,
-        avatarEl(user, { size: 28 }),
-        el('div', { class: 'cr-main' }, [
-          el('div', { class: 'cr-name', text: user.displayName }),
-          el('div', {
-            class: 'cr-role',
-            text: `${user.kind === 'tool' ? 'Tool · ' : ''}${user.role || ''} @${user.handle}`,
-          }),
-        ]),
-        user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
-      ]),
+      el(
+        'label',
+        {
+          class: `check-row${isLocked ? ' locked' : ''}`,
+          title: isLocked ? t('room.memberLocked') : undefined,
+        },
+        [
+          checkbox,
+          avatarEl(user, { size: 30 }),
+          el('div', { class: 'cr-main' }, [
+            el('div', { class: 'cr-name', text: user.displayName }),
+            el('div', {
+              class: 'cr-role',
+              text: [roleText, `@${user.handle}`].filter(Boolean).join(' · '),
+            }),
+          ]),
+          user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
+        ],
+      ),
     );
   }
   return {
@@ -2846,46 +2964,6 @@ function openNewRoom() {
       ]),
     ]),
     footer,
-  });
-}
-
-function openAddMembers(roomId) {
-  const room = getRoom(roomId);
-  if (!room) return;
-  const candidates = [...state.users.values()].filter((u) => !room.memberIds.includes(u.id));
-  if (!candidates.length) {
-    toast(t('room.everyoneAlreadyIn'), 'info');
-    return;
-  }
-  const checklist = memberChecklist(candidates, []);
-  const modal = openModal({
-    title: `Add members to #${room.name}`,
-    body: el('div', {}, [checklist.node]),
-    footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
-      el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
-      el('button', {
-        class: 'btn primary',
-        text: t('common.add'),
-        onclick: async () => {
-          const next = checklist.values();
-          if (!next.length) return toast(t('room.pickOne'), 'warn');
-          try {
-            const data = await api(`/api/rooms/${encodeURIComponent(roomId)}`, {
-              method: 'PATCH',
-              body: { memberIds: [...room.memberIds, ...next] },
-            });
-            state.rooms.set(data.room.id, data.room);
-            modal.close();
-            renderDrawer();
-            renderHeader();
-            renderRoomList();
-            toast(t('room.membersAdded'), 'success');
-          } catch (error) {
-            toast(error.message, 'error');
-          }
-        },
-      }),
-    ]),
   });
 }
 

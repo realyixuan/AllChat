@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.42 · **Status:** Implemented (v0.10.0, Python) · **Last updated:** 2026-12-13
+> **Version:** 1.49 · **Status:** Implemented (v0.10.13, Python) · **Last updated:** 2026-12-14
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -139,6 +139,12 @@ AllChat closes that gap by making agents and tools first-class room participants
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
 - A group can be deleted by its creator; deletion also removes its messages, agent
   sessions for that room, read markers, and notifies the members live.
+- A group's **Edit group** dialog (room drawer) edits the name, topic and
+  membership. The creator can remove members (people or tools) but not
+  themselves; non-creators can edit fields and add members, while existing
+  members are locked in the dialog. A removed member loses access at once
+  (their per-room agent session and read marker are cleared, and their open tab
+  receives `room:removed`).
 - A DM is displayed with **the other participant's name** (relative to you), not
   the stored "A & B" name; the self-chat shows **your own display name** (no special
   "You" label).
@@ -293,7 +299,7 @@ intended.
 
 - Three-part layout: conversation list, chat pane, composer.
 - Bubbles: others left in white with an emoji avatar/name/role on a light grey
-  canvas; self right in WeChat green (`#95ec69`). Incoming agent replies use the
+  canvas; self right in a more-blue bubble (`#b9d6ff`, border `#9ec3fb`). Incoming agent replies use the
   same white bubble as people; the `via agent` chip carries the distinction. In your
   own one-member chat, your agent's replies render on the left like another
   participant (avatar, name, role, `via agent`); tools are bordered terminal cards;
@@ -581,7 +587,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | DELETE | `/api/users/:id` | delete my account, or a tool in my team |
 | GET | `/api/rooms` | rooms you belong to + last message |
 | POST | `/api/rooms` | create group/DM, or a one-member self-chat |
-| PATCH | `/api/rooms/:id` | rename, change members |
+| PATCH | `/api/rooms/:id` | rename, add members; only the group creator can remove members |
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | POST | `/api/rooms/:id/messages` | send message (triggers routing); an empty reply returns `suppressed: true`, not an error |
@@ -605,8 +611,8 @@ team; presence lists only show teammates.
 
 - **Palette**: white surfaces (`#ffffff`), grey chrome (`#f6f8fa`), chat canvas
   `#f2f2f3`, hairline borders (`#d8dee6`), one blue accent (`#2f6fed`), text
-  `#1f2328`, muted `#656d76`. Bubbles are flat: others white, self WeChat green
-  `#95ec69`, agents `#f7f4fd`; no tails or shadows. Radii stay between 6 and 8 px.
+  `#1f2328`, muted `#656d76`. Bubbles are flat: others white, self blue
+  `#b9d6ff` (border `#9ec3fb`), agents `#f7f4fd`; no tails or shadows. Radii stay between 6 and 8 px.
 - **Instant jump**: the log uses `scroll-behavior: auto`, so the newest message
   appears immediately when sending instead of animating through the backlog.
 - **Incremental rendering**: the message list is appended to, not rebuilt. A send
@@ -884,6 +890,11 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.49 | 2026-12-14 | Left-clicking a user's avatar now opens their profile: message avatars (own profile editor or read-only card for others), contact-list avatars (without opening the DM), and room-drawer member avatars/names (member rows keep their DM button). Version 0.10.13. |
+| 1.48 | 2026-12-14 | The `TOOL` badge is neutral: grey text, transparent background and a hairline border instead of the warm yellow tint. Version 0.10.12. |
+| 1.47 | 2026-12-14 | Group editing dialog: the room drawer has an **Edit group** button that opens a compact modal to change the group name, topic and members via a styled checklist (custom checkboxes, selected-row tint, selected count, locked-member hints). The creator can uncheck/remove members (their own row is locked); non-creators can add members and edit fields but existing members are locked. The relay rejects removals by non-creators (403), refuses removing the creator, clears the removed member's per-room agent session/read marker and sends them `room:removed`; the group must keep at least two members. Version 0.10.11. |
+| 1.46 | 2026-12-14 | IME fix: pressing Enter to confirm a Chinese/Japanese candidate no longer sends the message (or picks a mention). The composer ignores keydowns while `compositionstart`…`compositionend` is active, when `isComposing`/keyCode 229 is set, and for 80 ms after composition ends (Safari). Version 0.10.8. |
+| 1.45 | 2026-12-14 | Own message bubbles use the deeper blue `#b9d6ff` (border `#9ec3fb`, agent gradient from `#d9ebff`); message bubble text is 13.5 px with line-height 1.55. Everything else stays as before. Version 0.10.7. |
 | 1.42 | 2026-12-13 | Added the confined filesystem tool (`tools/files_tool.py`). Configure a tool user with `command: python3 tools/files_tool.py` and `cwd: /allowed/dir`; add it to a room and the agent can `ls`, `read`, `write`, `append`, `mkdir`, `rm`, `mv`, `cp`, `grep` and `stat` inside that directory. The tool runs on the relay host, so the agent process can stay isolated (container/other user) and see only the tool replies. Paths are confined to `cwd` (no absolute/`..`/escaping-symlink access), reads/writes cap at 256 KB. Version 0.10.0. |
 | 1.41 | 2026-12-13 | Polished the group-triage waiting zone: a transparent row (no card background) with a sparkle label (*Agents deciding*) and compact name-only pill chips (*waiting* / *thinking* with animated dots), a short fade-in, and wrapping on narrow screens. Version 0.9.5. |
 | 1.40 | 2026-12-13 | Stop accidental tool execution from agent prose. An agent's tool call now has to start its own line (a leading markdown list marker is allowed); a tool mentioned mid-sentence, such as "the same one @ci reports on", no longer runs with the whole sentence as its command. Human messages can still mention a tool anywhere. The prompt also tells agents to use `@tool` in backticks when discussing a tool. Version 0.9.2. |

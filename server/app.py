@@ -231,6 +231,15 @@ def create_app(
         background.add(task)
         task.add_done_callback(background.discard)
 
+    def purge_room_state(user: dict, room_id: str) -> None:
+        """Drop a user's per-room agent session and read marker."""
+        sessions = (user.get("agent") or {}).get("sessions")
+        if isinstance(sessions, dict):
+            sessions.pop(room_id, None)
+        reads = user.get("reads")
+        if isinstance(reads, dict):
+            reads.pop(room_id, None)
+
     def remove_local_avatar(image_url: str) -> None:
         """Delete an uploaded avatar file when a profile stops using it."""
         if not isinstance(image_url, str) or not image_url.startswith(AVATAR_PREFIX):
@@ -1208,28 +1217,54 @@ def create_app(
     @app.patch("/api/rooms/{room_id}")
     async def patch_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        room = _room_for_member(store, room_id, actor(request))
+        user = actor(request)
+        room = _room_for_member(store, room_id, user)
         body = await _read_json(request)
+        new_name = None
         if body.get("name") is not None and room.get("type") == "group":
-            room["name"] = as_string(body["name"], 60) or room["name"]
+            new_name = as_string(body["name"], 60) or room["name"]
+        new_topic = None
         if body.get("topic") is not None:
-            room["topic"] = as_string(body["topic"], 200)
+            new_topic = as_string(body["topic"], 200)
+        removed_ids: list[str] = []
         if isinstance(body.get("memberIds"), list):
+            previous = list(room.get("memberIds") or [])
             members: list[str] = []
             for member in body["memberIds"]:
                 candidate = store.user_by_id(member)
                 if candidate and member not in members:
                     members.append(member)
+            removed_ids = [member for member in previous if member not in members]
+            if room.get("type") == "group" and removed_ids:
+                if room.get("createdBy") != user["id"]:
+                    raise ApiError("Only the creator can remove members from this group.", 403)
+                if room.get("createdBy") in removed_ids:
+                    raise ApiError("The creator cannot be removed from the group.")
             if room.get("type") == "dm" and len(members) != 2:
                 raise ApiError("A DM keeps exactly two members.")
             if room.get("type") == "group" and len(members) < 2:
                 raise ApiError("A group needs two members.")
             room["memberIds"] = members
+            for removed_id in removed_ids:
+                removed_user = store.user_by_id(removed_id)
+                if removed_user:
+                    purge_room_state(removed_user, room_id)
+        # Apply the other edits only after membership validation succeeds.
+        if new_name is not None:
+            room["name"] = new_name
+        if new_topic is not None:
+            room["topic"] = new_topic
         store.update_room(room_id, {})
         await hub.broadcast(
             {"type": "room", "room": _room_payload(store, room)},
             user_ids=room.get("memberIds") or [],
         )
+        if removed_ids:
+            # The removed members' tabs drop the room immediately.
+            await hub.broadcast(
+                {"type": "room:removed", "roomId": room_id},
+                user_ids=removed_ids,
+            )
         return {"room": _room_payload(store, room)}
 
     @app.delete("/api/rooms/{room_id}")
@@ -1243,12 +1278,7 @@ def create_app(
             raise ApiError("Only the creator can delete this group.", 403)
         audience = list(room.get("memberIds") or [])
         for member in store.users:
-            sessions = (member.get("agent") or {}).get("sessions")
-            if isinstance(sessions, dict):
-                sessions.pop(room_id, None)
-            reads = member.get("reads")
-            if isinstance(reads, dict):
-                reads.pop(room_id, None)
+            purge_room_state(member, room_id)
         store.remove_room(room_id)
         await hub.broadcast({"type": "room:removed", "roomId": room_id}, user_ids=audience)
         return {"ok": True, "roomId": room_id}

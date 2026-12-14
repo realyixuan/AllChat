@@ -191,6 +191,61 @@ class RelayTest(unittest.TestCase):
         self.assertNotIn(room_id, {room["id"] for room in other_rooms["rooms"]})
         self.assertEqual(self.other.get(f"/api/rooms/{room_id}/messages")[0], 404)
 
+    def test_group_creator_can_remove_members(self):
+        third = Api(self.base)
+        try:
+            third.register(handle=f"removable{time.time_ns() % 100000}")
+            ids = [self.api.user["id"], self.other.user["id"], third.user["id"]]
+            status, body, _ = self.api.post(
+                "/api/rooms",
+                json={"type": "group", "name": f"remove-{time.time_ns()}", "memberIds": ids},
+            )
+            self.assertEqual(status, 201, body)
+            room_id = body["room"]["id"]
+
+            # A non-creator cannot remove anyone.
+            status, error, _ = self.other.patch(
+                f"/api/rooms/{room_id}",
+                json={"memberIds": [self.api.user["id"], self.other.user["id"]]},
+            )
+            self.assertEqual(status, 403, error)
+            self.assertIn("creator", error["error"]["message"])
+
+            # The creator cannot remove themselves.
+            status, error, _ = self.api.patch(
+                f"/api/rooms/{room_id}",
+                json={"memberIds": [self.other.user["id"], third.user["id"]]},
+            )
+            self.assertEqual(status, 400, error)
+            self.assertIn("creator", error["error"]["message"])
+
+            # The creator edits the group fields and removes the third member.
+            status, body, _ = self.api.patch(
+                f"/api/rooms/{room_id}",
+                json={
+                    "name": "Renamed group",
+                    "topic": "Edited topic",
+                    "memberIds": [self.api.user["id"], self.other.user["id"]],
+                },
+            )
+            self.assertEqual(status, 200, body)
+            self.assertNotIn(third.user["id"], body["room"]["memberIds"])
+            self.assertEqual(body["room"]["name"], "Renamed group")
+            self.assertEqual(body["room"]["topic"], "Edited topic")
+
+            # The removed member loses access immediately.
+            self.assertEqual(third.get(f"/api/rooms/{room_id}/messages")[0], 404)
+            _, rooms, _ = third.get("/api/rooms")
+            self.assertNotIn(room_id, [room["id"] for room in rooms["rooms"]])
+
+            # A group still needs at least two members.
+            status, _, _ = self.api.patch(
+                f"/api/rooms/{room_id}", json={"memberIds": [self.api.user["id"]]}
+            )
+            self.assertEqual(status, 400)
+        finally:
+            third.close()
+
     def test_empty_agent_reply_is_tolerated(self):
         status, body, _ = self.api.post(
             "/api/rooms",

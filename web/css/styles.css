@@ -6,8 +6,8 @@
   --accent: #07c160;
   --accent-dark: #06ad56;
   --accent-soft: #e7f8ee;
-  --self-bubble: #95ec69;
-  --self-bubble-edge: #8fe25f;
+  --self-bubble: #b9d6ff;
+  --self-bubble-edge: #9ec3fb;
   --bg: #f5f5f5;
   --panel: #ffffff;
   --sidebar: #ededed;
@@ -610,9 +610,9 @@ a {
 }
 
 .badge.tool {
-  color: var(--tool);
-  background: #fff0ee;
-  border: 1px solid #ffdcd6;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line);
 }
 
 .badge.me {
@@ -897,7 +897,7 @@ a {
 }
 
 .msg-row.self.dev .bubble {
-  background: linear-gradient(180deg, #a9f585 0%, var(--self-bubble) 80%);
+  background: linear-gradient(180deg, #d9ebff 0%, var(--self-bubble) 80%);
   box-shadow: inset -3px 0 0 rgba(124, 92, 255, 0.4), var(--bubble-shadow);
 }
 
@@ -1437,6 +1437,10 @@ a {
   line-height: 1.25;
 }
 
+.member-copy-click {
+  cursor: pointer;
+}
+
 .member-name {
   font-size: 13px;
   font-weight: 600;
@@ -1842,40 +1846,100 @@ a {
   line-height: 1.6;
 }
 
+.group-edit-modal {
+  width: min(560px, 100%);
+}
+
+.members-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.member-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: #8a94a6;
+}
+
 .member-checks {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 300px;
+  max-height: 280px;
   overflow-y: auto;
-  border: 1px solid #eee;
-  border-radius: 8px;
-  padding: 6px;
+  border: 1px solid #e7ebf0;
+  border-radius: 10px;
+  padding: 5px;
+  background: #fbfcfd;
 }
 
 .check-row {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 6px 7px;
-  border-radius: 6px;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
   cursor: pointer;
+  transition: background 0.12s;
 }
 
 .check-row:hover {
-  background: #f7f7f7;
+  background: #f1f5fb;
 }
 
-.check-row input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--accent);
+.check-row:has(input:checked) {
+  background: #f1f7ff;
+}
+
+.check-row.locked {
+  cursor: default;
+}
+
+.check-row.locked:hover {
+  background: transparent;
+}
+
+.check-row input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border: 1.5px solid #c5ccd6;
+  border-radius: 5px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.check-row input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.check-row input[type="checkbox"]:checked::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid #ffffff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) translate(-0.5px, -1px);
+}
+
+.check-row input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .check-row .cr-main {
   flex: 1;
   min-width: 0;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 .check-row .cr-name {
@@ -1885,7 +1949,7 @@ a {
 
 .check-row .cr-role {
   font-size: 10.5px;
-  color: #999;
+  color: #8a94a6;
 }
 
 .tooltest-out {
@@ -2594,8 +2658,8 @@ a {
   --accent: #2f6fed;
   --accent-dark: #2558c8;
   --accent-soft: #eef3fe;
-  --self-bubble: #95ec69;
-  --self-bubble-edge: #85dc57;
+  --self-bubble: #b9d6ff;
+  --self-bubble-edge: #9ec3fb;
   --chat-canvas: #f2f2f3;
   --bg: #ffffff;
   --panel: #ffffff;
@@ -2906,7 +2970,7 @@ body {
   background: #ffffff;
   box-shadow: none;
   padding: 7px 10px;
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.55;
 }
 
@@ -3321,9 +3385,9 @@ body {
 }
 
 .badge.tool {
-  color: #7a6417;
-  background: #fbf7ea;
-  border: 1px solid #e9dfc0;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line);
 }
 
 
