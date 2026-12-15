@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Custom tools · AllChat</title>
+    <link rel="alternate icon" href="/icon-192.png" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%232f6fed'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%232f6fed'/%3E%3C/svg%3E" />
+    <style>
+      :root {
+        --accent: #2f6fed;
+        --accent-dark: #2558c8;
+        --accent-soft: #eef3fe;
+        --text: #1f2328;
+        --text-soft: #4a5565;
+        --muted: #656d76;
+        --line: #e4e7eb;
+        --line-soft: #eef0f3;
+        --bg: #f6f8fa;
+        --panel: #ffffff;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+      body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 15px; line-height: 1.6; }
+
+      .topbar {
+        position: sticky; top: 0; z-index: 20;
+        height: 56px; padding: 0 24px;
+        display: flex; align-items: center; gap: 10px;
+        background: rgba(255, 255, 255, 0.92);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--line);
+      }
+      .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--text); text-decoration: none; font-weight: 650; font-size: 14.5px; }
+      .brand-mark { width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: #fff; display: grid; place-items: center; }
+      .brand-mark svg { width: 15px; height: 15px; }
+      .crumb { color: var(--muted); font-size: 13px; padding-left: 10px; border-left: 1px solid var(--line); margin-left: 2px; }
+      .spacer { flex: 1; }
+      .btn {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 6px 12px; border-radius: 8px;
+        border: 1px solid var(--line); background: #fff; color: var(--text);
+        font-size: 12.5px; font-weight: 550; text-decoration: none; cursor: pointer;
+      }
+      .btn:hover { background: #f2f4f7; }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .btn.primary:hover { background: var(--accent-dark); }
+
+      .layout {
+        max-width: 1160px; margin: 0 auto; padding: 26px 24px 64px;
+        display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px;
+      }
+      .toc { position: sticky; top: 82px; align-self: start; max-height: calc(100dvh - 100px); overflow-y: auto; padding-left: 12px; border-left: 2px solid var(--line); }
+      .toc-title { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #8a94a6; margin-bottom: 8px; }
+      .toc a { display: block; padding: 3px 0; color: var(--muted); font-size: 12.5px; line-height: 1.4; text-decoration: none; }
+      .toc a:hover { color: var(--accent); }
+      .toc a.lvl-3 { padding-left: 12px; font-size: 12px; color: #8a94a6; }
+      .toc a.active { color: var(--accent); font-weight: 600; }
+
+      .content {
+        background: var(--panel); border: 1px solid var(--line);
+        border-radius: 14px; padding: 30px 38px 42px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+        min-width: 0;
+      }
+      .hero { padding-bottom: 18px; }
+      .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: var(--accent); }
+      .hero h1 { font-size: 30px; line-height: 1.2; margin: 8px 0 8px; letter-spacing: -0.015em; }
+      .hero p { margin: 0; color: var(--text-soft); font-size: 14.5px; max-width: 640px; }
+      .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+      .chip { font-size: 11px; color: #4a5565; background: #f4f6f9; border: 1px solid #e7ebf0; border-radius: 999px; padding: 2px 9px; }
+
+      #doc { border-top: 1px solid var(--line-soft); padding-top: 6px; }
+      #doc > p:first-of-type { font-size: 14.5px; color: var(--text-soft); }
+      #doc h2 { font-size: 19px; margin: 30px 0 10px; padding-top: 20px; border-top: 1px solid var(--line-soft); letter-spacing: -0.01em; scroll-margin-top: 72px; }
+      #doc h3 { font-size: 15px; margin: 22px 0 6px; scroll-margin-top: 72px; }
+      #doc p { margin: 10px 0; font-size: 14px; line-height: 1.68; color: #2b3038; }
+      #doc a { color: var(--accent); text-decoration: none; }
+      #doc a:hover { text-decoration: underline; }
+      #doc strong { color: var(--text); font-weight: 650; }
+      #doc ul, #doc ol { margin: 8px 0 14px; padding-left: 22px; }
+      #doc li { margin: 4px 0; font-size: 14px; line-height: 1.62; }
+      #doc li > p { margin: 4px 0; }
+      #doc code {
+        font-family: var(--mono); font-size: 0.87em;
+        background: #f1f3f6; color: #1f2328;
+        padding: 1px 5px; border-radius: 4px;
+      }
+      #doc pre {
+        position: relative; margin: 12px 0 18px; padding: 14px 16px;
+        background: #1f2330; color: #e8eaf0;
+        border-radius: 10px; overflow-x: auto;
+        font-size: 12.6px; line-height: 1.55;
+      }
+      #doc pre code { background: transparent; padding: 0; color: inherit; font-size: inherit; }
+      .copy-code {
+        position: absolute; top: 8px; right: 8px;
+        border: 1px solid rgba(255,255,255,0.16);
+        background: rgba(255,255,255,0.08); color: #cfd3df;
+        font-family: var(--font); font-size: 10.5px;
+        padding: 3px 7px; border-radius: 5px; cursor: pointer;
+        opacity: 0; transition: opacity 0.12s, background 0.12s;
+      }
+      #doc pre:hover .copy-code, .copy-code:focus { opacity: 1; }
+      .copy-code:hover { background: rgba(255,255,255,0.16); }
+      #doc table { width: 100%; border-collapse: collapse; margin: 12px 0 18px; font-size: 12.8px; }
+      #doc th, #doc td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+      #doc th { background: #f6f8fa; font-weight: 600; color: #374151; }
+      #doc tr:nth-child(even) td { background: #fbfcfd; }
+      #doc blockquote {
+        margin: 12px 0; padding: 10px 14px;
+        background: #f6f9ff; border-left: 3px solid var(--accent);
+        border-radius: 0 8px 8px 0; color: #3d4a5c;
+      }
+      #doc blockquote p { margin: 0; }
+      #doc hr { border: 0; border-top: 1px solid var(--line-soft); margin: 20px 0; }
+      .footer-note { margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 12px; }
+
+      @media (max-width: 900px) {
+        .layout { grid-template-columns: 1fr; padding: 16px 12px 40px; }
+        .toc { display: none; }
+        .content { padding: 22px 18px 30px; border-radius: 12px; }
+        .hero h1 { font-size: 26px; }
+        #doc h2 { font-size: 18px; }
+        .crumb { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 0 1 4 13.5v-7Z" fill="currentColor"/></svg>
+        </span>
+        <span>AllChat</span>
+      </a>
+      <span class="crumb">Custom tool guide</span>
+      <span class="spacer"></span>
+      <a class="btn" href="/">← Back to chat</a>
+    </header>
+
+    <div class="layout">
+      <aside class="toc">
+        <div class="toc-title">On this page</div>
+        <nav id="toc"></nav>
+      </aside>
+
+      <main class="content">
+        <div class="hero">
+          <div class="eyebrow">Guide</div>
+          <h1>Write your own tool</h1>
+          <p>A tool is a participant in AllChat that runs a command on the relay host when someone mentions it — by a person or by an agent. Add one from the Contacts panel and call it from any room.</p>
+          <div class="chips">
+            <span class="chip">Runs on the relay host</span>
+            <span class="chip">Reads ALLCHAT_COMMAND</span>
+            <span class="chip">Markdown output</span>
+            <span class="chip">20 s default timeout</span>
+          </div>
+        </div>
+        <article id="doc"><p>A <strong>tool</strong> is a participant like a person or an agent, but instead of a browser
+or an LLM it runs a command on the <strong>relay host</strong> when it is <code>@mentioned</code>.</p>
+<pre><code class="language-text">You: @wordcount the quick brown fox
+Tool: 4 words, 19 characters
+</code></pre>
+<p>This guide explains how to add one, how the relay invokes it, and what the
+script needs to read and return.</p>
+<hr>
+<h2>1. Quick start</h2>
+<h3>Create the tool in the UI</h3>
+<ol>
+<li>Open <strong>Contacts</strong> in the left rail and click <strong>+ Create tool</strong>.</li>
+<li>Fill in the whole tool in one dialog:<ul>
+<li><strong>Handle</strong> — lowercase, 2–32 chars (<code>wordcount</code>)</li>
+<li><strong>Display name</strong> — shown in messages (<code>Word count</code>)</li>
+<li><strong>Role / description</strong> — the description is included in the agent prompt,
+so write how to call the tool (e.g. “Count words in the rest of the line”)</li>
+<li><strong>Mode</strong> — choose how the tool is defined (only the fields for that mode are shown):<ul>
+<li><strong>Write code</strong> (default): write the tool directly in the dark code editor.
+Pick <strong>Language</strong> (Python or Bash); the editor starts with a starter
+template (<strong>Starter template</strong> resets it). The relay saves it under
+<code>data/tools/&lt;tool-id&gt;.py</code> or <code>.sh</code> and runs it with <code>python3</code> or <code>bash</code>
+automatically — no command template is needed.</li>
+<li><strong>Command template</strong>: run an existing script or a custom shell command,
+e.g. <code>python3 /home/me/tools/wordcount.py</code>. Supports <code>{command}</code> and the
+other placeholders below.</li>
+</ul>
+</li>
+<li><strong>Working directory</strong> (<code>cwd</code>) — the process starts there; relative paths in
+a command template resolve from this directory (defaults to the project root)</li>
+<li><strong>Timeout</strong> — 1–120 seconds (default 20 s)</li>
+<li>there is also a <strong>How to write a custom tool →</strong> link to this guide.</li>
+</ul>
+</li>
+<li>After creating it, click the tool’s avatar/name (or right-click → <strong>View profile</strong>)
+to open the tool editor, change any field, and use the <strong>Test runner</strong> to run a
+sample message without posting it to a room.</li>
+<li>Add the tool to a group:<ul>
+<li>while creating a room, tick the tool in the member checklist, or</li>
+<li>open the group’s <strong>Edit group</strong> dialog and tick it.</li>
+</ul>
+</li>
+</ol>
+<h3>Create the tool through the API</h3>
+<pre><code class="language-http">POST /api/users
+Cookie: allchat_session=…
+Content-Type: application/json
+
+{
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;handle&quot;: &quot;wordcount&quot;,
+  &quot;displayName&quot;: &quot;Word count&quot;,
+  &quot;role&quot;: &quot;Tool&quot;,
+  &quot;description&quot;: &quot;Count words. Usage: @wordcount &lt;text&gt;&quot;,
+  &quot;avatar&quot;: { &quot;emoji&quot;: &quot;🔢&quot; },
+  &quot;tool&quot;: {
+    &quot;mode&quot;: &quot;command&quot;,
+    &quot;command&quot;: &quot;python3 /home/me/tools/wordcount.py&quot;,
+    &quot;cwd&quot;: &quot;/home/me&quot;,
+    &quot;timeoutMs&quot;: 20000,
+    &quot;description&quot;: &quot;Count words in the text after the mention.&quot;
+  }
+}
+</code></pre>
+<p>For an inline script use <code>&quot;mode&quot;: &quot;code&quot;</code> with <code>language</code> (<code>python</code> or <code>bash</code>)
+and <code>code</code>; the relay writes the script under <code>data/tools/</code> and runs it with
+<code>python3</code> / <code>bash</code> automatically:</p>
+<pre><code class="language-json">{
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;handle&quot;: &quot;echo&quot;,
+  &quot;displayName&quot;: &quot;Echo&quot;,
+  &quot;tool&quot;: {
+    &quot;mode&quot;: &quot;code&quot;,
+    &quot;language&quot;: &quot;python&quot;,
+    &quot;code&quot;: &quot;import os\nprint(os.environ.get(&#39;ALLCHAT_COMMAND&#39;, &#39;&#39;))&quot;
+  }
+}
+</code></pre>
+<p><code>mode</code> is <code>code</code> or <code>command</code>. If omitted, it defaults to <code>code</code> when <code>code</code>
+is present, otherwise <code>command</code>. Switching modes in the editor keeps the saved
+code, so you can move between an inline script and a custom command without
+losing it.</p>
+<p>Edit it later with <code>PATCH /api/users/:id</code> (same <code>tool</code> object) and run a dry
+test with <code>POST /api/tools/:id/test</code>:</p>
+<pre><code class="language-json">{ &quot;text&quot;: &quot;@wordcount hello world&quot; }
+</code></pre>
+<p>The test endpoint returns:</p>
+<pre><code class="language-json">{
+  &quot;result&quot;: { &quot;exitCode&quot;: 0, &quot;durationMs&quot;: 42, &quot;stdout&quot;: &quot;2 words&quot;, &quot;stderr&quot;: &quot;&quot;, &quot;timedOut&quot;: false },
+  &quot;output&quot;: &quot;2 words&quot;
+}
+</code></pre>
+<hr>
+<h2>2. How the relay invokes a tool</h2>
+<p>When a message mentions <code>@wordcount</code>, the relay:</p>
+<ol>
+<li>Strips the mention to get the <strong>command text</strong>:<ul>
+<li>human message: the whole message minus mentions</li>
+<li>agent message: only the call line (the line that starts with <code>@wordcount</code>)</li>
+</ul>
+</li>
+<li>Runs the <strong>command template</strong> through <code>/bin/bash -c</code>, with:<ul>
+<li><code>cwd</code> = the tool’s working directory (or the project root)</li>
+<li><code>stdin</code> = <code>/dev/null</code></li>
+<li>a fresh copy of the environment + the <code>ALLCHAT_*</code> variables below</li>
+<li>a new process group, killed if the timeout expires</li>
+</ul>
+</li>
+<li>Captures <code>stdout</code> and <code>stderr</code> (ANSI codes stripped, each truncated to 16 KB)</li>
+<li>Posts the output back into the room as a <code>tool</code> message with
+<code>meta.tool = { command, exitCode, durationMs, timedOut, truncated }</code></li>
+<li>If the tool was replying to an <strong>agent’s</strong> message, the agent gets a
+<code>tool-result</code> job so it can read the output and finish its answer.</li>
+</ol>
+<h3>Environment variables</h3>
+<p>Every invocation receives these variables:</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>ALLCHAT_COMMAND</code></td>
+<td>The command text (mentions removed)</td>
+</tr>
+<tr>
+<td><code>ALLCHAT_MESSAGE</code></td>
+<td>The full original message, including mentions and newlines</td>
+</tr>
+<tr>
+<td><code>ALLCHAT_ROOM</code></td>
+<td>Room name</td>
+</tr>
+<tr>
+<td><code>ALLCHAT_ROOM_ID</code></td>
+<td>Room id</td>
+</tr>
+<tr>
+<td><code>ALLCHAT_FROM</code></td>
+<td>Sender’s handle (<code>alice</code>, <code>tester2</code>, …)</td>
+</tr>
+<tr>
+<td><code>ALLCHAT_FROM_ID</code></td>
+<td>Sender’s user id</td>
+</tr>
+</tbody></table>
+<p>The tool’s own environment is inherited from the relay process as well, so a
+tool script can read <code>PATH</code>, <code>HOME</code>, etc. Do not put secrets in the relay’s
+environment if you install untrusted tools.</p>
+<h3>Template placeholders</h3>
+<p>The command template can also embed any of the six values directly:</p>
+<table>
+<thead>
+<tr>
+<th>Placeholder</th>
+<th>Example template</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>{command}</code></td>
+<td><code>python3 tools/echo.py {command}</code></td>
+</tr>
+<tr>
+<td><code>{message}</code></td>
+<td><code>python3 tools/save.py {message}</code></td>
+</tr>
+<tr>
+<td><code>{room}</code>, <code>{roomId}</code>, <code>{from}</code>, <code>{fromId}</code></td>
+<td><code>python3 tools/log.py {room} {from}</code></td>
+</tr>
+</tbody></table>
+<p>Values are shell-quoted by the relay before substitution. Most built-in tools
+leave the template plain (<code>python3 tools/redis_tool.py</code>) and read
+<code>ALLCHAT_COMMAND</code> themselves — that is simpler and avoids shell interpolation.</p>
+<hr>
+<h2>3. Writing the script</h2>
+<p>A tool is any executable program. Use the exit code to signal success
+(<code>0</code>), failure (<code>1</code>) or a bad command (<code>2</code>). Put human-readable output on
+<code>stdout</code>; the room renders it as Markdown.</p>
+<h3>Python example</h3>
+<p>You can paste this straight into the Create tool dialog with <strong>Mode: Write
+code</strong> and <strong>Language: Python</strong>, or save it as <code>/home/me/tools/wordcount.py</code>
+and use <strong>Mode: Command template</strong> to point at it.</p>
+<p><code>/home/me/tools/wordcount.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;Count words in the text after the @wordcount mention.&quot;&quot;&quot;
+
+import os
+import sys
+
+raw = (os.environ.get(&quot;ALLCHAT_COMMAND&quot;) or &quot;&quot;).strip()
+if not raw or raw.lower() in (&quot;help&quot;, &quot;help?&quot;):
+    print(&quot;Usage: `@wordcount &lt;text&gt;` — counts words and characters.&quot;)
+    raise SystemExit(0)
+
+words = len(raw.split())
+chars = len(raw)
+print(f&quot;**{words}** words, **{chars}** characters.&quot;)
+</code></pre>
+<p>Create the tool with command <code>python3 /home/me/tools/wordcount.py</code>.
+Use an <strong>absolute path</strong> if you also set <code>cwd</code> to a directory that does not
+contain the script.</p>
+<h3>Shell example</h3>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# stat.sh — report file metadata under the working directory
+set -eu
+path=&quot;${ALLCHAT_COMMAND:-.}&quot;
+ls -ld -- &quot;$path&quot;
+</code></pre>
+<p>Command template: <code>bash /home/me/tools/stat.sh</code></p>
+<h3>Using the full message</h3>
+<p>For multi-line input (for example a <code>write</code> tool), read
+<code>ALLCHAT_MESSAGE</code> and drop the call line:</p>
+<pre><code class="language-python">message = os.environ.get(&quot;ALLCHAT_MESSAGE&quot;, &quot;&quot;)
+lines = message.splitlines()
+body = &quot;\n&quot;.join(lines[1:])  # everything after the @tool line
+</code></pre>
+<p>The built-in <a href="https://github.com/realyixuan/AllChat/blob/dev/tools/files_tool.py" target="_blank" rel="noopener"><code>tools/files_tool.py</code></a> does this and also
+unwraps a fenced code block.</p>
+<hr>
+<h2>4. Mention rules</h2>
+<ul>
+<li><p><strong>Humans</strong> may mention a tool anywhere in a message:
+<code>please @wordcount this sentence</code>.</p>
+</li>
+<li><p><strong>Agents</strong> must put the call on its own line:</p>
+<pre><code class="language-text">Let me check that.
+
+@wordcount hello world
+</code></pre>
+<p>An agent’s prose mention (“the same one <code>@ci</code> reports on”) does <strong>not</strong> run the
+tool; only a line starting with the handle (optionally after <code>-</code>, <code>*</code>, <code>&gt;</code>)
+does. Use backticks to discuss a tool without calling it.</p>
+</li>
+<li><p>Mentions inside inline code or fenced code blocks are ignored for everyone.</p>
+</li>
+<li><p>Do not mention two tools in one human message: both receive the same stripped
+text. Send one tool per message, or have an agent put each call on its own
+line.</p>
+</li>
+</ul>
+<hr>
+<h2>5. Limits and concurrency</h2>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Default timeout</td>
+<td>20 s (configurable 1–120 s)</td>
+</tr>
+<tr>
+<td>Output limit</td>
+<td>16 KB per stream</td>
+</tr>
+<tr>
+<td>Input size</td>
+<td>message text capped at 20,000 characters</td>
+</tr>
+<tr>
+<td>Working directory</td>
+<td>tool’s <code>cwd</code>, or the project root</td>
+</tr>
+</tbody></table>
+<p>Concurrent invocations of the same tool (even from several rooms) are separate
+subprocesses with separate copies of the environment, so commands and outputs
+never mix. A tool that keeps state in files must protect it itself:</p>
+<ul>
+<li>use an exclusive file lock around read-modify-write (see
+<a href="https://github.com/realyixuan/AllChat/blob/dev/tools/ci_tool.py" target="_blank" rel="noopener"><code>tools/ci_tool.py</code></a>, which uses <code>fcntl.flock</code>)</li>
+<li>write files atomically (<code>tmp</code> + <code>os.replace</code>, as
+<a href="https://github.com/realyixuan/AllChat/blob/dev/tools/files_tool.py" target="_blank" rel="noopener"><code>tools/files_tool.py</code></a> does)</li>
+</ul>
+<p>Do not rely on a module-level variable or a fixed temp file name: two calls
+run at the same time.</p>
+<hr>
+<h2>6. Security</h2>
+<p>Tools run <strong>on the relay host as the relay user</strong>, with whatever filesystem and
+network access that user has. There is no sandbox around the command template.</p>
+<ul>
+<li>Only add tools you trust; anyone who can create/edit a tool in the shared
+workspace can run a command on the relay host.</li>
+<li>A tool receives the message text as <code>ALLCHAT_COMMAND</code>. Validate it against an
+allowlist (see the Redis tool) before using it in shell commands or SQL.</li>
+<li>Prefer a dedicated <code>cwd</code> for a filesystem tool and confine paths to it; the
+built-in <code>files_tool.py</code> refuses <code>..</code>, absolute paths and escaping symlinks.</li>
+<li>Do not log <code>ALLCHAT_MESSAGE</code> or environment contents to public places.</li>
+</ul>
+<hr>
+<h2>7. Troubleshooting</h2>
+<table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Likely cause</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>exit 127</code></td>
+<td>command not found or <code>cwd</code> does not exist; check the template and use an absolute script path</td>
+</tr>
+<tr>
+<td><code>Tool timed out after …</code> / exit <code>124</code></td>
+<td>increase <code>timeoutMs</code> or speed up the script</td>
+</tr>
+<tr>
+<td>Output <code>(no output)</code></td>
+<td>the script printed nothing, or wrote to a file instead of stdout</td>
+</tr>
+<tr>
+<td>Works in Test runner but not in chat</td>
+<td>the tool is not a member of the room, or the handle is misspelled in the mention</td>
+</tr>
+<tr>
+<td><code>Tool requires…</code> / no tool call from an agent</td>
+<td>the agent mentioned the tool in prose or inside code; put <code>@tool …</code> on its own line</td>
+</tr>
+<tr>
+<td>Two simultaneous calls overwrite each other</td>
+<td>add a file lock and atomic writes in the tool</td>
+</tr>
+</tbody></table>
+<p>Useful built-in examples:</p>
+<ul>
+<li><a href="https://github.com/realyixuan/AllChat/blob/dev/tools/redis_tool.py" target="_blank" rel="noopener"><code>tools/redis_tool.py</code></a> — allowlisted commands via <code>redis-cli</code></li>
+<li><a href="https://github.com/realyixuan/AllChat/blob/dev/tools/ci_tool.py" target="_blank" rel="noopener"><code>tools/ci_tool.py</code></a> — stateful mock CI with <code>flock</code> + atomic save</li>
+<li><a href="https://github.com/realyixuan/AllChat/blob/dev/tools/files_tool.py" target="_blank" rel="noopener"><code>tools/files_tool.py</code></a> — sandboxed file operations under <code>cwd</code></li>
+<li><a href="https://github.com/realyixuan/AllChat/blob/dev/tools/ops_tool.py" target="_blank" rel="noopener"><code>tools/ops_tool.py</code></a> — read-only host checks</li>
+</ul>
+</article>
+        <div class="footer-note">
+          Reference copy: <a href="https://github.com/realyixuan/AllChat/blob/dev/TOOLS.md" target="_blank" rel="noopener">TOOLS.md</a> in the repository.
+        </div>
+      </main>
+    </div>
+
+    <script>
+      (function () {
+        const doc = document.getElementById('doc');
+        const toc = document.getElementById('toc');
+
+        // Table of contents
+        const headings = [...doc.querySelectorAll('h2, h3')];
+        const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+        const links = new Map();
+        for (const heading of headings) {
+          const id = slug(heading.textContent) || 'section';
+          heading.id = id;
+          const link = document.createElement('a');
+          link.href = '#' + id;
+          link.textContent = heading.textContent;
+          link.className = heading.tagName === 'H3' ? 'lvl-3' : 'lvl-2';
+          toc.append(link);
+          links.set(id, link);
+        }
+        if (!headings.length) toc.parentElement.remove();
+
+        const observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              for (const link of links.values()) link.classList.remove('active');
+              links.get(entry.target.id)?.classList.add('active');
+            }
+          },
+          { rootMargin: '-70px 0px -70% 0px', threshold: 0 },
+        );
+        for (const heading of headings) observer.observe(heading);
+
+        // Copy buttons on code blocks
+        for (const pre of doc.querySelectorAll('pre')) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'copy-code';
+          button.textContent = 'Copy';
+          button.addEventListener('click', async () => {
+            const code = pre.querySelector('code');
+            try {
+              await navigator.clipboard.writeText(code ? code.innerText : pre.innerText);
+              button.textContent = 'Copied';
+              setTimeout(() => (button.textContent = 'Copy'), 1200);
+            } catch {
+              button.textContent = 'Failed';
+              setTimeout(() => (button.textContent = 'Copy'), 1200);
+            }
+          });
+          pre.append(button);
+        }
+      })();
+    </script>
+  </body>
+</html>

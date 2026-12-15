@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.49 · **Status:** Implemented (v0.10.13, Python) · **Last updated:** 2026-12-14
+> **Version:** 1.55 · **Status:** Implemented (v0.11.2, Python) · **Last updated:** 2026-12-15
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -88,7 +88,12 @@ AllChat closes that gap by making agents and tools first-class room participants
    agent replies **as that human** (`via agent`), so the owner can be represented
    when they are away.
 4. Tools are participants too. A tool has a script template; mentioning it runs the
-   command on the host and posts the output back into the room.
+   command on the host and posts the output back into the room. Concurrent
+   invocations of the same tool (even across several rooms) are independent
+   subprocesses with their own copy of the `ALLCHAT_*` environment, cwd, timeout
+   and process group; commands and outputs never mix. Stateful tools lock their
+   own shared state (CI uses `flock` + atomic replace; files writes via a temp
+   file + `os.replace`).
 5. Agents may call tools by mentioning them, receive the tool output, and continue.
 6. Markdown is rendered beautifully; the UI is a restrained, professional chat
    (conversation list, flat bubbles, photo/emoji avatars, unread badges, typing
@@ -247,6 +252,14 @@ Safety rules:
 
 - Tool execution is server-side (the script runs on the host).
 - Config: command template, working directory, timeout (default 20 s).
+- Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
+  a starter template) or `command` (run an existing script or custom template).
+  Only the fields for the chosen mode are shown; switching modes keeps the
+  saved code. In code mode the relay writes the script atomically to
+  `data/tools/<tool-id>.py|.sh` (0600) and sets the command to
+  `python3 <path>` / `bash <path>` automatically, follows the script path when
+  the code or language changes, and removes the file when the tool is deleted.
+  Code is capped at 32 KB.
 - The command text is the message text with all `@mentions` stripped. It is passed:
   - as env `ALLCHAT_COMMAND` (preferred, no shell-injection risk),
   - plus `ALLCHAT_MESSAGE`, `ALLCHAT_ROOM`, `ALLCHAT_ROOM_ID`, `ALLCHAT_FROM`,
@@ -256,6 +269,10 @@ Safety rules:
 - Output is truncated to 16 KB; non-zero exit codes and duration are recorded.
 - A tool reply is posted as `kind: "tool"` with `meta.tool = {command, exitCode,
   durationMs}` and rendered as a terminal card.
+
+The full authoring guide — script contract, environment variables, template
+placeholders, limits, concurrency and security — is in
+[`TOOLS.md`](./TOOLS.md).
 
 ### Filesystem tool (optional)
 
@@ -543,7 +560,10 @@ User {
   },
   reads?: { [roomId]: timestamp } // how far this user has read each room
   tool?: {                        // tools only
-    command, cwd, timeoutMs, description
+    command, cwd, timeoutMs, description,
+    mode?: "code"|"command",
+    language?: "python"|"bash",   // when inline code is stored
+    code?: string, scriptPath?: string, autoCommand?: boolean
   }
 }
 
@@ -890,6 +910,12 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.55 | 2026-12-15 | Tool creation/editing now has an explicit **Mode**: *Write code* (Language + code editor with starter template) or *Command template*. Only the fields for the selected mode are shown, removing the confusing code-plus-command pair. `tool.mode` is stored (`code` or `command`); switching modes keeps saved code, code mode auto-generates `python3`/`bash <path>`, command mode runs the given template. API and TOOLS.md / web guide updated. Version 0.11.2. |
+| 1.54 | 2026-12-15 | Write custom tools directly in the UI: the Create a tool and tool editor dialogs now have Language (Python/Bash), a Code editor with a starter template, and a Starter template button. The relay stores `tool.language`/`tool.code`, writes the script under `data/tools/<id>.py|.sh`, auto-generates the `python3`/`bash` command when the command template is omitted, updates/moves it on edits, and removes it when the tool is deleted. Command template remains for existing scripts. Version 0.11.1. |
+| 1.53 | 2026-12-15 | Full tool creation dialog: Contacts now offers **+ Create tool**, and the dialog creates the tool with handle, name, role/description, command template, working directory and timeout in one go (plus the guide link). The tool editor remains for later edits and the test runner. Updated TOOLS.md / the web guide. Version 0.10.16. |
+| 1.52 | 2026-12-15 | Added an in-app web version of the custom tool guide (`/tools.html`, served by the client node): styled article with sticky table of contents, copy buttons on code blocks, and links to the built-in tool sources. The + Tool dialog and tool editor link to it. Version 0.10.15. |
+| 1.51 | 2026-12-15 | Added [`TOOLS.md`](./TOOLS.md), a guide for adding custom tools: creating them in the UI or API, invocation rules (mentions, env vars, `{placeholders}`), writing the script, limits, concurrency and security. Linked from README and FR-6. |
+| 1.50 | 2026-12-15 | Verified concurrent tool invocations: the same tool used from several rooms/users at once runs in separate processes with isolated env and outputs; CI state uses an `flock` lock + atomic replace so parallel builds no longer lose records, and the files tool writes atomically. Added a relay concurrency test (two rooms, same tool) plus CI/files concurrency tests. Version 0.10.14. |
 | 1.49 | 2026-12-14 | Left-clicking a user's avatar now opens their profile: message avatars (own profile editor or read-only card for others), contact-list avatars (without opening the DM), and room-drawer member avatars/names (member rows keep their DM button). Version 0.10.13. |
 | 1.48 | 2026-12-14 | The `TOOL` badge is neutral: grey text, transparent background and a hairline border instead of the warm yellow tint. Version 0.10.12. |
 | 1.47 | 2026-12-14 | Group editing dialog: the room drawer has an **Edit group** button that opens a compact modal to change the group name, topic and members via a styled checklist (custom checkboxes, selected-row tint, selected count, locked-member hints). The creator can uncheck/remove members (their own row is locked); non-creators can add members and edit fields but existing members are locked. The relay rejects removals by non-creators (403), refuses removing the creator, clears the removed member's per-room agent session/read marker and sends them `room:removed`; the group must keep at least two members. Version 0.10.11. |

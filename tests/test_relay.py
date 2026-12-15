@@ -890,6 +890,174 @@ class RelayTest(unittest.TestCase):
             shutil.rmtree(workdir, ignore_errors=True)
             shutil.rmtree(outside, ignore_errors=True)
 
+    def test_same_tool_concurrent_calls_in_two_rooms_do_not_mix(self):
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": "slowecho",
+                "displayName": "Slow echo",
+                "tool": {
+                    "command": 'sleep 0.4; printf "got:%s" "$ALLCHAT_COMMAND"',
+                    "timeoutMs": 5000,
+                },
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+        status, room_a, _ = self.api.post(
+            "/api/rooms",
+            json={"name": "slow-a", "memberIds": [self.api.user["id"], tool_id]},
+        )
+        self.assertEqual(status, 201, room_a)
+        status, room_b, _ = self.other.post(
+            "/api/rooms",
+            json={"name": "slow-b", "memberIds": [self.other.user["id"], tool_id]},
+        )
+        self.assertEqual(status, 201, room_b)
+        room_a_id = room_a["room"]["id"]
+        room_b_id = room_b["room"]["id"]
+        tag = str(time.time_ns())
+
+        status, human_a, _ = self.api.post(
+            f"/api/rooms/{room_a_id}/messages", json={"text": f"@slowecho alpha-{tag}"}
+        )
+        status_b, human_b, _ = self.other.post(
+            f"/api/rooms/{room_b_id}/messages", json={"text": f"@slowecho beta-{tag}"}
+        )
+        self.assertEqual(status, 201, human_a)
+        self.assertEqual(status_b, 201, human_b)
+
+        def tool_reply(api, room_id):
+            _, listing, _ = api.get(f"/api/rooms/{room_id}/messages?limit=50")
+            return next(
+                (m for m in listing["messages"] if m["kind"] == "tool" and m["authorId"] == tool_id),
+                None,
+            )
+
+        reply_a = wait_for(lambda: tool_reply(self.api, room_a_id), label="slow echo A")
+        reply_b = wait_for(lambda: tool_reply(self.other, room_b_id), label="slow echo B")
+        self.assertEqual(reply_a["text"], f"got:alpha-{tag}")
+        self.assertEqual(reply_b["text"], f"got:beta-{tag}")
+        self.assertEqual(reply_a["parentId"], human_a["message"]["id"])
+        self.assertEqual(reply_b["parentId"], human_b["message"]["id"])
+        self.assertNotIn(f"beta-{tag}", json.dumps(self.api.get(f"/api/rooms/{room_a_id}/messages?limit=50")[1]))
+        self.assertNotIn(f"alpha-{tag}", json.dumps(self.other.get(f"/api/rooms/{room_b_id}/messages?limit=50")[1]))
+
+    def test_tool_can_be_created_from_inline_code(self):
+        tag = str(time.time_ns())[-6:]
+        handle = f"code{tag}"
+        python_code = 'import os\nprint("py:" + (os.environ.get("ALLCHAT_COMMAND") or ""))\n'
+        status, body, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": handle,
+                "displayName": "Code tool",
+                "tool": {"language": "python", "code": python_code},
+            },
+        )
+        self.assertEqual(status, 201, body)
+        tool = body["user"]
+        tool_id = tool["id"]
+        config = tool["tool"]
+        self.assertTrue(config["command"].startswith("python3 "))
+        self.assertTrue(config["scriptPath"].endswith(".py"))
+        py_path = pathlib.Path(config["scriptPath"])
+        self.assertTrue(py_path.is_file())
+
+        status, test, _ = self.api.post(
+            f"/api/tools/{tool_id}/test", json={"text": f"@{handle} hello"}
+        )
+        self.assertEqual(status, 200, test)
+        self.assertIn("py:hello", test["output"])
+
+        # Editing the code updates the saved script and the test output.
+        new_code = 'import os\nprint("v2:" + (os.environ.get("ALLCHAT_COMMAND") or ""))\n'
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}", json={"tool": {"code": new_code}}
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertTrue(updated["user"]["tool"]["scriptPath"].endswith(".py"))
+        test = self.api.post(
+            f"/api/tools/{tool_id}/test", json={"text": f"@{handle} again"}
+        )[1]
+        self.assertIn("v2:again", test["output"])
+
+        # Switching to Bash writes a .sh script and updates the auto command.
+        bash_code = 'printf "bash:%s" "$ALLCHAT_COMMAND"'
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}",
+            json={"tool": {"language": "bash", "code": bash_code}},
+        )
+        self.assertEqual(status, 200, updated)
+        config = updated["user"]["tool"]
+        self.assertTrue(config["command"].startswith("bash "))
+        self.assertTrue(config["scriptPath"].endswith(".sh"))
+        self.assertFalse(py_path.exists())
+        sh_path = pathlib.Path(config["scriptPath"])
+        test = self.api.post(
+            f"/api/tools/{tool_id}/test", json={"text": f"@{handle} yo"}
+        )[1]
+        self.assertIn("bash:yo", test["output"])
+
+        # Switch to command mode with a custom command; the script stays saved
+        # so the tool can be switched back to code mode.
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}",
+            json={"tool": {"mode": "command", "command": 'printf "cmd:%s" "$ALLCHAT_COMMAND"'}},
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["user"]["tool"]["mode"], "command")
+        self.assertTrue(updated["user"]["tool"]["command"].startswith("printf"))
+        test = self.api.post(
+            f"/api/tools/{tool_id}/test", json={"text": f"@{handle} one"}
+        )[1]
+        self.assertEqual(test["output"], "cmd:one")
+
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}", json={"tool": {"mode": "code"}}
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["user"]["tool"]["mode"], "code")
+        self.assertTrue(updated["user"]["tool"]["command"].startswith("bash "))
+        test = self.api.post(
+            f"/api/tools/{tool_id}/test", json={"text": f"@{handle} two"}
+        )[1]
+        self.assertEqual(test["output"], "bash:two")
+
+        # Code mode requires actual code.
+        status, _, _ = self.api.post(
+            "/api/users",
+            json={"kind": "tool", "handle": f"empty{tag}", "tool": {"mode": "code", "code": ""}},
+        )
+        self.assertEqual(status, 400)
+
+        # Deleting the tool removes the saved script.
+        status, _, _ = self.api.delete(f"/api/users/{tool_id}")
+        self.assertEqual(status, 200)
+        self.assertFalse(sh_path.exists())
+
+        # Invalid language and oversized code are rejected without creating a user.
+        status, _, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": f"bad{tag}",
+                "tool": {"language": "ruby", "code": "puts 1"},
+            },
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": f"big{tag}",
+                "tool": {"language": "python", "code": "x" * (32 * 1024 + 1)},
+            },
+        )
+        self.assertEqual(status, 400)
+
     # -- websocket ------------------------------------------------------
     def test_websocket_requires_a_session(self):
         async def scenario():

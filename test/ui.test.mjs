@@ -359,6 +359,61 @@ async function main() {
       (await page.$$('#contact-list .contact-action')).length === 0,
       'contact rows carry no inline action button',
     );
+    await page.click('#add-tool-btn');
+    await page.waitForSelector('.modal', { timeout: 5_000 });
+    check(
+      await page.evaluate(() => {
+        const modal = document.querySelector('.modal');
+        const text = modal?.innerText || '';
+        const modeSelect = [...modal.querySelectorAll('select')].find((select) =>
+          [...select.options].some((option) => option.value === 'command'),
+        );
+        const commandField = [...modal.querySelectorAll('.field')].find(
+          (field) => field.querySelector('label')?.textContent === 'Command template',
+        );
+        const codeField = [...modal.querySelectorAll('.field')].find((field) =>
+          field.querySelector('textarea.code-input'),
+        );
+        return (
+          /Create a tool/i.test(text) &&
+          Boolean(modal.querySelector('input[maxlength="500"]')) &&
+          Boolean(modal.querySelector('input[type="number"]')) &&
+          Boolean(modal.querySelector('textarea.code-input')) &&
+          /ALLCHAT_COMMAND/.test(modal.querySelector('textarea.code-input').value || '') &&
+          Boolean(modeSelect) &&
+          modeSelect.value === 'code' &&
+          !codeField.hidden &&
+          commandField.hidden &&
+          Boolean(modal.querySelector('a[href="/tools.html"]')) &&
+          /Working directory/i.test(text) &&
+          /Timeout/i.test(text)
+        );
+      }),
+      'Create a tool dialog opens in code mode with template, language, cwd, timeout and guide link',
+    );
+    await page.evaluate(() => {
+      const modal = document.querySelector('.modal');
+      const select = [...modal.querySelectorAll('select')].find((candidate) =>
+        [...candidate.options].some((option) => option.value === 'command'),
+      );
+      select.value = 'command';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    check(
+      await page.evaluate(() => {
+        const modal = document.querySelector('.modal');
+        const commandField = [...modal.querySelectorAll('.field')].find(
+          (field) => field.querySelector('label')?.textContent === 'Command template',
+        );
+        const codeField = [...modal.querySelectorAll('.field')].find((field) =>
+          field.querySelector('textarea.code-input'),
+        );
+        return !commandField.hidden && codeField.hidden;
+      }),
+      'Command template mode reveals the command field and hides the code editor',
+    );
+    await page.keyboard.press('Escape');
+    await sleep(200);
     const contactMenu = await page.evaluate(() => {
       const row = document.querySelector('#contact-list .contact-item');
       if (!row) return null;

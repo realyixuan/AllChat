@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import random
 import re
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = pathlib.Path(os.environ.get("ALLCHAT_DATA_DIR") or (PROJECT_ROOT / "data"))
@@ -49,9 +55,26 @@ def load_state() -> dict:
         }
 
 
+@contextlib.contextmanager
+def state_lock():
+    """Serialise read-modify-write cycles across concurrent invocations."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(DATA_DIR / "ci-state.lock", "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def save_state(state: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
 
 
 def ago(timestamp: int | None) -> str:
@@ -88,11 +111,7 @@ def status_report(state: dict) -> str:
     )
 
 
-def main() -> int:
-    raw = (os.environ.get("ALLCHAT_COMMAND") or "").strip()
-    tokens = tokenize(raw)
-    command = (tokens[0] if tokens else "status").lower()
-    arg = tokens[1] if len(tokens) > 1 else None
+def run_command(tokens: list[str], command: str, arg: str | None) -> int:
     state = load_state()
 
     if command == "help":
@@ -165,6 +184,15 @@ def main() -> int:
         print(f'Unknown CI command "{command}". Try `@ci help`.', file=__import__("sys").stderr)
         return 2
     return 0
+
+
+def main() -> int:
+    raw = (os.environ.get("ALLCHAT_COMMAND") or "").strip()
+    tokens = tokenize(raw)
+    command = (tokens[0] if tokens else "status").lower()
+    arg = tokens[1] if len(tokens) > 1 else None
+    with state_lock():
+        return run_command(tokens, command, arg)
 
 
 if __name__ == "__main__":

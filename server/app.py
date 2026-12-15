@@ -55,6 +55,7 @@ from shared.util import (
     new_id,
     now_ms,
     sanitize_user,
+    shell_quote,
     sanitize_users,
     truncate,
     validate_password,
@@ -76,6 +77,28 @@ def normalize_trigger(value: Any) -> str:
 
 # Avatar photos are uploaded as raw bytes (no multipart dependency), validated
 # by magic bytes, capped at 2 MB and stored under data/avatars/.
+TOOL_LANGUAGES = {"python": "py", "bash": "sh"}
+MAX_TOOL_CODE = 32 * 1024
+
+
+def tool_interpreter(language: str) -> str:
+    return "python3" if language == "python" else "bash"
+
+
+def tool_auto_command(language: str, path: str) -> str:
+    return f"{tool_interpreter(language)} {shell_quote(path)}"
+
+
+def validate_tool_code(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ApiError("Tool code must be text.")
+    if len(value.encode("utf-8")) > MAX_TOOL_CODE:
+        raise ApiError("Tool code is too large (32 KB max).")
+    return value
+
+
 AVATAR_PREFIX = "/api/avatars/"
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
 AVATAR_MEDIA = {
@@ -212,6 +235,7 @@ def create_app(
 ) -> FastAPI:
     data_dir = pathlib.Path(data_dir or DATA_DIR)
     avatar_dir = data_dir / "avatars"
+    tool_script_dir = data_dir / "tools"
     project_root = pathlib.Path(project_root or PROJECT_ROOT)
     if autodetect is None:
         autodetect = not os.environ.get("ALLCHAT_DISABLE_AUTODETECT")
@@ -239,6 +263,28 @@ def create_app(
         reads = user.get("reads")
         if isinstance(reads, dict):
             reads.pop(room_id, None)
+
+    def write_tool_script(tool_id: str, language: str, code: str) -> str:
+        ext = TOOL_LANGUAGES[language]
+        tool_script_dir.mkdir(parents=True, exist_ok=True)
+        path = tool_script_dir / f"{tool_id}.{ext}"
+        tmp = path.with_suffix(f".{ext}.tmp")
+        tmp.write_text(code, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+        for other in TOOL_LANGUAGES.values():
+            if other != ext:
+                with contextlib.suppress(OSError):
+                    (tool_script_dir / f"{tool_id}.{other}").unlink()
+        return str(path)
+
+    def remove_tool_script(tool_id: str) -> None:
+        for ext in TOOL_LANGUAGES.values():
+            with contextlib.suppress(OSError):
+                (tool_script_dir / f"{tool_id}.{ext}").unlink()
 
     def remove_local_avatar(image_url: str) -> None:
         """Delete an uploaded avatar file when a profile stops using it."""
@@ -926,8 +972,9 @@ def create_app(
             raise ApiError("That handle is already taken.", 409)
 
         avatar = body.get("avatar") or {}
+        user_id = new_id("t" if kind == "tool" else "u")
         user = {
-            "id": new_id("t" if kind == "tool" else "u"),
+            "id": user_id,
             "handle": handle,
             "displayName": as_string(body.get("displayName"), 80).strip() or handle,
             "kind": kind,
@@ -942,15 +989,41 @@ def create_app(
         }
 
         tool = body.get("tool") or {}
+        mode_in = tool.get("mode")
+        if mode_in is not None and mode_in not in ("code", "command"):
+            raise ApiError("Tool mode must be code or command.")
+        language_in = tool.get("language")
+        if language_in is not None and language_in not in TOOL_LANGUAGES:
+            raise ApiError("Tool language must be python or bash.")
+        language = language_in or "python"
+        code = validate_tool_code(tool.get("code"))
         command = as_string(tool.get("command"), 500).strip()
-        if not command:
-            raise ApiError("A tool needs a command template.")
-        user["tool"] = {
-            "command": command,
+        mode = mode_in or ("code" if code.strip() else "command")
+        tool_config = {
+            "mode": mode,
             "cwd": as_string(tool.get("cwd"), 500).strip() or str(project_root),
             "timeoutMs": min(max(int(tool.get("timeoutMs") or 20_000), 1_000), 120_000),
             "description": as_string(tool.get("description"), 400),
         }
+        if mode == "code":
+            if not code.strip():
+                raise ApiError("Write some code or switch to Command template.")
+            script_path = write_tool_script(user_id, language, code)
+            tool_config.update(
+                {
+                    "command": tool_auto_command(language, script_path),
+                    "language": language,
+                    "code": code,
+                    "scriptPath": script_path,
+                    "autoCommand": True,
+                }
+            )
+        else:
+            if not command:
+                raise ApiError("A tool needs a command template.")
+            tool_config["command"] = command
+            tool_config["autoCommand"] = False
+        user["tool"] = tool_config
 
         store.add_user(user)
         await hub.broadcast({"type": "user", "user": sanitize_user(user)})
@@ -1050,8 +1123,28 @@ def create_app(
         if user.get("kind") == "tool" and body.get("tool"):
             incoming = body["tool"]
             current = user.get("tool") or {}
-            user["tool"] = {
-                "command": as_string(incoming["command"], 500) if incoming.get("command") is not None else current.get("command"),
+            tool_id = user["id"]
+            current_mode = current.get("mode") or (
+                "code" if (current.get("code") or "").strip() else "command"
+            )
+            mode_in = incoming.get("mode")
+            if mode_in is not None and mode_in not in ("code", "command"):
+                raise ApiError("Tool mode must be code or command.")
+            mode = mode_in or current_mode
+            old_language = current.get("language") or "python"
+            language = old_language
+            if incoming.get("language") is not None:
+                if incoming["language"] not in TOOL_LANGUAGES:
+                    raise ApiError("Tool language must be python or bash.")
+                language = incoming["language"]
+            code_provided = "code" in incoming and incoming.get("code") is not None
+            code = validate_tool_code(incoming.get("code")) if code_provided else (current.get("code") or "")
+            if incoming.get("command") is not None:
+                command = as_string(incoming["command"], 500).strip()
+            else:
+                command = current.get("command") or ""
+            new_config = {
+                "mode": mode,
                 "cwd": as_string(incoming["cwd"], 500) if incoming.get("cwd") is not None else current.get("cwd"),
                 "timeoutMs": (
                     min(max(int(incoming.get("timeoutMs") or 20_000), 1_000), 120_000)
@@ -1064,6 +1157,37 @@ def create_app(
                     else current.get("description")
                 ),
             }
+            if mode == "code":
+                if not code.strip():
+                    raise ApiError("Write some code or switch to Command template.")
+                script_path = write_tool_script(tool_id, language, code)
+                new_config.update(
+                    {
+                        "command": tool_auto_command(language, script_path),
+                        "language": language,
+                        "code": code,
+                        "scriptPath": script_path,
+                        "autoCommand": True,
+                    }
+                )
+            else:
+                if not command:
+                    raise ApiError("A tool needs a command template.")
+                new_config["command"] = command
+                new_config["autoCommand"] = False
+                # Keep saved code available so the user can switch back to Code.
+                if code.strip():
+                    script_path = write_tool_script(tool_id, language, code)
+                    new_config.update(
+                        {
+                            "language": language,
+                            "code": code,
+                            "scriptPath": script_path,
+                        }
+                    )
+                elif code_provided and (current.get("code") or "").strip():
+                    remove_tool_script(tool_id)
+            user["tool"] = new_config
 
         if user["id"] == me["id"] and body.get("password"):
             password_error = validate_password(body["password"])
@@ -1091,6 +1215,8 @@ def create_app(
         old_image = (user.get("avatar") or {}).get("imageUrl") or ""
         store.remove_user(user_id)
         remove_local_avatar(old_image)
+        if user.get("kind") == "tool":
+            remove_tool_script(user_id)
         await hub.broadcast({"type": "user:removed", "userId": user_id})
         return {"ok": True}
 

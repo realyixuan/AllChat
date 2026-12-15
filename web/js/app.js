@@ -2998,6 +2998,36 @@ async function openDm(userId) {
   }
 }
 
+const TOOL_TEMPLATES = {
+  python: [
+    '#!/usr/bin/env python3',
+    '"""My AllChat tool."""',
+    'import os',
+    '',
+    'command = (os.environ.get("ALLCHAT_COMMAND") or "").strip()',
+    'if not command or command.lower() in ("help", "help?"):',
+    '    print("Usage: `@my_tool <text>` — describe what this tool does.")',
+    'else:',
+    '    print(f"**My tool** got: `{command}`")',
+    '',
+  ].join('\n'),
+  bash: [
+    '#!/usr/bin/env bash',
+    'set -eu',
+    'command="${ALLCHAT_COMMAND:-}"',
+    'if [ -z "$command" ] || [ "$command" = "help" ]; then',
+    "  echo 'Usage: `@my_tool <text>` — describe what this tool does.'",
+    'else',
+    "  printf '**My tool** got: `%s`\\n' \"$command\"",
+    'fi',
+    '',
+  ].join('\n'),
+};
+
+function toolTemplateFor(language) {
+  return TOOL_TEMPLATES[language] || TOOL_TEMPLATES.python;
+}
+
 function openCreateParticipant(kind, { parentModal = null, onCreated = null } = {}) {
   const isTool = kind === 'tool';
   const handleInput = el('input', { type: 'text', placeholder: isTool ? 'redis' : 'alice', maxlength: '32' });
@@ -3006,18 +3036,115 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
   const descInput = el('input', { type: 'text', placeholder: t('profile.descriptionPlaceholder'), maxlength: '400' });
   const emojiInput = el('input', { class: 'emoji-input', type: 'text', value: isTool ? '🧰' : '🙂', maxlength: '4' });
   const commandInput = el('input', { type: 'text', placeholder: t('tool.commandPlaceholder'), maxlength: '500' });
+  const cwdInput = el('input', { type: 'text', placeholder: t('tool.cwdPlaceholder') });
+  const timeoutInput = el('input', {
+    type: 'number',
+    min: '1000',
+    max: '120000',
+    step: '1000',
+    value: '20000',
+  });
+  const languageSelect = el('select', {}, [
+    el('option', { value: 'python', text: t('tool.languagePython') }),
+    el('option', { value: 'bash', text: t('tool.languageBash') }),
+  ]);
+  const codeInput = el('textarea', {
+    class: 'code-input',
+    rows: '9',
+    spellcheck: 'false',
+    placeholder: t('tool.codePlaceholder'),
+  });
+  const templateBtn = el('button', {
+    class: 'btn small',
+    type: 'button',
+    text: t('tool.insertTemplate'),
+  });
+  const modeSelect = el('select', {}, [
+    el('option', { value: 'code', text: t('tool.modeCode') }),
+    el('option', { value: 'command', text: t('tool.modeCommand') }),
+  ]);
+  const modeField = isTool
+    ? el('div', { class: 'field' }, [el('label', { text: t('tool.mode') }), modeSelect])
+    : null;
+  const timeoutField = isTool
+    ? el('div', { class: 'field' }, [el('label', { text: t('tool.timeout') }), timeoutInput])
+    : null;
+  const codeLanguageField = isTool
+    ? el('div', { class: 'field full' }, [
+        el('label', { text: t('tool.language') }),
+        el('div', { class: 'inline-actions' }, [languageSelect, templateBtn]),
+      ])
+    : null;
+  const codeField = isTool
+    ? el('div', { class: 'field full' }, [
+        el('label', { text: t('tool.code') }),
+        codeInput,
+        el('div', { class: 'hint', text: t('tool.codeHint') }),
+      ])
+    : null;
+  const commandField = isTool
+    ? el('div', { class: 'field full' }, [
+        el('label', { text: t('tool.command') }),
+        commandInput,
+        el('div', { class: 'hint' }, [
+          el('span', { text: t('tool.commandHint') }),
+          ' ',
+          el('a', {
+            href: '/tools.html',
+            target: '_blank',
+            rel: 'noopener',
+            text: t('tool.guide'),
+          }),
+        ]),
+      ])
+    : null;
+  const cwdField = isTool
+    ? el('div', { class: 'field full' }, [
+        el('label', { text: t('common.workingDirectory') }),
+        cwdInput,
+      ])
+    : null;
+  const syncCreateMode = () => {
+    if (!isTool) return;
+    const codeMode = modeSelect.value === 'code';
+    codeLanguageField.hidden = !codeMode;
+    codeField.hidden = !codeMode;
+    commandField.hidden = codeMode;
+  };
+  if (isTool) {
+    codeInput.value = toolTemplateFor('python');
+    templateBtn.addEventListener('click', () => {
+      codeInput.value = toolTemplateFor(languageSelect.value);
+    });
+    languageSelect.addEventListener('change', () => {
+      const known = Object.values(TOOL_TEMPLATES);
+      if (!codeInput.value.trim() || known.includes(codeInput.value)) {
+        codeInput.value = toolTemplateFor(languageSelect.value);
+      }
+    });
+    modeSelect.addEventListener('change', () => {
+      if (modeSelect.value === 'code' && !codeInput.value.trim()) {
+        codeInput.value = toolTemplateFor(languageSelect.value);
+      }
+      syncCreateMode();
+    });
+    syncCreateMode();
+  }
   const modal = openModal({
-    title: isTool ? 'Add a tool' : 'Add a person',
-    subtitle: isTool
-      ? 'The command runs on the relay host when the tool is @mentioned. Read ALLCHAT_COMMAND in your script.'
-      : 'People can attach an OpenCode agent after creation.',
+    title: isTool ? t('tool.createTitle') : 'Add a person',
+    subtitle: isTool ? t('tool.createSubtitle') : 'People can attach an OpenCode agent after creation.',
     body: el('div', { class: 'form-grid' }, [
       el('div', { class: 'field' }, [el('label', { text: t('profile.handle') }), handleInput]),
       el('div', { class: 'field' }, [el('label', { text: t('profile.displayName') }), nameInput]),
       el('div', { class: 'field' }, [el('label', { text: t('profile.role') }), roleInput]),
       el('div', { class: 'field' }, [el('label', { text: t('profile.avatar') }), el('div', { class: 'avatar-editor' }, [emojiInput])]),
       el('div', { class: 'field full' }, [el('label', { text: t('profile.description') }), descInput]),
-      isTool ? el('div', { class: 'field full' }, [el('label', { text: t('tool.command') }), commandInput]) : null,
+      modeField,
+      timeoutField,
+      codeLanguageField,
+      codeField,
+      commandField,
+      cwdField,
     ]),
     footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
       el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
@@ -3034,7 +3161,21 @@ function openCreateParticipant(kind, { parentModal = null, onCreated = null } = 
               description: descInput.value.trim(),
               avatar: { emoji: emojiInput.value || (isTool ? '🧰' : '🙂'), color: isTool ? '#4f4f4f' : '#7c5cff' },
             };
-            if (isTool) body.tool = { command: commandInput.value.trim() };
+            if (isTool) {
+              const toolBody = {
+                mode: modeSelect.value,
+                cwd: cwdInput.value.trim(),
+                timeoutMs: Number(timeoutInput.value) || 20000,
+                description: descInput.value.trim(),
+              };
+              if (modeSelect.value === 'code') {
+                toolBody.language = languageSelect.value;
+                toolBody.code = codeInput.value;
+              } else {
+                toolBody.command = commandInput.value.trim();
+              }
+              body.tool = toolBody;
+            }
             const data = await api('/api/users', { method: 'POST', body });
             state.users.set(data.user.id, data.user);
             modal.close();
@@ -3418,6 +3559,82 @@ function openUserEditor(userId, { onSaved } = {}) {
     command.value = user.tool?.command || '';
     const cwd = el('input', { type: 'text', value: user.tool?.cwd || '' });
     const timeout = el('input', { type: 'number', min: '1000', max: '120000', step: '1000', value: user.tool?.timeoutMs || 20000 });
+    const modeSelect = el('select', {}, [
+      el('option', { value: 'code', text: t('tool.modeCode') }),
+      el('option', { value: 'command', text: t('tool.modeCommand') }),
+    ]);
+    modeSelect.value = user.tool?.mode || (user.tool?.code ? 'code' : 'command');
+    const languageSelect = el('select', {}, [
+      el('option', { value: 'python', text: t('tool.languagePython') }),
+      el('option', { value: 'bash', text: t('tool.languageBash') }),
+    ]);
+    languageSelect.value = user.tool?.language === 'bash' ? 'bash' : 'python';
+    const codeInput = el('textarea', {
+      class: 'code-input',
+      rows: '9',
+      spellcheck: 'false',
+      placeholder: t('tool.codePlaceholder'),
+    });
+    codeInput.value = user.tool?.code || '';
+    const templateBtn = el('button', {
+      class: 'btn small',
+      type: 'button',
+      text: t('tool.insertTemplate'),
+      onclick: async () => {
+        if (codeInput.value.trim()) {
+          const ok = await confirmDialog(t('tool.replaceCodeConfirm'), {
+            title: t('tool.insertTemplate'),
+            confirmLabel: t('tool.insertTemplate'),
+          });
+          if (!ok) return;
+        }
+        codeInput.value = toolTemplateFor(languageSelect.value);
+      },
+    });
+    languageSelect.addEventListener('change', () => {
+      const known = Object.values(TOOL_TEMPLATES);
+      if (!codeInput.value.trim() || known.includes(codeInput.value)) {
+        codeInput.value = toolTemplateFor(languageSelect.value);
+      }
+    });
+    const modeField = el('div', { class: 'field' }, [el('label', { text: t('tool.mode') }), modeSelect]);
+    const timeoutField = el('div', { class: 'field' }, [el('label', { text: t('tool.timeout') }), timeout]);
+    const codeLanguageField = el('div', { class: 'field full' }, [
+      el('label', { text: t('tool.language') }),
+      el('div', { class: 'inline-actions' }, [languageSelect, templateBtn]),
+    ]);
+    const codeField = el('div', { class: 'field full' }, [
+      el('label', { text: t('tool.code') }),
+      codeInput,
+      el('div', { class: 'hint', text: t('tool.codeHint') }),
+    ]);
+    const commandField = el('div', { class: 'field full' }, [
+      el('label', { text: t('tool.command') }),
+      command,
+      el('div', { class: 'hint' }, [
+        el('span', { text: t('tool.commandHint') }),
+        ' ',
+        el('a', {
+          href: '/tools.html',
+          target: '_blank',
+          rel: 'noopener',
+          text: t('tool.guide'),
+        }),
+      ]),
+    ]);
+    const syncEditMode = () => {
+      const codeMode = modeSelect.value === 'code';
+      codeLanguageField.hidden = !codeMode;
+      codeField.hidden = !codeMode;
+      commandField.hidden = codeMode;
+    };
+    modeSelect.addEventListener('change', () => {
+      if (modeSelect.value === 'code' && !codeInput.value.trim()) {
+        codeInput.value = toolTemplateFor(languageSelect.value);
+      }
+      syncEditMode();
+    });
+    syncEditMode();
     const testInput = el('input', { type: 'text', placeholder: t('tool.testPlaceholder'), value: 'help' });
     const testOut = el('pre', { class: 'tooltest-out', style: { display: 'none' } });
 
@@ -3453,13 +3670,12 @@ function openUserEditor(userId, { onSaved } = {}) {
         el('span', { class: 'section-hint', text: t('tool.runsOnRelay') }),
       ]),
       el('div', { class: 'form-grid' }, [
-        el('div', { class: 'field full' }, [
-          el('label', { text: t('tool.command') }),
-          command,
-          el('div', { class: 'hint', text: t('tool.commandHint') }),
-        ]),
-        el('div', { class: 'field' }, [el('label', { text: t('common.workingDirectory') }), cwd]),
-        el('div', { class: 'field' }, [el('label', { text: t('tool.timeout') }), timeout]),
+        modeField,
+        timeoutField,
+        codeLanguageField,
+        codeField,
+        commandField,
+        el('div', { class: 'field full' }, [el('label', { text: t('common.workingDirectory') }), cwd]),
       ]),
       testRunner = el('div', {}, [
         el('div', { class: 'section-title', text: t('tool.runner') }),
@@ -3469,12 +3685,22 @@ function openUserEditor(userId, { onSaved } = {}) {
     ]);
     form.append(toolControls);
 
-    form._collectTool = () => ({
-      command: command.value.trim(),
-      cwd: cwd.value.trim(),
-      timeoutMs: Number(timeout.value) || 20000,
-      description: descInput.value.trim(),
-    });
+    form._collectTool = () => {
+      const toolMode = modeSelect.value;
+      const payload = {
+        mode: toolMode,
+        cwd: cwd.value.trim(),
+        timeoutMs: Number(timeout.value) || 20000,
+        description: descInput.value.trim(),
+      };
+      if (toolMode === 'code') {
+        payload.language = languageSelect.value;
+        payload.code = codeInput.value;
+      } else {
+        payload.command = command.value.trim();
+      }
+      return payload;
+    };
   }
 
   const canDelete = isSelf;
@@ -3554,6 +3780,7 @@ function openUserEditor(userId, { onSaved } = {}) {
     },
   });
   modal.dialog.classList.add('profile-modal');
+  if (isTool) modal.dialog.classList.add('tool-modal');
 }
 
 function populateModels(select, models) {

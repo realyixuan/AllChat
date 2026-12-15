@@ -32,8 +32,9 @@ The interface switches between **English and Simplified Chinese** in Settings; t
 choice is remembered per browser.
 
 Tools are users: open **Contacts** in the left rail to see people and tools in one
-list. Click a person to chat; right-click a tool and choose **View profile** to edit
-or test it.
+list. Click a person to chat; click a tool's avatar/name (or right-click → **View
+profile**) to edit or test it. To add your own tool, see the custom tool guide:
+[`TOOLS.md`](./TOOLS.md).
 
 The relay auto-detects a local OpenCode service (`opencode service status` +
 `~/.config/opencode/service.json`) and attaches it to the demo profiles. Agents
@@ -70,6 +71,7 @@ Full procedures, firewall and troubleshooting: [`DEPLOY.md`](./DEPLOY.md).
 - Packages: `./deploy/package.sh` → tarball + `.deb`; tags publish via GitHub Actions
 - Source layout: `server/` (relay), `client/` (node), `shared/` (common)
 - Full specification: [`PROJECT.md`](./PROJECT.md)
+- Custom tool authoring: [`TOOLS.md`](./TOOLS.md)
 - Contributor / agent rules: [`AGENTS.md`](./AGENTS.md)
 - Tests: `npm test` (Python `unittest`) · `npm run test:ui` (Node + Chromium)
 

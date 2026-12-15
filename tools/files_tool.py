@@ -19,6 +19,7 @@ paths, ``..`` escapes and symlinks that leave the root are refused.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
@@ -202,11 +203,21 @@ def write_command(args: list[str], *, append: bool) -> None:
                 f"Parent directory does not exist: {rel(target.parent)} "
                 "(use --mkdir to create it)."
             )
-    mode = "a" if append else "w"
-    with target.open(mode, encoding="utf-8") as handle:
-        if append and target.exists() and target.stat().st_size:
-            handle.write("\n")
-        handle.write(body)
+    if append:
+        with target.open("a", encoding="utf-8") as handle:
+            if target.exists() and target.stat().st_size:
+                handle.write("\n")
+            handle.write(body)
+    else:
+        # Atomic replace so a concurrent read never sees a half-written file.
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(body, encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            with contextlib.suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
     verb = "Appended" if append else "Wrote"
     print(f"{verb} {size_label(len(encoded))} to `{rel(target)}`.")
 
