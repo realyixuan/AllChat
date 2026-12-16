@@ -145,6 +145,94 @@ class DispatchPlanTest(unittest.TestCase):
         self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
         self.assertEqual(plan["toolJobs"][0]["reason"], "mention")
 
+    def test_single_tool_room_auto_runs_only_human_messages(self):
+        tool_room = {
+            "id": "r_tool",
+            "type": "group",
+            "name": "Redis",
+            "memberIds": ["u_t"],
+            "createdBy": "u_a",
+        }
+        # Human messages are auto-accepted by the single tool.
+        plan = plan_dispatch(
+            message=message(roomId="r_tool", text="GET deploy:version"),
+            room=tool_room,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
+        self.assertEqual(plan["toolJobs"][0]["reason"], "direct")
+        self.assertEqual(plan["agentJobs"], [])
+
+        # The tool's reply to that human message does not wake the owner agent.
+        tool_reply = message(
+            roomId="r_tool",
+            authorId="u_t",
+            kind="tool",
+            text="v2.4.0",
+            parentId="m1",
+        )
+        human_sent = message(roomId="r_tool", text="GET deploy:version")
+        plan = plan_dispatch(
+            message=tool_reply,
+            room=tool_room,
+            users=USERS,
+            parent=human_sent,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+        self.assertEqual(plan["agentJobs"], [])
+
+        # An agent message only calls the tool when it explicitly @mentions it.
+        plan = plan_dispatch(
+            message=message(
+                roomId="r_tool",
+                kind="agent",
+                text="Checking.\n@redis GET deploy:version",
+                mentions=["u_t"],
+            ),
+            room=tool_room,
+            users=USERS,
+        )
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t"])
+        self.assertEqual(plan["toolJobs"][0]["reason"], "mention")
+
+        # No '@': final agent reply — no tool job and no agent loop.
+        plan = plan_dispatch(
+            message=message(
+                roomId="r_tool",
+                kind="agent",
+                text="Done — v2.4.0 is deployed.",
+            ),
+            room=tool_room,
+            users=USERS,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+        self.assertEqual(plan["agentJobs"], [])
+
+        # The tool's reply to an agent message wakes the owner agent as tool-result.
+        agent_sent = message(
+            roomId="r_tool",
+            kind="agent",
+            text="Checking.\n@redis GET deploy:version",
+            mentions=["u_t"],
+        )
+        plan = plan_dispatch(
+            message=tool_reply,
+            room=tool_room,
+            users=USERS,
+            parent=agent_sent,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_a"])
+        self.assertEqual(plan["agentJobs"][0]["reason"], "tool-result")
+
+        # A multi-member room still requires an explicit @mention for a tool.
+        plan = plan_dispatch(
+            message=message(text="GET deploy:version"),
+            room=ROOM,
+            users=USERS,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+
     def test_legacy_all_trigger_now_uses_triage(self):
         # `all` was removed: an old saved trigger must not create a
         # trigger-all job; the agent triages the message like everyone else.
@@ -359,6 +447,27 @@ class TriagePromptTest(unittest.TestCase):
         )
         self.assertIn("NO_REPLY", prompt)
         self.assertIn("no one was @mentioned", prompt)
+
+
+class ToolResultPromptTest(unittest.TestCase):
+    def test_tool_result_prompt_allows_more_tool_calls(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        tool = tool_user = {"id": "u_t", "handle": "pg", "displayName": "PG", "kind": "tool", "tool": {}}
+        room = {"id": "r_t", "type": "group", "name": "PostgreSQL", "memberIds": ["u_t"], "createdBy": "u_a"}
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, tool_user],
+            transcript_messages=[],
+            message=message(roomId="r_t", authorId="u_t", kind="tool", text="rows"),
+            reason="tool-result",
+            original_request="count the rows",
+        )
+        self.assertIn("count the rows", prompt)
+        self.assertIn("You may call @pg again", prompt)
+        self.assertIn("own line", prompt)
+        self.assertNotIn("Do NOT call @pg again", prompt)
+        self.assertIn("no @ signals completion", prompt)
 
 
 class NoReplyTest(unittest.TestCase):

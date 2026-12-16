@@ -40,6 +40,7 @@ const state = {
   sidebarTab: localStorage.getItem('allchat.sidebarTab') === 'contacts' ? 'contacts' : 'chats',
   users: new Map(),
   rooms: new Map(),
+  groupDirectory: new Map(), // minimal summaries for groups shown inside my rooms
   messages: new Map(),
   hasMore: new Map(),
   unread: new Map(),
@@ -59,6 +60,8 @@ const state = {
   connected: false,
   booted: false,
   mention: { open: false, items: [], index: 0, start: 0, end: 0 },
+  toolsExpanded: false,
+  contactProfile: null, // { kind: 'user'|'tool'|'group', id } shown in the right pane
 };
 
 const dom = {};
@@ -112,8 +115,55 @@ function roomMembers(room) {
   return room.memberIds.map(getUser).filter(Boolean);
 }
 
+/** Effective membership: direct member, creator, or inside a child group. */
+function roomAllowsUser(room, userId = state.meId, seen = new Set()) {
+  if (!room || !userId) return false;
+  if ((room.memberIds || []).includes(userId)) return true;
+  if (room.createdBy === userId) return true;
+  if (room.type !== 'group') return false;
+  if (seen.has(room.id)) return false;
+  seen.add(room.id);
+  for (const memberId of room.memberIds || []) {
+    const member = state.rooms.get(memberId) || state.groupDirectory.get(memberId);
+    if (member && member.type === 'group' && roomAllowsUser(member, userId, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function roomHumans(room) {
   return roomMembers(room).filter((u) => u.kind === 'human');
+}
+
+/** Groups that are members of this room (nested group bridge). */
+function roomGroups(room) {
+  const seen = new Map();
+  for (const id of room?.memberIds || []) {
+    if (id === room.id) continue;
+    const live = state.rooms.get(id);
+    const group = live && live.type === 'group' ? live : state.groupDirectory.get(id);
+    if (group && group.type === 'group') seen.set(id, group);
+  }
+  return [...seen.values()];
+}
+
+function resolveGroup(id) {
+  const live = state.rooms.get(id);
+  if (live && live.type === 'group') return live;
+  const summary = state.groupDirectory.get(id);
+  return summary && summary.type === 'group' ? summary : null;
+}
+
+function groupParticipant(group) {
+  return { ...group, kind: 'group', displayName: group.name, handle: group.handle || '' };
+}
+
+/** Groups I belong to (only those can be added as a member of another group). */
+function myGroupParticipants() {
+  return [...state.rooms.values()]
+    .filter((room) => room.type === 'group' && roomAllowsUser(room))
+    .map(groupParticipant);
 }
 
 function lastMessage(room) {
@@ -210,6 +260,7 @@ function bindDom() {
   dom.contactList = document.getElementById('contact-list');
   dom.addPersonBtn = document.getElementById('add-person-btn');
   dom.addToolBtn = document.getElementById('add-tool-btn');
+  dom.profilePane = document.getElementById('profile-pane');
   dom.chatHeader = document.getElementById('chat-header');
   dom.chat = document.getElementById('chat');
   dom.jumpLatest = document.getElementById('jump-latest');
@@ -247,7 +298,13 @@ function bindDom() {
     openCreateParticipant('human', { onCreated: () => { setSidebarTab('contacts'); renderContacts(); } }),
   );
   dom.addToolBtn?.addEventListener('click', () =>
-    openCreateParticipant('tool', { onCreated: () => { setSidebarTab('contacts'); renderContacts(); } }),
+    openCreateParticipant('tool', {
+      onCreated: () => {
+        state.toolsExpanded = true;
+        setSidebarTab('contacts');
+        renderContacts();
+      },
+    }),
   );
   dom.agentModeChip.addEventListener('click', openAgentMode);
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
@@ -301,6 +358,9 @@ async function boot() {
     }
     const data = await api('/api/bootstrap');
     for (const user of data.users) state.users.set(user.id, user);
+    for (const group of data.groupDirectory || []) {
+      state.groupDirectory.set(group.id, group);
+    }
     for (const room of data.rooms) {
       state.rooms.set(room.id, room);
       if (typeof room.readAt === 'number') readMarkers.set(room.id, room.readAt);
@@ -643,10 +703,11 @@ function handleSocketEvent(event) {
       renderHeader();
       renderDrawer();
       renderContacts();
+      renderContactProfile();
       break;
     case 'triage:start': {
       const room = getRoom(event.roomId);
-      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (!room || !roomAllowsUser(room)) break;
       const sameBatch =
         state.triage.get(event.roomId)?.messageId === event.messageId;
       const batch = sameBatch
@@ -671,17 +732,21 @@ function handleSocketEvent(event) {
     case 'message': {
       const message = event.message;
       const room = getRoom(message?.roomId);
-      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (!room || !roomAllowsUser(room)) break;
       announceIncoming(message);
       onIncomingMessage(message);
       break;
     }
     case 'room': {
       const room = event.room;
-      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (!room || !roomAllowsUser(room)) break;
+      for (const group of event.groups || []) {
+        state.groupDirectory.set(group.id, group);
+      }
       state.rooms.set(room.id, room);
       renderRoomList();
       renderContacts();
+      renderContactProfile();
       if (room.id === state.activeRoomId) {
         renderHeader();
         renderDrawer();
@@ -690,6 +755,9 @@ function handleSocketEvent(event) {
     }
     case 'room:removed':
       removeRoomLocally(event.roomId);
+      break;
+    case 'room:cleared':
+      clearRoomHistoryLocally(event.roomId);
       break;
     case 'user':
       state.users.set(event.user.id, event.user);
@@ -709,7 +777,7 @@ function handleSocketEvent(event) {
       break;
     case 'agent:delta': {
       const room = getRoom(event.roomId);
-      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (!room || !roomAllowsUser(room)) break;
       if (event.text) {
         state.deltas.set(`${event.userId}:${event.roomId}`, {
           userId: event.userId,
@@ -727,7 +795,7 @@ function handleSocketEvent(event) {
     case 'agent:typing':
     case 'typing': {
       const room = getRoom(event.roomId);
-      if (!room || !(room.memberIds || []).includes(state.meId)) break;
+      if (!room || !roomAllowsUser(room)) break;
       if (
         event.userId === state.meId &&
         event.kind === 'agent' &&
@@ -827,7 +895,7 @@ function tickEphemeral() {
 function onIncomingMessage(message) {
   const room = getRoom(message.roomId);
   // Live events and POST responses can only touch rooms this user belongs to.
-  if (!room || !(room.memberIds || []).includes(state.meId)) return;
+  if (!room || !roomAllowsUser(room)) return;
   const list = state.messages.get(message.roomId);
   const exists = (list || []).some(
     (m) =>
@@ -885,9 +953,9 @@ function onIncomingMessage(message) {
 
 function announce(message) {
   if (!dom.live) return;
-  const author = getUser(message.authorId);
+  const author = getUser(message.authorId) || resolveGroup(message.authorId);
   const text = previewText(message.text, 120);
-  dom.live.textContent = `${author ? author.displayName : t('common.someone')}: ${text}`;
+  dom.live.textContent = `${author ? author.displayName || author.name : t('common.someone')}: ${text}`;
 }
 
 function agentReplyBody(job, user, result) {
@@ -988,6 +1056,7 @@ function renderAll() {
   renderComposer();
   renderDrawer();
   renderContacts();
+  renderContactProfile();
   renderMessageList();
   syncSidebarView();
   updateTitle();
@@ -1063,7 +1132,9 @@ function renderRoomList() {
     let who = '';
     if (last) {
       const author = getUser(last.authorId);
-      if (author) {
+      const group = last.kind === 'group' ? resolveGroup(last.authorId) : null;
+      if (group) who = group.name;
+      else if (author) {
         if (last.kind === 'tool') who = author.displayName;
         else if (last.kind === 'agent') who = `${author.displayName}’s agent`;
         else if (author.id === state.meId) who = t('chat.selfLabel');
@@ -1140,19 +1211,35 @@ function renderContacts() {
   if (!dom.contactList) return;
   const all = [...state.users.values()];
   const humans = all.filter((u) => u.kind === 'human');
-  const tools = all.filter((u) => u.kind === 'tool');
+  // Tools are private to their creator: only show my own tools, nested under me.
+  const myTools = all.filter(
+    (u) => u.kind === 'tool' && (u.ownerId === state.meId || !u.ownerId),
+  );
   const groups = [...state.rooms.values()]
     .filter((room) => room.type === 'group')
     .sort((a, b) => roomDisplayName(a).localeCompare(roomDisplayName(b)));
 
   const children = [];
-  const section = (label, users) => {
-    if (!users.length) return;
-    children.push(el('div', { class: 'contact-section-title', text: `${label} · ${users.length}` }));
-    for (const user of users) children.push(contactRow(user));
-  };
-  section('People', humans);
-  section('Tools', tools);
+  if (humans.length) {
+    children.push(
+      el('div', {
+        class: 'contact-section-title',
+        text: t('sidebar.peopleCount', { count: humans.length }),
+      }),
+    );
+    for (const user of humans) {
+      children.push(contactRow(user));
+      if (user.id === state.meId && state.toolsExpanded) {
+        if (myTools.length) {
+          for (const tool of myTools) children.push(contactRow(tool, { nested: true }));
+        } else {
+          children.push(
+            el('div', { class: 'contact-nested-empty', text: t('sidebar.noToolsYet') }),
+          );
+        }
+      }
+    }
+  }
   if (groups.length) {
     children.push(
       el('div', { class: 'contact-section-title', text: `${t('sidebar.groups')} · ${groups.length}` }),
@@ -1162,49 +1249,49 @@ function renderContacts() {
 
   if (!children.length) {
     children.push(
-      el('div', { class: 'empty-state', text: 'No participants yet. Add a person or tool.' }),
+      el('div', { class: 'empty-state', text: t('sidebar.noParticipantsYet') }),
     );
   }
   dom.contactList.replaceChildren(...children);
 }
 
-function contactRow(user) {
+function contactRow(user, { nested = false } = {}) {
   const isTool = user.kind === 'tool';
-  const avatar = avatarEl(user, { size: 36, showStatus: true, online: isOnline(user) });
+  const isSelf = !nested && user.id === state.meId;
+  const expanded = isSelf && state.toolsExpanded;
+  const profileKind = isTool ? 'tool' : 'user';
+  const activeProfile =
+    state.contactProfile?.kind === profileKind && state.contactProfile?.id === user.id;
+  const avatar = avatarEl(user, { size: nested ? 30 : 36, showStatus: !nested, online: isOnline(user) });
   avatar.style.cursor = 'pointer';
   avatar.title = t('profile.view');
   avatar.addEventListener('click', (event) => {
     event.stopPropagation();
     if (window.innerWidth <= 900) closeSidebar();
-    openProfile(user.id);
+    showContactProfile(profileKind, user.id);
   });
   const row = el(
     'div',
     {
-      class: 'contact-item',
+      class: `contact-item${nested ? ' contact-nested' : ''}${isSelf ? ' contact-self' : ''}${activeProfile ? ' active' : ''}`,
       role: 'button',
       tabindex: '0',
       title: `${user.displayName} · @${user.handle}`,
       onclick: () => {
-        if (window.innerWidth <= 900) closeSidebar();
-        if (isTool) {
-          openUserEditor(user.id, { onSaved: renderContacts });
+        if (isSelf) {
+          // Keep the prior behaviour: clicking yourself unfolds your tools.
+          state.toolsExpanded = !state.toolsExpanded;
+          showContactProfile('user', user.id);
           return;
         }
-        void openDm(user.id);
+        if (window.innerWidth <= 900) closeSidebar();
+        showContactProfile(profileKind, user.id);
       },
-      oncontextmenu: (event) => {
-        event.preventDefault();
-        openContextMenu(event.clientX, event.clientY, contactMenuItems(user));
-      },
+      oncontextmenu: (event) => event.preventDefault(),
       onkeydown: (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           row.click();
-        } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-          event.preventDefault();
-          const rect = row.getBoundingClientRect();
-          openContextMenu(rect.left + 24, rect.top + 20, contactMenuItems(user));
         }
       },
     },
@@ -1222,98 +1309,362 @@ function contactRow(user) {
         el('div', {
           class: 'contact-sub',
           text: isTool
-            ? `${user.role || 'Tool'} · @${user.handle} · ${user.tool?.command || 'no command'}`
+            ? `${user.role || 'Tool'} · @${user.handle}`
             : `${user.role || 'Member'} · @${user.handle}`,
         }),
       ]),
+      isSelf
+        ? el('span', { class: `contact-caret${expanded ? ' open' : ''}` }, [icon('chevron', 14)])
+        : null,
     ],
   );
 
   return row;
 }
 
-/** Right-click menu for a contact row. */
-function contactMenuItems(user) {
-  return [{ label: t('profile.view'), onSelect: () => openProfile(user.id) }];
+// ---------------------------------------------------------------------------
+// Contact profile (right pane)
+// ---------------------------------------------------------------------------
+
+function contactProfileTarget(profile) {
+  if (!profile) return null;
+  if (profile.kind === 'group') {
+    const room = getRoom(profile.id) || resolveGroup(profile.id);
+    return room ? { kind: 'group', entity: room } : null;
+  }
+  const user = getUser(profile.id);
+  if (!user) return null;
+  return { kind: user.kind === 'tool' ? 'tool' : 'user', entity: user };
 }
 
-let contextMenuNode = null;
-let contextMenuBackdrop = null;
-let contextMenuKeyHandler = null;
-
-function closeContextMenu() {
-  contextMenuNode?.remove();
-  contextMenuBackdrop?.remove();
-  if (contextMenuKeyHandler) document.removeEventListener('keydown', contextMenuKeyHandler, true);
-  contextMenuNode = null;
-  contextMenuBackdrop = null;
-  contextMenuKeyHandler = null;
+function showContactProfile(kind, id) {
+  state.contactProfile = { kind, id };
+  renderContactProfile();
+  renderContacts();
 }
 
-function openContextMenu(x, y, items) {
-  closeContextMenu();
-  const menu = el('div', { class: 'context-menu', role: 'menu' });
-  for (const item of items) {
-    if (!item) continue;
-    if (item.separator) {
-      menu.append(el('div', { class: 'context-menu-separator' }));
-      continue;
-    }
-    menu.append(
-      el('button', {
-        class: 'context-menu-item',
-        type: 'button',
-        role: 'menuitem',
-        text: item.label,
-        onclick: (event) => {
-          event.stopPropagation();
-          closeContextMenu();
-          item.onSelect();
-        },
+function clearContactProfile() {
+  if (!state.contactProfile) {
+    if (dom.profilePane) dom.profilePane.hidden = true;
+    if (dom.chat) dom.chat.classList.remove('profile-open');
+    return;
+  }
+  state.contactProfile = null;
+  renderContactProfile();
+}
+
+function profileInfoRow(label, value) {
+  return el('div', { class: 'profile-info-row' }, [
+    el('span', { class: 'profile-info-label', text: label }),
+    el('span', { class: 'profile-info-value', text: value === undefined || value === null || value === '' ? '—' : String(value) }),
+  ]);
+}
+
+function profileInfoSection(title, rows) {
+  return el('div', { class: 'profile-card-section' }, [
+    el('div', { class: 'profile-card-label', text: title }),
+    el('div', { class: 'profile-info' }, rows),
+  ]);
+}
+
+function renderContactProfile() {
+  if (!dom.profilePane) return;
+  const target = contactProfileTarget(state.contactProfile);
+  if (!target) {
+    state.contactProfile = null;
+    dom.profilePane.hidden = true;
+    dom.profilePane.replaceChildren();
+    dom.chat?.classList.remove('profile-open');
+    return;
+  }
+
+  const { kind, entity } = target;
+  const headChildren = [];
+  if (kind === 'group') {
+    headChildren.push(roomAvatar(entity, 72));
+  } else {
+    headChildren.push(
+      avatarEl(entity, {
+        size: 72,
+        showStatus: kind === 'user',
+        online: kind === 'user' && isOnline(entity),
       }),
     );
   }
-  const backdrop = el('div', { class: 'context-menu-backdrop', onclick: closeContextMenu });
-  document.body.append(backdrop, menu);
-  const rect = menu.getBoundingClientRect();
-  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - rect.width - 6))}px`;
-  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - rect.height - 6))}px`;
-  contextMenuNode = menu;
-  contextMenuBackdrop = backdrop;
-  contextMenuKeyHandler = (event) => {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      closeContextMenu();
+  const nameRow = [
+    el('span', { text: kind === 'group' ? entity.name : entity.displayName }),
+    kind === 'group'
+      ? el('span', { class: 'badge', text: t('common.group') })
+      : kind === 'tool'
+        ? el('span', { class: 'badge tool', text: t('common.tool') })
+        : entity.id === state.meId
+          ? el('span', { class: 'badge me', text: t('common.you') })
+          : null,
+  ];
+  headChildren.push(el('div', { class: 'profile-card-name' }, nameRow));
+  if (entity.handle) {
+    headChildren.push(el('div', { class: 'profile-card-handle', text: `@${entity.handle}` }));
+  }
+  if (kind === 'user') {
+    headChildren.push(
+      el('div', {
+        class: 'profile-card-role',
+        text: entity.role || t('common.memberFallback'),
+      }),
+    );
+  } else if (kind === 'tool') {
+    headChildren.push(
+      el('div', {
+        class: 'profile-card-role',
+        text: entity.role || t('common.tool'),
+      }),
+    );
+  }
+
+  const sections = [];
+  if (kind === 'group') {
+    const fullRoom = getRoom(entity.id);
+    const members = fullRoom ? roomMembers(entity) : [];
+    const groups = fullRoom ? roomGroups(entity) : [];
+    const kindKey = groups.length
+      ? 'contact.groupKindGroups'
+      : members.some((member) => member.kind === 'tool')
+        ? 'contact.groupKindTools'
+        : 'contact.groupKindPeople';
+    const creator = getUser(entity.createdBy);
+    sections.push(
+      profileInfoSection(t('contact.details'), [
+        profileInfoRow(t('contact.kind'), t(kindKey)),
+        profileInfoRow(t('room.topic'), entity.topic || t('contact.noTopic')),
+        profileInfoRow(
+          t('contact.creator'),
+          creator ? `${creator.displayName} (@${creator.handle})` : entity.createdBy,
+        ),
+        profileInfoRow(t('contact.memberList'), members.length + groups.length),
+        profileInfoRow(t('contact.created'), entity.createdAt ? fmtDay(entity.createdAt) : ''),
+        profileInfoRow(t('contact.id'), entity.id),
+      ]),
+    );
+    if (members.length || groups.length) {
+      sections.push(
+        el('div', { class: 'profile-card-section' }, [
+          el('div', {
+            class: 'profile-card-label',
+            text: `${t('contact.memberList')} · ${members.length + groups.length}`,
+          }),
+          el(
+            'div',
+            { class: 'profile-members' },
+            [
+              ...members.map((member) => ({ member, isGroup: false })),
+              ...groups.map((group) => ({ member: group, isGroup: true })),
+            ].map(({ member, isGroup }) =>
+              el('div', { class: 'profile-member' }, [
+                isGroup ? roomAvatar(member, 24) : avatarEl(member, { size: 24 }),
+                el('span', { class: 'profile-member-name', text: isGroup ? member.name : member.displayName }),
+                el('span', { class: 'profile-member-handle', text: `@${member.handle}` }),
+                isGroup
+                  ? el('span', { class: 'badge', text: t('common.group') })
+                  : member.kind === 'tool'
+                    ? el('span', { class: 'badge tool', text: t('common.tool') })
+                    : null,
+              ]),
+            ),
+          ),
+        ]),
+      );
     }
-  };
-  document.addEventListener('keydown', contextMenuKeyHandler, true);
+  } else if (kind === 'tool') {
+    const toolConfig = entity.tool || {};
+    const owner = getUser(entity.ownerId);
+    const rows = [
+      profileInfoRow(t('profile.role'), entity.role || t('common.tool')),
+      profileInfoRow(
+        t('contact.owner'),
+        owner ? `${owner.displayName} (@${owner.handle})` : entity.ownerId,
+      ),
+      profileInfoRow(t('contact.status'), t(isOnline(entity) ? 'common.online' : 'status.offline')),
+      profileInfoRow(t('profile.description'), entity.description || t('contact.noDescription')),
+      profileInfoRow(
+        t('tool.mode'),
+        toolConfig.mode === 'code' ? t('tool.modeCode') : t('tool.modeCommand'),
+      ),
+    ];
+    if (toolConfig.language) {
+      rows.push(
+        profileInfoRow(
+          t('tool.language'),
+          t(toolConfig.language === 'bash' ? 'tool.languageBash' : 'tool.languagePython'),
+        ),
+      );
+    }
+    rows.push(profileInfoRow(t('tool.cwd'), toolConfig.cwd || ''));
+    rows.push(profileInfoRow(t('tool.timeout'), `${toolConfig.timeoutMs ?? 20000} ms`));
+    if (toolConfig.scriptPath) {
+      rows.push(profileInfoRow(t('contact.scriptPath'), toolConfig.scriptPath));
+    }
+    rows.push(profileInfoRow(t('contact.created'), entity.createdAt ? fmtDay(entity.createdAt) : ''));
+    rows.push(profileInfoRow(t('contact.id'), entity.id));
+    sections.push(profileInfoSection(t('contact.details'), rows));
+    sections.push(
+      el('div', { class: 'profile-card-section' }, [
+        el('div', { class: 'profile-card-label', text: t('tool.command') }),
+        el('div', {
+          class: 'profile-command',
+          text: toolConfig.command || t('room.noCommand'),
+        }),
+      ]),
+    );
+    if (typeof toolConfig.code === 'string' && toolConfig.code.trim()) {
+      sections.push(
+        el('div', { class: 'profile-card-section' }, [
+          el('div', { class: 'profile-card-label', text: t('tool.code') }),
+          el('pre', { class: 'profile-code', text: toolConfig.code }),
+        ]),
+      );
+    }
+    sections.push(el('div', { class: 'profile-card-note', text: t('contact.toolPrivate') }));
+  } else {
+    const agent = entity.agent;
+    sections.push(
+      profileInfoSection(t('contact.details'), [
+        profileInfoRow(t('profile.handle'), `@${entity.handle}`),
+        profileInfoRow(t('profile.role'), entity.role || t('common.memberFallback')),
+        profileInfoRow(t('contact.status'), t(isOnline(entity) ? 'common.online' : 'status.offline')),
+        profileInfoRow(t('profile.description'), entity.description || t('contact.noDescription')),
+        profileInfoRow(t('contact.created'), entity.createdAt ? fmtDay(entity.createdAt) : ''),
+        profileInfoRow(t('contact.id'), entity.id),
+      ]),
+    );
+    if (agent) {
+      const isSelfUser = entity.id === state.meId;
+      const agentRows = [
+        profileInfoRow(t('agent.enable'), agent.enabled ? t('common.yes') : t('common.no')),
+        profileInfoRow(
+          t('agent.trigger'),
+          t(agent.trigger === 'off' ? 'agent.triggerOffShort' : 'agent.triggerMentionShort'),
+        ),
+        profileInfoRow(
+          t('agent.model'),
+          agent.model ? `${agent.model.providerID}/${agent.model.modelID}` : t('agent.modelDefault'),
+        ),
+        profileInfoRow(t('contact.agentId'), agent.agentID || t('agent.agentDefault')),
+      ];
+      // Other people's profiles only expose the high-level attachment summary;
+      // connection credentials/paths/session stats stay on your own profile.
+      if (isSelfUser) {
+        agentRows.push(
+          profileInfoRow(t('agent.url'), agent.url || ''),
+          profileInfoRow(t('agent.username'), agent.username || ''),
+          profileInfoRow(
+            t('agent.password'),
+            agent.hasPassword ? t('contact.passwordSet') : t('contact.notSet'),
+          ),
+          profileInfoRow(t('common.workingDirectory'), agent.directory || ''),
+          profileInfoRow(t('contact.sessions'), agent.sessionCount ?? 0),
+        );
+      }
+      sections.push(profileInfoSection(t('agent.section'), agentRows));
+    }
+  }
+
+  const startBtn = el('button', {
+    class: 'btn primary profile-start-btn',
+    type: 'button',
+    text: t('contact.startConversation'),
+    onclick: () => {
+      if (kind === 'group') {
+        void openRoom(entity.id);
+      } else if (kind === 'tool') {
+        void openToolConversation(entity.id);
+      } else {
+        void openDm(entity.id);
+      }
+    },
+  });
+  const canEdit = (kind === 'user' && entity.id === state.meId) || kind === 'tool';
+  const editBtn = canEdit
+    ? el('button', {
+        class: 'btn profile-edit-btn',
+        type: 'button',
+        text: t('contact.edit'),
+        onclick: () => {
+          openUserEditor(entity.id, {
+            onSaved: () => {
+              renderContactProfile();
+              renderContacts();
+            },
+          });
+        },
+      })
+    : null;
+
+  dom.chat.dataset.profileKind = kind;
+  dom.chat.classList.add('profile-open');
+  dom.profilePane.hidden = false;
+  dom.profilePane.replaceChildren(
+    el('div', { class: 'profile-card' }, [
+      el('div', { class: 'profile-card-eyebrow', text: t('contact.profileTitle') }),
+      el('div', { class: 'profile-card-head' }, headChildren),
+      ...sections,
+      el('div', { class: 'profile-card-actions' }, [startBtn, editBtn]),
+    ]),
+  );
+}
+
+/** Start (or reopen) a private conversation containing only this one tool. */
+async function openToolConversation(toolId) {
+  const tool = getUser(toolId);
+  if (!tool || tool.kind !== 'tool') return;
+  if (window.innerWidth <= 900) closeSidebar();
+  const existing = sortedRooms().find((room) => {
+    if (room.type !== 'group') return false;
+    if (room.createdBy !== state.meId) return false;
+    const ids = room.memberIds || [];
+    return ids.length === 1 && ids[0] === toolId;
+  });
+  if (existing) {
+    await openRoom(existing.id);
+    return;
+  }
+  try {
+    const data = await api('/api/rooms', {
+      method: 'POST',
+      body: {
+        type: 'group',
+        name: tool.displayName,
+        topic: tool.description || '',
+        memberIds: [toolId],
+      },
+    });
+    state.rooms.set(data.room.id, data.room);
+    await openRoom(data.room.id, { load: true, forceScroll: true });
+  } catch (error) {
+    toast(error.message, 'error');
+  }
 }
 
 function groupRow(room) {
   const members = roomMembers(room);
+  const totalMembers = members.length + roomGroups(room).length;
+  const activeProfile =
+    state.contactProfile?.kind === 'group' && state.contactProfile?.id === room.id;
   const row = el(
     'div',
     {
-      class: 'contact-item',
+      class: `contact-item${activeProfile ? ' active' : ''}`,
       role: 'button',
       tabindex: '0',
-      title: `${roomDisplayName(room)} · ${members.length} ${t('common.members')}`,
+      title: `${roomDisplayName(room)} · ${totalMembers} ${t('common.members')}`,
       onclick: () => {
         if (window.innerWidth <= 900) closeSidebar();
-        void openRoom(room.id);
+        showContactProfile('group', room.id);
       },
-      oncontextmenu: (event) => {
-        event.preventDefault();
-        openContextMenu(event.clientX, event.clientY, groupMenuItems(room));
-      },
+      oncontextmenu: (event) => event.preventDefault(),
       onkeydown: (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           row.click();
-        } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-          event.preventDefault();
-          const rect = row.getBoundingClientRect();
-          openContextMenu(rect.left + 24, rect.top + 20, groupMenuItems(room));
         }
       },
     },
@@ -1334,31 +1685,51 @@ function groupRow(room) {
   return row;
 }
 
-function groupMenuItems(room) {
-  const items = [
-    {
-      label: t('common.open'),
-      onSelect: () => {
-        if (window.innerWidth <= 900) closeSidebar();
-        void openRoom(room.id);
-      },
-    },
-  ];
-  if (room.createdBy === state.meId) {
-    items.push({ separator: true }, { label: t('room.delete'), onSelect: () => void deleteGroup(room) });
-  }
-  return items;
-}
-
 function openEditGroup(roomId) {
   const room = getRoom(roomId);
   if (!room || room.type !== 'group') return;
   const isCreator = room.createdBy === state.meId;
+  const members = roomMembers(room);
+  const groupsOnly = roomGroups(room).length > 0;
+  const toolsOnly = !groupsOnly && members.some((u) => u.kind === 'tool');
   // The creator cannot remove themselves; other members cannot remove anyone
   // (the relay enforces this too). Everyone can add new members and edit the
-  // group's name and topic.
-  const lockedIds = new Set(isCreator ? [room.createdBy] : room.memberIds);
-  const checklist = memberChecklist([...state.users.values()], room.memberIds, { lockedIds });
+  // group's name and topic. Tool-only and groups-only rooms do not list their
+  // creator in memberIds; they reach the room as creator.
+  const lockedIds =
+    groupsOnly || toolsOnly
+      ? new Set(isCreator ? [] : room.memberIds)
+      : new Set(isCreator ? [room.createdBy] : room.memberIds);
+  const candidates = new Map();
+  if (groupsOnly) {
+    // Groups-only room: candidates are groups I belong to (only those may be
+    // added) plus groups already here even if I am not a member of them.
+    for (const group of myGroupParticipants()) {
+      if (group.id !== roomId) candidates.set(group.id, group);
+    }
+    for (const memberId of room.memberIds || []) {
+      if (candidates.has(memberId)) continue;
+      const group = state.groupDirectory.get(memberId) || state.rooms.get(memberId);
+      if (group && group.type === 'group') candidates.set(memberId, groupParticipant(group));
+    }
+  } else if (toolsOnly) {
+    // Tool rooms hold only my own tools.
+    for (const user of state.users.values()) {
+      if (user.kind === 'tool' && (user.ownerId === state.meId || !user.ownerId)) {
+        candidates.set(user.id, user);
+      }
+    }
+    for (const memberId of room.memberIds || []) {
+      if (candidates.has(memberId)) continue;
+      const tool = getUser(memberId);
+      if (tool && tool.kind === 'tool') candidates.set(memberId, tool);
+    }
+  } else {
+    for (const user of state.users.values()) {
+      if (user.kind === 'human') candidates.set(user.id, user);
+    }
+  }
+  const checklist = memberChecklist([...candidates.values()], room.memberIds, { lockedIds });
   const nameInput = el('input', {
     type: 'text',
     value: room.name,
@@ -1384,7 +1755,13 @@ function openEditGroup(roomId) {
       text: t('common.save'),
       onclick: async () => {
         const memberIds = checklist.values();
-        if (memberIds.length < 2) return toast(t('room.pickTwo'), 'warn');
+        if (groupsOnly) {
+          if (!memberIds.length) return toast(t('room.pickOneGroup'), 'warn');
+        } else if (toolsOnly) {
+          if (!memberIds.length) return toast(t('room.pickOneTool'), 'warn');
+        } else if (memberIds.length < 2) {
+          return toast(t('room.pickTwo'), 'warn');
+        }
         try {
           const data = await api(`/api/rooms/${encodeURIComponent(roomId)}`, {
             method: 'PATCH',
@@ -1441,6 +1818,61 @@ async function deleteGroup(room) {
   }
 }
 
+function clearRoomHistoryLocally(roomId) {
+  const room = getRoom(roomId);
+  const wasActive = state.activeRoomId === roomId;
+  state.messages.set(roomId, []);
+  state.hasMore.set(roomId, false);
+  state.unread.delete(roomId);
+  state.unreadAgent.delete(roomId);
+  state.typing.delete(roomId);
+  state.triage.delete(roomId);
+  state.agentFailure.delete(roomId);
+  for (const key of [...state.pendingAsk.keys()]) {
+    if (key.startsWith(`${roomId}:`)) state.pendingAsk.delete(key);
+  }
+  for (const [key, delta] of [...state.deltas]) {
+    if (delta.roomId === roomId) state.deltas.delete(key);
+  }
+  if (room) {
+    room.lastMessage = null;
+    room.updatedAt = Date.now();
+    state.rooms.set(roomId, room);
+  }
+  if (wasActive) {
+    state.replyTo = null;
+    readMarkers.set(roomId, Date.now());
+    rendered.roomId = null;
+    rendered.ids = [];
+    rendered.lastDay = null;
+    rendered.transient = '';
+    rendered.people = '';
+    renderMessageList();
+    renderHeader();
+    renderComposer();
+    updateTitle();
+    updateJumpLatest();
+  }
+  renderRoomList();
+  if (state.drawerRoomId === roomId) renderDrawer();
+}
+
+async function clearRoomHistory(room) {
+  const ok = await confirmDialog(t('room.clearHistoryConfirm', { name: roomDisplayName(room) }), {
+    title: t('room.clearHistory'),
+    confirmLabel: t('room.clearHistory'),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.id)}/messages`, { method: 'DELETE' });
+    clearRoomHistoryLocally(room.id);
+    toast(t('room.cleared'), 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
 function removeRoomLocally(roomId) {
   if (!state.rooms.has(roomId)) return;
   const wasActive = state.activeRoomId === roomId;
@@ -1484,6 +1916,7 @@ function renderHeader() {
   const members = roomMembers(room);
   const humans = members.filter((u) => u.kind === 'human');
   const tools = members.filter((u) => u.kind === 'tool');
+  const groups = roomGroups(room);
   const isSelfChat = room.type === 'dm' && (room.memberIds || []).length === 1;
   const typing = roomTyping(room.id);
   let liveLabel = '';
@@ -1514,7 +1947,19 @@ function renderHeader() {
       : el('span', {
           text: isSelfChat
             ? t('room.selfTopic')
-            : `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${t('sidebar.summary', { humans: humans.length, tools: tools.length })}`,
+            : `${room.topic || t(room.type === 'dm' ? 'common.directMessage' : 'common.groupChat')} · ${
+                groups.length
+                  ? !humans.length && !tools.length
+                    ? t('sidebar.summaryGroupsOnly', { groups: groups.length })
+                    : t('sidebar.summaryGroups', {
+                        humans: humans.length,
+                        tools: tools.length,
+                        groups: groups.length,
+                      })
+                  : tools.length && !humans.length
+                    ? t('sidebar.summaryToolsOnly', { tools: tools.length })
+                    : t('sidebar.summary', { humans: humans.length, tools: tools.length })
+              }`,
         }),
     // Presence already shows on the avatars; only surface a dropped socket.
     state.connected
@@ -1648,6 +2093,33 @@ function renderDrawer() {
   const members = roomMembers(room);
   const humans = members.filter((u) => u.kind === 'human');
   const tools = members.filter((u) => u.kind === 'tool');
+  const groups = roomGroups(room);
+
+  const groupNode = (group) => {
+    const canOpen = state.rooms.has(group.id);
+    const open = () => {
+      if (!canOpen) return;
+      closeDrawer();
+      void openRoom(group.id);
+    };
+    return el('div', { class: 'member-row' }, [
+      roomAvatar(group, 34),
+      el(
+        'div',
+        { class: `member-copy${canOpen ? ' member-copy-click' : ''}`, onclick: canOpen ? open : undefined },
+        [
+          el('div', { class: 'member-name' }, [
+            el('span', { text: group.name }),
+            el('span', { class: 'badge group', text: t('common.group') }),
+          ]),
+          el('div', {
+            class: 'member-role',
+            text: group.topic || t('room.groupConversation'),
+          }),
+        ],
+      ),
+    ]);
+  };
 
   const memberNode = (user) => {
     const agentLine =
@@ -1699,9 +2171,10 @@ function renderDrawer() {
       ]),
       el('div', { class: 'drawer-label', text: t('room.topic') }),
       el('div', { class: 'topic-box', text: room.topic || 'No topic set.' }),
-      el('div', { class: 'drawer-label', text: `Participants · ${members.length}` }),
+      el('div', { class: 'drawer-label', text: `Participants · ${members.length + groups.length}` }),
       ...humans.map(memberNode),
       ...tools.map(memberNode),
+      ...groups.map(groupNode),
       room.type === 'group'
         ? el('button', {
             class: 'btn',
@@ -1710,6 +2183,12 @@ function renderDrawer() {
             onclick: () => openEditGroup(room.id),
           })
         : null,
+      el('button', {
+        class: 'btn',
+        style: { marginTop: room.type === 'group' ? '8px' : '16px' },
+        text: t('room.clearHistory'),
+        onclick: () => void clearRoomHistory(room),
+      }),
       room.type === 'group' && room.createdBy === state.meId
         ? el('button', {
             class: 'btn danger',
@@ -1973,8 +2452,10 @@ function renderMessageList({ forceScroll = false } = {}) {
 /** WeChat-style quoted original shown inside a human reply bubble. */
 function buildReplyQuote(parent) {
   const author = getUser(parent.authorId);
+  const group = parent.kind === 'group' ? resolveGroup(parent.authorId) : null;
   let who;
-  if (parent.kind === 'agent') who = author ? t('common.agentOf', { name: author.displayName }) : t('common.agent');
+  if (group) who = group.name;
+  else if (parent.kind === 'agent') who = author ? t('common.agentOf', { name: author.displayName }) : t('common.agent');
   else if (parent.kind === 'tool') who = author?.displayName || t('common.tool');
   else if (parent.authorId === state.meId) who = me()?.displayName || t('chat.selfLabel');
   else who = author?.displayName || t('common.someone');
@@ -2034,18 +2515,22 @@ function jumpToMessage(messageId) {
 }
 
 function buildMessageRow(message) {
-  const author = getUser(message.authorId) || {
-    id: message.authorId,
-    handle: 'unknown',
-    displayName: 'Unknown',
-    kind: 'human',
-  };
+  const groupAuthor = message.kind === 'group' ? resolveGroup(message.authorId) : null;
+  const author = groupAuthor
+    ? groupParticipant(groupAuthor)
+    : getUser(message.authorId) || {
+        id: message.authorId,
+        handle: 'unknown',
+        displayName: 'Unknown',
+        kind: 'human',
+      };
   const room = getRoom(message.roomId);
   const selfChat = room?.type === 'dm' && (room.memberIds || []).length === 1;
   // In your own chat the agent is the other voice: show it on the left.
   const self = message.authorId === state.meId && !(selfChat && message.kind === 'agent');
   const isAgent = message.kind === 'agent';
   const isTool = message.kind === 'tool';
+  const isGroup = message.kind === 'group';
 
   const row = el('div', {
     // In a self-chat the agent is "the other side", so it keeps the incoming
@@ -2054,24 +2539,50 @@ function buildMessageRow(message) {
     dataset: { id: message.id },
   });
 
-  const avatar = avatarEl(author, { size: 36, showStatus: false });
-  avatar.style.cursor = 'pointer';
-  avatar.title = `${author.displayName}${author.role ? ` · ${author.role}` : ''}`;
-  avatar.addEventListener('click', () => openProfile(author.id));
+  const avatar = groupAuthor
+    ? roomAvatar(groupAuthor, 36)
+    : avatarEl(author, { size: 36, showStatus: false });
+  if (groupAuthor) {
+    // Same rule as the drawer: open the group room only when I belong to it.
+    if (state.rooms.has(groupAuthor.id)) {
+      avatar.style.cursor = 'pointer';
+      avatar.addEventListener('click', () => openRoom(groupAuthor.id));
+    }
+    avatar.title = t('common.group');
+  } else {
+    avatar.style.cursor = 'pointer';
+    avatar.title = `${author.displayName}${author.role ? ` · ${author.role}` : ''}`;
+    avatar.addEventListener('click', () => openProfile(author.id));
+  }
   row.append(el('div', { class: 'msg-avatar' }, [avatar]));
 
+  const forwardedFrom = message.meta?.forwardedFrom;
+  const forwardSource = forwardedFrom
+    ? state.rooms.get(forwardedFrom.roomId) || state.groupDirectory.get(forwardedFrom.roomId)
+    : null;
+  // Only the final answer copy delivered to the parent shows the tag; copies
+  // travelling downstream inside subgroups stay plain.
+  const forwardedBadge = message.meta?.forwardedAnswer
+    ? el('span', {
+        class: 'badge forward',
+        title: t('chat.forwardedFrom', { room: forwardSource?.name || t('common.group') }),
+        text: t('chat.forwarded'),
+      })
+    : null;
   const meta = el('div', { class: 'msg-meta' }, [
     self ? null : el('span', { class: 'who', text: author.displayName }),
-    !self && author.role ? roleChip(author.role) : null,
+    !self && !isGroup && author.role ? roleChip(author.role) : null,
     isAgent ? el('span', { class: 'badge agent', title: message.meta?.agentName || t('chat.replyByAgent'), text: t('chat.viaAgent') }) : null,
     isTool ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
+    isGroup ? el('span', { class: 'badge group', text: t('common.group') }) : null,
+    forwardedBadge,
     el('span', { class: 'time', text: fmtTime(message.createdAt) }),
   ]);
 
   const question = isAgent && typeof message.meta?.question === 'string' ? message.meta.question.trim() : '';
   const answer = renderMarkdown(message.text, { users: [...state.users.values()], meId: state.meId });
   const quoted =
-    (message.kind === 'human' || message.kind === 'agent') && message.parentId
+    (message.kind === 'human' || message.kind === 'agent' || message.kind === 'group') && message.parentId
       ? (state.messages.get(message.roomId) || []).find((item) => item.id === message.parentId)
       : null;
   const bubble = isTool
@@ -2251,6 +2762,7 @@ function updateTitle() {
 async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
   const room = getRoom(roomId);
   if (!room) return;
+  clearContactProfile();
 
   const previousRoomId = state.activeRoomId;
   if (previousRoomId && previousRoomId !== roomId && dom.messageScroll) {
@@ -2534,15 +3046,23 @@ function updateMentionPop(forceOpen = false) {
   if (!ctx) return hideMentionPop();
 
   const query = ctx.query.toLowerCase();
-  const items = roomMembers(room)
-    .filter((u) => u.id !== state.meId)
+  const candidates = [
+    ...roomMembers(room).filter((u) => u.id !== state.meId),
+    ...roomGroups(room).map(groupParticipant).filter((g) => g.handle),
+  ];
+  const rank = { human: 0, agent: 0, tool: 1, group: 2 };
+  const items = candidates
     .filter((u) => {
       if (!query) return true;
-      return u.handle.toLowerCase().includes(query) || u.displayName.toLowerCase().includes(query);
+      const handle = (u.handle || '').toLowerCase();
+      const name = (u.displayName || '').toLowerCase();
+      return handle.includes(query) || name.includes(query);
     })
     .sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'human' ? -1 : 1;
-      return a.handle.localeCompare(b.handle);
+      const ra = rank[a.kind] ?? 1;
+      const rb = rank[b.kind] ?? 1;
+      if (ra !== rb) return ra - rb;
+      return (a.handle || '').localeCompare(b.handle || '');
     })
     .slice(0, 8);
 
@@ -2576,10 +3096,19 @@ function updateMentionPop(forceOpen = false) {
           },
         },
         [
-          avatarEl(user, { size: 26 }),
+          user.kind === 'group' ? roomAvatar(user, 26) : avatarEl(user, { size: 26 }),
           el('span', { class: 'mi-name', text: user.displayName }),
           el('span', { class: 'mi-handle', text: `@${user.handle}` }),
-          el('span', { class: 'mi-role', text: user.role || (user.kind === 'tool' ? 'tool' : '') }),
+          el('span', {
+            class: 'mi-role',
+            text:
+              user.role ||
+              (user.kind === 'tool'
+                ? t('common.tool')
+                : user.kind === 'group'
+                  ? t('common.group')
+                  : ''),
+          }),
         ],
       ),
     ),
@@ -2884,8 +3413,12 @@ function memberChecklist(users, selectedIds, { include, lockedIds } = {}) {
       checked: selectedIds.includes(user.id),
       disabled: isLocked,
     });
-    const roleText =
-      user.role && user.role !== 'Tool' ? user.role : user.description || '';
+    const isGroup = user.kind === 'group';
+    const roleText = isGroup
+      ? user.topic || t('room.groupConversation')
+      : user.role && user.role !== 'Tool'
+        ? user.role
+        : user.description || '';
     box.append(
       el(
         'label',
@@ -2895,15 +3428,21 @@ function memberChecklist(users, selectedIds, { include, lockedIds } = {}) {
         },
         [
           checkbox,
-          avatarEl(user, { size: 30 }),
+          isGroup ? roomAvatar(user, 30) : avatarEl(user, { size: 30 }),
           el('div', { class: 'cr-main' }, [
-            el('div', { class: 'cr-name', text: user.displayName }),
+            el('div', { class: 'cr-name', text: user.displayName || user.name }),
             el('div', {
               class: 'cr-role',
-              text: [roleText, `@${user.handle}`].filter(Boolean).join(' · '),
+              text: isGroup
+                ? roleText
+                : [roleText, `@${user.handle}`].filter(Boolean).join(' · '),
             }),
           ]),
-          user.kind === 'tool' ? el('span', { class: 'badge tool', text: t('common.tool') }) : null,
+          isGroup
+            ? el('span', { class: 'badge group', text: t('common.group') })
+            : user.kind === 'tool'
+              ? el('span', { class: 'badge tool', text: t('common.tool') })
+              : null,
         ],
       ),
     );
@@ -2915,11 +3454,37 @@ function memberChecklist(users, selectedIds, { include, lockedIds } = {}) {
 }
 
 function openNewRoom() {
-  const users = [...state.users.values()];
-  const selected = state.meId ? [state.meId] : [];
-  const checklist = memberChecklist(users, selected);
   const nameInput = el('input', { type: 'text', placeholder: t('room.namePlaceholder'), maxlength: '60' });
   const topicInput = el('input', { type: 'text', placeholder: t('room.topicPlaceholder'), maxlength: '200' });
+  const kindSelect = el('select', {}, [
+    el('option', { value: 'people', text: t('room.kindPeople') }),
+    el('option', { value: 'tools', text: t('room.kindTools') }),
+    el('option', { value: 'groups', text: t('room.kindGroups') }),
+  ]);
+  const checklistHost = el('div', {});
+  const hint = el('div', { class: 'hint' });
+  let checklist = null;
+  const buildChecklist = () => {
+    const mode = kindSelect.value;
+    const all = [...state.users.values()];
+    const candidates =
+      mode === 'groups'
+        ? myGroupParticipants()
+        : mode === 'tools'
+          ? all.filter((u) => u.kind === 'tool' && (u.ownerId === state.meId || !u.ownerId))
+          : all.filter((u) => u.kind === 'human');
+    const selected = mode === 'people' && state.meId ? [state.meId] : [];
+    checklist = memberChecklist(candidates, selected);
+    checklistHost.replaceChildren(checklist.node);
+    hint.textContent =
+      mode === 'groups'
+        ? t('room.groupsOnlyHint')
+        : mode === 'tools'
+          ? t('room.toolsOnlyHint')
+          : t('room.creatorHint');
+  };
+  kindSelect.addEventListener('change', buildChecklist);
+  buildChecklist();
 
   const footer = el('div', { style: { display: 'flex', gap: '8px' } }, [
     el('button', { class: 'btn', text: t('common.cancel'), onclick: () => modal.close() }),
@@ -2928,7 +3493,13 @@ function openNewRoom() {
       text: t('room.create'),
       onclick: async () => {
         const memberIds = checklist.values();
-        if (memberIds.length < 2) return toast(t('room.pickTwo'), 'warn');
+        if (kindSelect.value === 'groups') {
+          if (!memberIds.length) return toast(t('room.pickOneGroup'), 'warn');
+        } else if (kindSelect.value === 'tools') {
+          if (!memberIds.length) return toast(t('room.pickOneTool'), 'warn');
+        } else if (memberIds.length < 2) {
+          return toast(t('room.pickTwo'), 'warn');
+        }
         try {
           const data = await api('/api/rooms', {
             method: 'POST',
@@ -2958,9 +3529,14 @@ function openNewRoom() {
       el('div', { class: 'field full' }, [el('label', { text: t('room.name') }), nameInput]),
       el('div', { class: 'field full' }, [el('label', { text: t('room.topic') }), topicInput]),
       el('div', { class: 'field full' }, [
+        el('label', { text: t('room.kind') }),
+        kindSelect,
+        el('div', { class: 'hint', text: t('room.kindHint') }),
+      ]),
+      el('div', { class: 'field full' }, [
         el('label', { text: t('common.members') }),
-        checklist.node,
-        el('div', { class: 'hint', text: t('room.creatorHint') }),
+        checklistHost,
+        hint,
       ]),
     ]),
     footer,

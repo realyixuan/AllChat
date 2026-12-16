@@ -16,6 +16,7 @@ import contextlib
 import logging
 import os
 import pathlib
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -127,10 +128,151 @@ def _room_payload(store: Store, room: dict) -> dict:
     return {**room, "lastMessage": store.last_message(room["id"])}
 
 
+def _group_summaries(store: Store, room: dict) -> list[dict]:
+    """Minimal names for groups that are members of this room (for client display)."""
+    seen: set[str] = set()
+    summaries: list[dict] = []
+    for member in room.get("memberIds") or []:
+        group = store.room_by_id(member)
+        if group and group.get("type") == "group" and group["id"] not in seen:
+            seen.add(group["id"])
+            summaries.append(
+                {
+                    "id": group["id"],
+                    "name": group["name"],
+                    "handle": group.get("handle") or "",
+                    "type": "group",
+                    "topic": group.get("topic") or "",
+                    "memberIds": [],
+                }
+            )
+    return summaries
+
+
+def room_allows_user(store: Store, room: dict | None, user_id: str, seen: set[str] | None = None) -> bool:
+    """Effective membership: direct member, creator, or in a child group.
+
+    Groups that contain groups have no direct human members; people reach them
+    through the groups they belong to.
+    """
+    if not room:
+        return False
+    if user_id in (room.get("memberIds") or []):
+        return True
+    if room.get("createdBy") == user_id:
+        return True
+    if room.get("type") != "group":
+        return False
+    seen = set() if seen is None else seen
+    if room["id"] in seen:
+        return False
+    seen.add(room["id"])
+    for member_id in room.get("memberIds") or []:
+        member = store.room_by_id(member_id)
+        if member and member.get("type") == "group" and room_allows_user(store, member, user_id, seen):
+            return True
+    return False
+
+
+def room_audience(store: Store, room: dict | None, seen: set[str] | None = None) -> list[str]:
+    """Every user id that should receive events for this room."""
+    if not room:
+        return []
+    seen = set() if seen is None else seen
+    if room["id"] in seen:
+        return []
+    seen.add(room["id"])
+    audience: list[str] = []
+
+    def add(user_id: str) -> None:
+        if user_id and user_id not in audience and store.user_by_id(user_id):
+            audience.append(user_id)
+
+    add(room.get("createdBy") or "")
+    for member_id in room.get("memberIds") or []:
+        if store.user_by_id(member_id):
+            add(member_id)
+            continue
+        member = store.room_by_id(member_id)
+        if member and member.get("type") == "group":
+            for uid in room_audience(store, member, seen):
+                add(uid)
+    return audience
+
+
+def visible_users_for(store: Store, user_id: str) -> list[dict]:
+    """People plus the tools this human owns; other tools stay private."""
+    return [
+        user
+        for user in store.users
+        if user.get("kind") != "tool" or user.get("ownerId") == user_id
+    ]
+
+
+def split_room_members(store: Store, raw_members: list) -> tuple[list[str], list[str], list[str]]:
+    """Split requested member ids into people, tools and groups (deduped)."""
+    human_ids: list[str] = []
+    tool_ids: list[str] = []
+    group_ids: list[str] = []
+    for member in raw_members:
+        user = store.user_by_id(member)
+        if user:
+            bucket = tool_ids if user.get("kind") == "tool" else human_ids
+            if member not in bucket:
+                bucket.append(member)
+            continue
+        group = store.room_by_id(member)
+        if group and group.get("type") == "group" and member not in group_ids:
+            group_ids.append(member)
+    return human_ids, tool_ids, group_ids
+
+
+def mention_targets(store: Store, room: dict | None, viewer_id: str | None = None) -> list[dict]:
+    """Resolvable @handles: people, own/room tools, and member groups."""
+    targets: list[dict] = []
+    room_tools = set((room or {}).get("memberIds") or []) if room else set()
+    room_creator = (room or {}).get("createdBy")
+    for user in store.users:
+        if user.get("kind") != "tool":
+            targets.append(user)
+            continue
+        owner = user.get("ownerId")
+        if owner and owner == viewer_id:
+            targets.append(user)
+        elif owner and owner == room_creator and user["id"] in room_tools:
+            targets.append(user)
+    if room and room.get("type") == "group":
+        for member_id in room.get("memberIds") or []:
+            group = store.room_by_id(member_id)
+            if group and group.get("type") == "group" and group.get("handle"):
+                targets.append(group)
+    return targets
+
+
+def make_room_handle(store: Store, name: str, room_id: str | None = None) -> str:
+    base = re.sub(r"[^a-z0-9_-]+", "-", (name or "").lower()).strip("-_")
+    if not base or not base[0].isalnum():
+        base = f"group-{base or 'room'}"
+    base = base[:28]
+
+    def taken(value: str) -> bool:
+        return any((u.get("handle") or "").lower() == value for u in store.users) or any(
+            room.get("id") != room_id and (room.get("handle") or "").lower() == value
+            for room in store.rooms
+        )
+
+    candidate = base
+    suffix = 2
+    while taken(candidate):
+        candidate = f"{base[:26]}-{suffix}"
+        suffix += 1
+    return candidate
+
+
 def _room_for_member(store: Store, room_id: str, user: dict) -> dict:
     """Rooms are private to their members; outsiders get the same 404 as a typo."""
     room = store.room_by_id(room_id)
-    if not room or user["id"] not in (room.get("memberIds") or []):
+    if not room or not room_allows_user(store, room, user["id"]):
         raise ApiError("Unknown room.", 404)
     return room
 
@@ -446,12 +588,162 @@ def create_app(
             "meta": meta or {},
         }
 
-    async def post_message(store: Store, message: dict) -> dict:
+    async def post_message(store: Store, message: dict, *, forward: bool = True) -> dict:
         store.add_message(message)
         room = store.room_by_id(message.get("roomId"))
-        audience = (room.get("memberIds") or []) if room else None
+        audience = room_audience(store, room) if room else None
         await hub.broadcast({"type": "message", "message": message}, user_ids=audience)
+        if forward and room:
+            await forward_message(store, room, message)
         return message
+
+    def group_contains(store: Store, outer_id: str, inner_id: str, seen: set[str] | None = None) -> bool:
+        """True when ``inner_id`` is ``outer_id`` or reachable through its group members."""
+        if outer_id == inner_id:
+            return True
+        seen = set() if seen is None else seen
+        if outer_id in seen:
+            return False
+        seen.add(outer_id)
+        room = store.room_by_id(outer_id)
+        if not room:
+            return False
+        for member in room.get("memberIds") or []:
+            if member == inner_id:
+                return True
+            if store.room_by_id(member) and group_contains(store, member, inner_id, seen):
+                return True
+        return False
+
+    def find_forward_copy(store: Store, source_room_id: str, source_message_id: str, target_room_id: str) -> dict | None:
+        for item in reversed(store.messages_for(target_room_id)):
+            forward = (item.get("meta") or {}).get("forwardedFrom")
+            if forward and forward.get("roomId") == source_room_id and forward.get("messageId") == source_message_id:
+                return item
+        return None
+
+    async def copy_forwarded_message(
+        store: Store,
+        source: dict,
+        target_room: dict,
+        *,
+        author: dict,
+        parent: dict | None,
+        dispatch: bool,
+        as_group: bool = False,
+    ) -> dict:
+        if as_group:
+            # A subgroup answers on its own behalf in the parent group; only
+            # the final answer delivered there carries the forward tag.
+            meta = {
+                "forwardedFrom": {"roomId": source["roomId"], "messageId": source["id"]},
+                "forwardedAnswer": True,
+            }
+            mentions = []
+            kind = "group"
+        else:
+            meta = dict(source.get("meta") or {})
+            meta["forwardedFrom"] = {"roomId": source["roomId"], "messageId": source["id"]}
+            meta.pop("forwardedAnswer", None)
+            target_members = set(room_audience(store, target_room))
+            mentions = [uid for uid in (source.get("mentions") or []) if uid in target_members]
+            kind = source.get("kind") or "human"
+        copy = make_message(
+            room=target_room,
+            author=author,
+            kind=kind,
+            text=source.get("text") or "",
+            parent=parent,
+            mentions=mentions,
+            meta=meta,
+        )
+        await post_message(store, copy, forward=False)
+        if dispatch:
+            spawn(dispatch_message(store, copy, target_room, parent))
+        return copy
+
+    async def forward_message(store: Store, room: dict, message: dict) -> None:
+        """Bridge a parent-room message into subgroups, or a subgroup answer back."""
+        meta = message.get("meta") or {}
+        if meta.get("forwardedFrom") or meta.get("seeded"):
+            return
+        if message.get("kind") == "system":
+            return
+        author = store.user_by_id(message.get("authorId"))
+        if not author:
+            return
+        author_id = author["id"]
+
+        # Parent group -> subgroups whose members include the author. A group
+        # can be @mentioned to address just that subgroup.
+        if room.get("type") == "group":
+            group_members = []
+            for member_id in room.get("memberIds") or []:
+                group = store.room_by_id(member_id)
+                if group and group.get("type") == "group" and group["id"] != room["id"]:
+                    group_members.append(group)
+            if group_members:
+                mentioned = set(message.get("mentions") or [])
+                named_groups = [group for group in group_members if group["id"] in mentioned]
+                targets = named_groups or group_members
+                for target in targets:
+                    if not room_allows_user(store, target, author_id):
+                        continue
+                    parent_copy = None
+                    if message.get("parentId"):
+                        parent_src = store.find_message(room["id"], message["parentId"])
+                        if parent_src:
+                            pf = (parent_src.get("meta") or {}).get("forwardedFrom")
+                            if pf and pf.get("roomId") == target["id"]:
+                                parent_copy = store.find_message(target["id"], pf.get("messageId"))
+                            else:
+                                parent_copy = find_forward_copy(
+                                    store, room["id"], parent_src["id"], target["id"]
+                                )
+                    await copy_forwarded_message(
+                        store, message, target, author=author, parent=parent_copy, dispatch=True
+                    )
+
+        # Subgroup answer -> parent groups whose thread this message belongs to.
+        if room.get("type") == "group":
+            for parent in list(store.rooms):
+                if parent.get("type") != "group" or parent["id"] == room["id"]:
+                    continue
+                if room["id"] not in (parent.get("memberIds") or []):
+                    continue
+                ancestor = message
+                seen: set[str] = set()
+                origin = None
+                while ancestor and ancestor["id"] not in seen:
+                    seen.add(ancestor["id"])
+                    pf = (ancestor.get("meta") or {}).get("forwardedFrom")
+                    if pf and pf.get("roomId") == parent["id"]:
+                        origin = ancestor
+                        break
+                    pid = ancestor.get("parentId")
+                    ancestor = store.find_message(room["id"], pid) if pid else None
+                if not origin:
+                    continue
+                parent_target = None
+                if message.get("parentId"):
+                    parent_src = store.find_message(room["id"], message["parentId"])
+                    if parent_src:
+                        pf = (parent_src.get("meta") or {}).get("forwardedFrom")
+                        if pf and pf.get("roomId") == parent["id"]:
+                            parent_target = store.find_message(parent["id"], pf.get("messageId"))
+                        else:
+                            parent_target = find_forward_copy(
+                                store, room["id"], parent_src["id"], parent["id"]
+                            )
+                await copy_forwarded_message(
+                    store,
+                    message,
+                    parent,
+                    author=room,
+                    parent=parent_target,
+                    dispatch=False,
+                    as_group=True,
+                )
 
     async def enqueue_agent_job(*, user: dict, room: dict, message: dict, reason: str) -> dict:
         job = {
@@ -502,7 +794,7 @@ def create_app(
                     "params": {"max": MAX_HOPS},
                     "message": f"Chain paused: an agent reached its {MAX_HOPS}-message limit in this round.",
                 },
-                user_ids=room.get("memberIds") or [],
+                user_ids=room_audience(store, room),
             )
             return
         # Triage is only meaningful for agents whose owner has a live tab. Tell
@@ -521,7 +813,7 @@ def create_app(
                     "messageId": message["id"],
                     "userIds": sorted(triage_ids),
                 },
-                user_ids=room.get("memberIds") or [],
+                user_ids=room_audience(store, room),
             )
         for job in plan["agentJobs"]:
             if job["reason"] == "triage" and job["user"]["id"] not in triage_ids:
@@ -534,22 +826,33 @@ def create_app(
         key = f"{message['id']}:{tool['id']}"
         if key in executed_tools:
             return
+        # A tool is private to its owner and only runs inside its owner's room.
+        owner = tool.get("ownerId")
+        if owner and owner != room.get("createdBy"):
+            return
         executed_tools[key] = now_ms()
 
         author = store.user_by_id(message.get("authorId"))
+        viewer_id = (
+            author["id"]
+            if author and author.get("kind") == "human"
+            else room.get("createdBy")
+        )
         if message.get("kind") == "agent":
             # Only the call line is the command; prose before it must not leak
             # into the tool (it would become the first word of the command).
             command_text = tool_command_line(message.get("text"), tool.get("handle") or "")
             if command_text is None:
-                command_text = strip_mentions(message.get("text"), store.users)
+                command_text = strip_mentions(
+                    message.get("text"), mention_targets(store, room, viewer_id)
+                )
         else:
             command_text = strip_mentions(
-                message.get("text"), store.users
+                message.get("text"), mention_targets(store, room, viewer_id)
             )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "start", "kind": "tool"},
-            user_ids=room.get("memberIds") or [],
+            user_ids=room_audience(store, room),
         )
 
         result = await run_tool_script(
@@ -562,7 +865,7 @@ def create_app(
         )
         await hub.broadcast(
             {"type": "agent:typing", "roomId": room["id"], "userId": tool["id"], "state": "stop", "kind": "tool"},
-            user_ids=room.get("memberIds") or [],
+            user_ids=room_audience(store, room),
         )
 
         output = format_tool_output(result)
@@ -602,7 +905,7 @@ def create_app(
         if not agent.get("enabled"):
             raise ApiError(f"{user['displayName']} has no enabled agent.", 400)
         room = store.room_by_id(room_id)
-        if not room or user_id not in (room.get("memberIds") or []):
+        if not room or not room_allows_user(store, room, user_id):
             raise ApiError("User is not a member of this room.", 403)
         if question_text:
             # A `/agent <question>` turn has no chat message yet: the question is
@@ -642,7 +945,7 @@ def create_app(
                 # zone, not as a normal typing row in the message history.
                 "triage": is_triage,
             },
-            user_ids=room.get("memberIds") or [],
+            user_ids=room_audience(store, room),
         )
         started_at = now_ms()
 
@@ -654,7 +957,7 @@ def create_app(
 
         async def delta(payload: dict) -> None:
             await hub.broadcast(
-                {"type": "agent:delta", **payload}, user_ids=room.get("memberIds") or []
+                {"type": "agent:delta", **payload}, user_ids=room_audience(store, room)
             )
 
         async def run() -> dict:
@@ -689,11 +992,15 @@ def create_app(
                         original_request = (
                             f"@{human_author['handle']}: {human_message['text']}" if human_author else f"someone: {human_message['text']}"
                         )
+                if not original_request and agent_message:
+                    question = as_string((agent_message.get("meta") or {}).get("question"), 20000).strip()
+                    if question:
+                        original_request = question
 
             prompt_text = build_agent_prompt(
                 owner=user,
                 room=room,
-                users=store.users,
+                users=visible_users_for(store, user_id),
                 transcript_messages=transcript,
                 message=message,
                 reason=prompt_reason,
@@ -774,7 +1081,7 @@ def create_app(
                     "kind": "agent",
                     "triage": is_triage,
                 },
-                user_ids=room.get("memberIds") or [],
+                user_ids=room_audience(store, room),
             )
 
     # ------------------------------------------------------------------
@@ -859,7 +1166,7 @@ def create_app(
         for room in changed_rooms:
             await hub.broadcast(
                 {"type": "room", "room": _room_payload(store, room)},
-                user_ids=room.get("memberIds") or [],
+                user_ids=room_audience(store, room),
             )
         await hub.broadcast({"type": "user", "user": sanitize_user(user)})
 
@@ -933,14 +1240,30 @@ def create_app(
         store = store_of(request)
         detected = request.app.state.detected
         me = actor(request)
+        my_rooms = [room for room in store.rooms if room_allows_user(store, room, me["id"])]
+        directory_ids: set[str] = set()
+        for room in my_rooms:
+            for member in room.get("memberIds") or []:
+                group = store.room_by_id(member)
+                if group and group.get("type") == "group":
+                    directory_ids.add(group["id"])
+        group_directory = [
+            {
+                "id": group["id"],
+                "name": group["name"],
+                "handle": group.get("handle") or "",
+                "type": "group",
+                "topic": group.get("topic") or "",
+                "memberIds": [],
+            }
+            for group in (store.room_by_id(member_id) for member_id in sorted(directory_ids))
+            if group
+        ]
         return {
             "me": sanitize_user(me),
-            "users": sanitize_users(store.users),
-            "rooms": [
-                _room_payload_for(store, room, me)
-                for room in store.rooms
-                if me["id"] in (room.get("memberIds") or [])
-            ],
+            "users": sanitize_users(visible_users_for(store, me["id"])),
+            "rooms": [_room_payload_for(store, room, me) for room in my_rooms],
+            "groupDirectory": group_directory,
             "online": hub.online_user_ids(),
             "settings": {"maxHops": MAX_HOPS, "version": VERSION},
             "defaults": {
@@ -956,14 +1279,19 @@ def create_app(
 
     @app.get("/api/users")
     async def list_users(request: Request) -> dict:
-        return {"users": sanitize_users(store_of(request).users)}
+        store = store_of(request)
+        me = actor(request)
+        return {"users": sanitize_users(visible_users_for(store, me["id"]))}
 
     @app.post("/api/users", status_code=201)
     async def create_user(request: Request) -> dict:
         store = store_of(request)
         body = await _read_json(request)
+        me = actor(request)
         if body.get("kind") != "tool":
             raise ApiError("People sign up through the registration form; this endpoint creates tools.", 400)
+        if me.get("kind") != "human":
+            raise ApiError("Only people can create tools.", 403)
         kind = "tool"
         handle = as_string(body.get("handle"), 40).strip().lower()
         if not is_valid_handle(handle):
@@ -978,6 +1306,7 @@ def create_app(
             "handle": handle,
             "displayName": as_string(body.get("displayName"), 80).strip() or handle,
             "kind": kind,
+            "ownerId": me["id"],
             "role": as_string(body.get("role"), 80) or ("Tool" if kind == "tool" else "Team member"),
             "description": as_string(body.get("description"), 400),
             "avatar": {
@@ -1026,7 +1355,9 @@ def create_app(
         user["tool"] = tool_config
 
         store.add_user(user)
-        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
+        await hub.broadcast(
+            {"type": "user", "user": sanitize_user(user)}, user_ids=[me["id"]]
+        )
         return {"user": sanitize_user(user)}
 
     @app.patch("/api/users/{user_id}")
@@ -1036,7 +1367,10 @@ def create_app(
         if not user:
             raise ApiError("Unknown participant.", 404)
         me = actor(request)
-        if user["id"] != me["id"] and user.get("kind") != "tool":
+        if user.get("kind") == "tool":
+            if user.get("ownerId") != me["id"]:
+                raise ApiError("Unknown participant.", 404)
+        elif user["id"] != me["id"]:
             raise ApiError("You can only edit your own profile.", 403)
         body = await _read_json(request)
 
@@ -1200,7 +1534,11 @@ def create_app(
                     store.data["sessions"].pop(token, None)
 
         store.save()
-        await hub.broadcast({"type": "user", "user": sanitize_user(user)})
+        event = {"type": "user", "user": sanitize_user(user)}
+        if user.get("kind") == "tool":
+            await hub.broadcast(event, user_ids=[me["id"]])
+        else:
+            await hub.broadcast(event)
         return {"user": sanitize_user(user)}
 
     @app.delete("/api/users/{user_id}")
@@ -1210,14 +1548,31 @@ def create_app(
         if not user:
             raise ApiError("Unknown participant.", 404)
         me = actor(request)
-        if user.get("kind") == "human" and user["id"] != me["id"]:
+        if user.get("kind") == "tool":
+            if user.get("ownerId") != me["id"]:
+                raise ApiError("Unknown participant.", 404)
+        elif user["id"] != me["id"]:
             raise ApiError("You can only remove your own account.", 403)
         old_image = (user.get("avatar") or {}).get("imageUrl") or ""
+        if user.get("kind") == "human":
+            owned_tools = [
+                tool
+                for tool in store.users
+                if tool.get("kind") == "tool" and tool.get("ownerId") == user_id
+            ]
+            for tool in owned_tools:
+                tool_image = (tool.get("avatar") or {}).get("imageUrl") or ""
+                store.remove_user(tool["id"])
+                remove_local_avatar(tool_image)
+                remove_tool_script(tool["id"])
         store.remove_user(user_id)
         remove_local_avatar(old_image)
         if user.get("kind") == "tool":
             remove_tool_script(user_id)
-        await hub.broadcast({"type": "user:removed", "userId": user_id})
+        if user.get("kind") == "tool":
+            await hub.broadcast({"type": "user:removed", "userId": user_id}, user_ids=[me["id"]])
+        else:
+            await hub.broadcast({"type": "user:removed", "userId": user_id})
         return {"ok": True}
 
     @app.post("/api/avatars", status_code=201)
@@ -1272,7 +1627,7 @@ def create_app(
             "rooms": [
                 _room_payload_for(store, room, user)
                 for room in store.rooms
-                if user["id"] in (room.get("memberIds") or [])
+                if room_allows_user(store, room, user["id"])
             ]
         }
 
@@ -1282,18 +1637,17 @@ def create_app(
         body = await _read_json(request)
         room_type = "dm" if body.get("type") == "dm" else "group"
         raw_members = body.get("memberIds") if isinstance(body.get("memberIds"), list) else []
-        member_ids: list[str] = []
-        for member in raw_members:
-            candidate = store.user_by_id(member)
-            if candidate and member not in member_ids:
-                member_ids.append(member)
         created_by = actor(request)["id"]
         me_id = created_by
-        if me_id not in member_ids:
-            member_ids.append(me_id)
+        human_ids, tool_ids, group_ids = split_room_members(store, raw_members)
 
-        self_chat = room_type == "dm" and member_ids == [me_id]
         if room_type == "dm":
+            if tool_ids or group_ids:
+                raise ApiError("A DM can only contain people.", 400)
+            member_ids = list(human_ids)
+            if me_id not in member_ids:
+                member_ids.append(me_id)
+            self_chat = member_ids == [me_id]
             if len(member_ids) != 2 and not self_chat:
                 raise ApiError("A DM needs two members, or a single member for a self-chat.")
             members = [store.user_by_id(member) for member in member_ids]
@@ -1303,26 +1657,57 @@ def create_app(
             existing = store.find_dm(me_id, other_id)
             if existing:
                 return {"room": _room_payload(store, existing), "existing": True}
-        elif len(member_ids) < 2:
-            raise ApiError("A group needs at least two members.")
+        else:
+            if sum(bool(bucket) for bucket in (human_ids, tool_ids, group_ids)) > 1:
+                raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
+            if group_ids:
+                for group_id in group_ids:
+                    if not room_allows_user(store, store.room_by_id(group_id), created_by):
+                        raise ApiError("You must be a member of a group to add it.", 403)
+                member_ids = list(group_ids)
+                if not member_ids:
+                    raise ApiError("A group needs at least one group.")
+            elif tool_ids:
+                for tool_id in tool_ids:
+                    tool = store.user_by_id(tool_id)
+                    if not tool or tool.get("ownerId") != me_id:
+                        raise ApiError("You can only add your own tools.", 403)
+                member_ids = list(tool_ids)
+                if not member_ids:
+                    raise ApiError("A tool group needs at least one tool.")
+            else:
+                member_ids = list(human_ids)
+                if me_id not in member_ids:
+                    member_ids.append(me_id)
+                if len(member_ids) < 2:
+                    raise ApiError("A group needs at least two members.")
 
         member_users = [store.user_by_id(member) for member in member_ids]
+        member_entries = member_users + [
+            room for member in member_ids for room in [store.room_by_id(member)] if room
+        ]
         requested_name = as_string(body.get("name"), 60).strip()
         if room_type == "dm":
             if len(member_ids) == 1:
                 name = requested_name or member_users[0]["displayName"]
             else:
                 name = " & ".join(u["displayName"] for u in member_users if u)
+            default_topic = "Message yourself" if len(member_ids) == 1 else "Direct message"
         else:
             name = (
                 requested_name
-                or " & ".join(u["displayName"] for u in member_users if u and u.get("kind") == "human")
+                or " & ".join(
+                    (entry.get("displayName") or entry.get("name"))
+                    for entry in member_entries
+                    if entry
+                    and (
+                        entry.get("kind") in ("human", "tool")
+                        or entry.get("type") == "group"
+                    )
+                )
                 or "New room"
             )
-        if room_type == "dm" and len(member_ids) == 1:
-            default_topic = "Message yourself"
-        else:
-            default_topic = "Direct message" if room_type == "dm" else ""
+            default_topic = ""
         room = {
             "id": new_id("r"),
             "name": name,
@@ -1333,10 +1718,16 @@ def create_app(
             "createdAt": now_ms(),
             "updatedAt": now_ms(),
         }
+        if room_type == "group":
+            room["handle"] = make_room_handle(store, name)
         store.add_room(room)
         await hub.broadcast(
-            {"type": "room", "room": _room_payload(store, room)},
-            user_ids=room.get("memberIds") or [],
+            {
+                "type": "room",
+                "room": _room_payload(store, room),
+                "groups": _group_summaries(store, room),
+            },
+            user_ids=room_audience(store, room),
         )
         return {"room": _room_payload(store, room)}
 
@@ -1345,6 +1736,7 @@ def create_app(
         store = store_of(request)
         user = actor(request)
         room = _room_for_member(store, room_id, user)
+        old_audience = set(room_audience(store, room))
         body = await _read_json(request)
         new_name = None
         if body.get("name") is not None and room.get("type") == "group":
@@ -1352,45 +1744,97 @@ def create_app(
         new_topic = None
         if body.get("topic") is not None:
             new_topic = as_string(body["topic"], 200)
-        removed_ids: list[str] = []
         if isinstance(body.get("memberIds"), list):
             previous = list(room.get("memberIds") or [])
-            members: list[str] = []
-            for member in body["memberIds"]:
-                candidate = store.user_by_id(member)
-                if candidate and member not in members:
-                    members.append(member)
+            prev_humans, prev_tools, prev_groups = split_room_members(store, previous)
+            # The requested list may contain ids that are not stored users/rooms
+            # yet; classify them the same way as the previous members.
+            requested = list(body["memberIds"])
+            human_members, tool_members, group_members = split_room_members(
+                store, requested
+            )
+            if room.get("type") == "dm":
+                if tool_members or group_members:
+                    raise ApiError("A DM can only contain people.", 400)
+                if len(set(human_members)) > 2 or sum(
+                    bool(bucket) for bucket in (human_members, tool_members, group_members)
+                ) > 1:
+                    raise ApiError("A DM can only contain people.", 400)
+                members = human_members
+                room_kind = "dm"
+            else:
+                if prev_groups:
+                    room_kind = "groups"
+                elif prev_tools:
+                    room_kind = "tools"
+                else:
+                    room_kind = "people"
+                if sum(bool(bucket) for bucket in (human_members, tool_members, group_members)) > 1:
+                    raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
+                if room_kind == "groups":
+                    if human_members or tool_members:
+                        raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
+                    members = group_members
+                elif room_kind == "tools":
+                    if human_members or group_members:
+                        raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
+                    members = tool_members
+                else:
+                    if tool_members or group_members:
+                        raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
+                    members = human_members
             removed_ids = [member for member in previous if member not in members]
             if room.get("type") == "group" and removed_ids:
                 if room.get("createdBy") != user["id"]:
                     raise ApiError("Only the creator can remove members from this group.", 403)
                 if room.get("createdBy") in removed_ids:
                     raise ApiError("The creator cannot be removed from the group.")
-            if room.get("type") == "dm" and len(members) != 2:
+            added_ids = [member for member in members if member not in previous]
+            if room_kind == "groups":
+                for group_id in added_ids:
+                    subgroup = store.room_by_id(group_id)
+                    if not room_allows_user(store, subgroup, user["id"]):
+                        raise ApiError("You must be a member of a group to add it.", 403)
+                    if group_contains(store, group_id, room_id):
+                        raise ApiError("Adding this group would create a cycle.")
+            elif room_kind == "tools":
+                for tool_id in added_ids:
+                    tool = store.user_by_id(tool_id)
+                    if not tool or tool.get("ownerId") != user["id"]:
+                        raise ApiError("You can only add your own tools.", 403)
+            if room_kind == "dm" and len(members) != 2:
                 raise ApiError("A DM keeps exactly two members.")
-            if room.get("type") == "group" and len(members) < 2:
-                raise ApiError("A group needs two members.")
+            if room.get("type") == "group":
+                if room_kind == "groups":
+                    if len(members) < 1:
+                        raise ApiError("A group needs at least one group.")
+                elif room_kind == "tools":
+                    if len(members) < 1:
+                        raise ApiError("A tool group needs at least one tool.")
+                elif len(members) < 2:
+                    raise ApiError("A group needs two members.")
             room["memberIds"] = members
             for removed_id in removed_ids:
                 removed_user = store.user_by_id(removed_id)
                 if removed_user:
                     purge_room_state(removed_user, room_id)
-        # Apply the other edits only after membership validation succeeds.
         if new_name is not None:
             room["name"] = new_name
         if new_topic is not None:
             room["topic"] = new_topic
         store.update_room(room_id, {})
+        new_audience = room_audience(store, room)
         await hub.broadcast(
-            {"type": "room", "room": _room_payload(store, room)},
-            user_ids=room.get("memberIds") or [],
+            {
+                "type": "room",
+                "room": _room_payload(store, room),
+                "groups": _group_summaries(store, room),
+            },
+            user_ids=new_audience,
         )
-        if removed_ids:
-            # The removed members' tabs drop the room immediately.
-            await hub.broadcast(
-                {"type": "room:removed", "roomId": room_id},
-                user_ids=removed_ids,
-            )
+        lost = sorted(old_audience - set(new_audience))
+        if lost:
+            await hub.broadcast({"type": "room:removed", "roomId": room_id}, user_ids=lost)
         return {"room": _room_payload(store, room)}
 
     @app.delete("/api/rooms/{room_id}")
@@ -1402,11 +1846,52 @@ def create_app(
             raise ApiError("Only group conversations can be deleted.", 400)
         if room.get("createdBy") != user["id"]:
             raise ApiError("Only the creator can delete this group.", 403)
-        audience = list(room.get("memberIds") or [])
+        audience = room_audience(store, room)
+        parents = [
+            other
+            for other in store.rooms
+            if other.get("id") != room_id and room_id in (other.get("memberIds") or [])
+        ]
+        parent_audiences = {parent["id"]: set(room_audience(store, parent)) for parent in parents}
         for member in store.users:
             purge_room_state(member, room_id)
         store.remove_room(room_id)
         await hub.broadcast({"type": "room:removed", "roomId": room_id}, user_ids=audience)
+        for parent in parents:
+            parent["memberIds"] = [m for m in parent.get("memberIds") or [] if m != room_id]
+            store.update_room(parent["id"], {})
+            new_audience = room_audience(store, parent)
+            await hub.broadcast(
+                {
+                    "type": "room",
+                    "room": _room_payload(store, parent),
+                    "groups": _group_summaries(store, parent),
+                },
+                user_ids=new_audience,
+            )
+            lost = sorted(parent_audiences.get(parent["id"], set()) - set(new_audience))
+            if lost:
+                await hub.broadcast({"type": "room:removed", "roomId": parent["id"]}, user_ids=lost)
+        return {"ok": True, "roomId": room_id}
+
+    @app.delete("/api/rooms/{room_id}/messages")
+    async def clear_room_messages(room_id: str, request: Request) -> dict:
+        """Clear the conversation history for everyone in the room."""
+        store = store_of(request)
+        user = actor(request)
+        room = _room_for_member(store, room_id, user)
+        store.clear_messages(room_id)
+        # Drop per-room agent sessions so the next turn starts with a clean
+        # context instead of remembering the cleared transcript.
+        for member in store.users:
+            sessions = (member.get("agent") or {}).get("sessions")
+            if isinstance(sessions, dict):
+                sessions.pop(room_id, None)
+        store.update_room(room_id, {})
+        await hub.broadcast(
+            {"type": "room:cleared", "roomId": room_id, "clearedBy": user["id"]},
+            user_ids=room_audience(store, room),
+        )
         return {"ok": True, "roomId": room_id}
 
     @app.get("/api/rooms/{room_id}/messages")
@@ -1506,7 +1991,9 @@ def create_app(
             kind="agent" if via_agent else "human",
             text=text,
             parent=parent,
-            mentions=extract_mentions(text, store.users)["mentionedIds"],
+            mentions=extract_mentions(
+                text, mention_targets(store, room, author["id"])
+            )["mentionedIds"],
             meta=meta,
         )
         await post_message(store, message)
@@ -1566,7 +2053,7 @@ def create_app(
                         "userId": user_id,
                         "replied": bool(result and not result.get("suppressed")),
                     },
-                    user_ids=room.get("memberIds") or [],
+                    user_ids=room_audience(store, room),
                 )
 
     @app.post("/api/agent/ask")
@@ -1578,8 +2065,7 @@ def create_app(
         text = as_string(body.get("text"), 20000).strip()
         if not room_id or not text:
             raise ApiError("roomId and text are required.")
-        if not store.room_by_id(room_id):
-            raise ApiError("Unknown room.", 404)
+        _room_for_member(store, room_id, actor(request))
         return await invoke_agent_for_user(
             store, user_id=user_id, room_id=room_id, question_text=text, reason="question"
         )
@@ -1622,14 +2108,15 @@ def create_app(
     @app.post("/api/tools/{tool_id}/test")
     async def tool_test(tool_id: str, request: Request) -> dict:
         store = store_of(request)
+        me = actor(request)
         tool = store.user_by_id(as_string(tool_id, 80))
-        if not tool or tool.get("kind") != "tool":
+        if not tool or tool.get("kind") != "tool" or tool.get("ownerId") != me["id"]:
             raise ApiError("Unknown tool.", 404)
         body = await _read_json(request)
         text = as_string(body.get("text"), 2000) or "help"
         result = await run_tool_script(
             tool_user=tool,
-            command_text=strip_mentions(text, store.users),
+            command_text=strip_mentions(text, mention_targets(store, None, me["id"])),
             full_message=text,
             room={"id": "test", "name": "tool-test"},
             from_user={"id": "u_tester", "handle": "tester"},
@@ -1650,7 +2137,7 @@ def create_app(
                 "userId": user["id"],
                 "state": "stop" if body.get("state") == "stop" else "start",
             },
-            user_ids=room.get("memberIds") or [],
+            user_ids=room_audience(store, room),
         )
         return {"ok": True}
 

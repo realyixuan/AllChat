@@ -469,11 +469,15 @@ def build_agent_prompt(
             f"A tool you called has now answered.{original}\n"
             f"Tool result from {author_label}:\n"
             f"```\n{message.get('text')}\n```\n\n"
-            "Finish the task now:\n"
-            "1. Answer the original request using the tool output above. Treat it as authoritative.\n"
-            f"2. Do NOT call {author_label} again for this question, and do not repeat the same command.\n"
-            "3. If the tool failed, say what failed and suggest the next step.\n"
-            "4. Reply with the final answer only — no name prefix, no \"Agent:\" prefix. Markdown is welcome."
+            "Continue working on the task:\n"
+            "1. Use the tool output above as authoritative and check whether the task is complete.\n"
+            f"2. If you still need live data or another action, put the next tool call on its own line, "
+            f"for example: {author_label} <command>. You may call {author_label} again with a new command; "
+            "do not repeat the exact same command unless you are retrying after a failure.\n"
+            "3. If you do not need another tool call, finish with the final answer. Do not include any "
+            "@mention (an @ tool call means you want the tool to keep working; a reply with no @ signals completion).\n"
+            "4. If the tool failed, explain what failed and either try a corrected call on its own line or finish with the best next step.\n"
+            "5. Reply with the answer only — no name prefix, no \"Agent:\" prefix. Markdown is welcome."
         )
 
     if reason == "triage":

@@ -57,6 +57,8 @@ class Store:
         self.data.setdefault("sessions", {})
         changed = self._migrate_tool_commands()
         changed = self._migrate_tenancy() or changed
+        changed = self._migrate_room_handles() or changed
+        changed = self._migrate_tool_ownership() or changed
         if changed or seeded:
             await self.flush()
         return self
@@ -111,6 +113,128 @@ class Store:
                 if room.get("memberIds") != all_ids:
                     room["memberIds"] = list(all_ids)
                     changed = True
+        return changed
+
+    def _migrate_room_handles(self) -> bool:
+        """Give every group room a unique @handle so groups can be mentioned."""
+        changed = False
+        user_handles = {(user.get("handle") or "").lower() for user in self.data.get("users", [])}
+        used: set[str] = set(user_handles)
+        for room in self.data.get("rooms", []):
+            if room.get("type") != "group":
+                continue
+            handle = (room.get("handle") or "").lower()
+            if not handle or handle in used:
+                base = re.sub(r"[^a-z0-9_-]+", "-", (room.get("name") or "").lower()).strip("-_")
+                if not base or not base[0].isalnum():
+                    base = f"group-{base or 'room'}"
+                base = base[:28]
+                candidate = base
+                suffix = 2
+                while candidate in used:
+                    candidate = f"{base[:26]}-{suffix}"
+                    suffix += 1
+                room["handle"] = candidate
+                handle = candidate
+                changed = True
+            used.add(handle)
+        return changed
+
+    def _migrate_tool_ownership(self) -> bool:
+        """Bind legacy tools to a creator and clean up pre-ownership mixed rooms.
+
+        Tools now belong to exactly one human owner. Old stores have unowned
+        tools and shared human+tools rooms; bind each tool to the creator of the
+        most recent room it appeared in (falling back to the first human) and
+        detach tools from rooms that also contain people or groups.
+        """
+        changed = False
+        users = self.data.get("users", [])
+        humans = [user for user in users if user.get("kind") == "human"]
+        human_ids = {user["id"] for user in humans}
+        rooms = self.data.get("rooms", [])
+        for user in users:
+            if user.get("kind") != "tool":
+                continue
+            owner = user.get("ownerId")
+            if owner in human_ids:
+                continue
+            containing = [
+                room for room in rooms if user["id"] in (room.get("memberIds") or [])
+            ]
+            containing.sort(
+                key=lambda room: room.get("updatedAt") or room.get("createdAt") or 0,
+                reverse=True,
+            )
+            chosen = next(
+                (
+                    room.get("createdBy")
+                    for room in containing
+                    if room.get("createdBy") in human_ids
+                ),
+                "",
+            )
+            if not chosen and humans:
+                chosen = humans[0]["id"]
+            user["ownerId"] = chosen
+            changed = True
+
+        users_by_id = {user["id"]: user for user in users}
+        rooms_by_id = {room["id"]: room for room in rooms}
+        removed_by_room: dict[str, set[str]] = {}
+        for room in rooms:
+            if room.get("type") != "group":
+                continue
+            members = list(room.get("memberIds") or [])
+            human_members: list[str] = []
+            tool_members: list[str] = []
+            group_members: list[str] = []
+            for member in members:
+                user = users_by_id.get(member)
+                if user:
+                    if user.get("kind") == "tool":
+                        tool_members.append(member)
+                    else:
+                        human_members.append(member)
+                elif member in rooms_by_id:
+                    group_members.append(member)
+                else:
+                    human_members.append(member)
+            removed_tools: list[str] = []
+            if tool_members and (human_members or group_members):
+                new_members = human_members or group_members
+                removed_tools = tool_members
+            elif tool_members:
+                owner = room.get("createdBy")
+                keep = [
+                    member
+                    for member in tool_members
+                    if users_by_id[member].get("ownerId") == owner
+                ]
+                removed_tools = [member for member in tool_members if member not in keep]
+                new_members = keep
+            elif human_members and group_members:
+                new_members = human_members
+            else:
+                new_members = members
+            if new_members != members:
+                room["memberIds"] = new_members
+                changed = True
+            if removed_tools:
+                removed_by_room[room["id"]] = set(removed_tools)
+
+        for room_id, removed_tools in removed_by_room.items():
+            messages = self.data.get("messages", {}).get(room_id)
+            if not isinstance(messages, list):
+                continue
+            filtered = [
+                message
+                for message in messages
+                if message.get("authorId") not in removed_tools
+            ]
+            if len(filtered) != len(messages):
+                self.data["messages"][room_id] = filtered
+                changed = True
         return changed
 
     async def reset(self) -> None:
@@ -206,6 +330,18 @@ class Store:
         if len(self.data["rooms"]) == before:
             return False
         self.data["messages"].pop(room_id, None)
+        self.save()
+        return True
+
+    def clear_messages(self, room_id: str) -> bool:
+        """Remove every stored message in one room (keeps the room itself)."""
+        messages = self.data.get("messages")
+        if not isinstance(messages, dict) or room_id not in messages:
+            return False
+        messages[room_id] = []
+        room = self.room_by_id(room_id)
+        if room:
+            room.pop("lastMessageAt", None)
         self.save()
         return True
 

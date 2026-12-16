@@ -343,17 +343,129 @@ async function main() {
     );
     check(
       await page.evaluate(() => {
-        const text = document.querySelector('#contact-list').innerText;
-        return /People/i.test(text) && /Tools/i.test(text);
+        const titles = [...document.querySelectorAll('#contact-list .contact-section-title')].map(
+          (node) => node.textContent,
+        );
+        return titles.some((title) => /People/i.test(title)) && !titles.some((title) => /Tools/i.test(title));
       }),
-      'contacts pane groups people and tools',
+      'contacts pane lists people without a top-level tools section',
     );
     check(
       await page.evaluate(() => {
         const text = document.querySelector('#contact-list').innerText;
-        return /Redis/.test(text) && /Ops/.test(text) && /TOOL/.test(text);
+        return !/Redis/.test(text) && document.querySelectorAll('#contact-list .contact-nested').length === 0;
       }),
-      'tools appear in the sidebar contact list',
+      'own tools stay collapsed until clicking yourself',
+    );
+    await page.evaluate(() => {
+      const row = [...document.querySelectorAll('#contact-list .contact-item')].find((node) =>
+        /Alice Chen/.test(node.innerText),
+      );
+      row?.click();
+    });
+    await sleep(200);
+    check(
+      await page.evaluate(() => {
+        const text = document.querySelector('#contact-list').innerText;
+        return (
+          /Redis/.test(text) &&
+          /Ops/.test(text) &&
+          /TOOL/.test(text) &&
+          document.querySelectorAll('#contact-list .contact-nested').length >= 3
+        );
+      }),
+      'clicking yourself unfolds your own tools underneath',
+    );
+    check(
+      await page.evaluate(() => {
+        const pane = document.querySelector('#profile-pane');
+        return (
+          pane &&
+          !pane.hidden &&
+          /Alice Chen/.test(pane.innerText) &&
+          /Agent attachment/i.test(pane.innerText) &&
+          /OpenCode URL/i.test(pane.innerText) &&
+          /Created/i.test(pane.innerText) &&
+          Boolean(pane.querySelector('.profile-start-btn')) &&
+          Boolean(pane.querySelector('.profile-edit-btn'))
+        );
+      }),
+      'clicking a person shows their full profile with Start conversation and Edit in the right window',
+    );
+    await page.click('#profile-pane .profile-edit-btn');
+    await page.waitForSelector('.modal', { timeout: 5_000 });
+    check(
+      (await page.$eval('.modal-title', (node) => node.textContent)).includes('@alice'),
+      'Edit on your own profile opens the profile editor',
+    );
+    await page.evaluate(() => document.querySelector('.modal-head .icon-btn')?.click());
+    await sleep(200);
+    await page.evaluate(() => {
+      const row = [...document.querySelectorAll('#contact-list .contact-nested')].find((node) =>
+        /Redis/.test(node.innerText),
+      );
+      row?.click();
+    });
+    await sleep(150);
+    check(
+      await page.evaluate(() => {
+        const pane = document.querySelector('#profile-pane');
+        return (
+          pane &&
+          !pane.hidden &&
+          /Redis/.test(pane.innerText) &&
+          /Command/i.test(pane.innerText) &&
+          /Owner/i.test(pane.innerText) &&
+          /Mode/i.test(pane.innerText) &&
+          /Timeout/i.test(pane.innerText) &&
+          Boolean(pane.querySelector('.profile-start-btn')) &&
+          Boolean(pane.querySelector('.profile-edit-btn'))
+        );
+      }),
+      'clicking a nested tool shows its full profile with Start conversation and Edit',
+    );
+    await page.evaluate(() => document.querySelector('#profile-pane .profile-start-btn')?.click());
+    await page.waitForFunction(
+      () => document.querySelector('#profile-pane')?.hidden && document.querySelector('.chat-title')?.textContent === 'Redis',
+      { timeout: 5_000 },
+    );
+    check(
+      await page.evaluate(
+        () => document.querySelector('#profile-pane')?.hidden &&
+          document.querySelector('.chat-title')?.textContent === 'Redis',
+      ),
+      'Start conversation on a tool opens a conversation with that single tool',
+    );
+    await page.evaluate(() => {
+      const row = [...document.querySelectorAll('#contact-list .contact-item')].find((node) =>
+        /My tools/.test(node.innerText) && !node.classList.contains('contact-nested'),
+      );
+      row?.click();
+    });
+    await sleep(150);
+    check(
+      await page.evaluate(() => {
+        const pane = document.querySelector('#profile-pane');
+        return (
+          pane &&
+          !pane.hidden &&
+          /My tools/.test(pane.innerText) &&
+          /Creator/i.test(pane.innerText) &&
+          /Type/i.test(pane.innerText) &&
+          /Topic/i.test(pane.innerText) &&
+          Boolean(pane.querySelector('.profile-start-btn'))
+        );
+      }),
+      'clicking a group shows its full profile with Start conversation',
+    );
+    await page.evaluate(() => document.querySelector('#profile-pane .profile-start-btn')?.click());
+    await sleep(500);
+    check(
+      await page.evaluate(() => {
+        const pane = document.querySelector('#profile-pane');
+        return pane?.hidden && document.querySelector('.chat-title')?.textContent === 'My tools';
+      }),
+      'Start conversation opens the group room',
     );
     check(
       (await page.$$('#contact-list .contact-action')).length === 0,
@@ -414,31 +526,20 @@ async function main() {
     );
     await page.keyboard.press('Escape');
     await sleep(200);
-    const contactMenu = await page.evaluate(() => {
+    const rightClickPopup = await page.evaluate(() => {
       const row = document.querySelector('#contact-list .contact-item');
-      if (!row) return null;
+      if (!row) return true;
       const rect = row.getBoundingClientRect();
-      row.dispatchEvent(
-        new MouseEvent('contextmenu', {
-          bubbles: true,
-          clientX: rect.left + 30,
-          clientY: rect.top + 10,
-        }),
-      );
-      return [...document.querySelectorAll('.context-menu-item')].map((node) => node.textContent);
+      const event = new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left + 30,
+        clientY: rect.top + 10,
+      });
+      row.dispatchEvent(event);
+      return Boolean(document.querySelector('.context-menu, .context-menu-item')) || !event.defaultPrevented;
     });
-    check(
-      Array.isArray(contactMenu) && contactMenu.length === 1 && /View profile/i.test(contactMenu[0]),
-      'right-click on a contact offers View profile',
-    );
-    await page.evaluate(() => document.querySelector('.context-menu-item')?.click());
-    await page.waitForSelector('.modal', { timeout: 5_000 });
-    check(
-      await page.evaluate(() => document.querySelectorAll('.modal').length === 1),
-      'View profile opens the profile card',
-    );
-    await page.keyboard.press('Escape');
-    await sleep(200);
+    check(!rightClickPopup, 'right-click on a contact opens no popup');
     const roomBeforeProfileClick = await activeRoomNow();
     await page.evaluate(() => {
       const row = [...document.querySelectorAll('#contact-list .contact-item')].find((node) =>
@@ -446,20 +547,46 @@ async function main() {
       );
       row?.querySelector('.avatar')?.click();
     });
-    await page.waitForSelector('.modal .profile-view', { timeout: 5_000 });
+    await page.waitForFunction(
+      () => /Bob Li/.test(document.querySelector('#profile-pane')?.innerText || ''),
+      { timeout: 5_000 },
+    );
     check(
-      (await page.$eval('.modal-title', (n) => n.textContent)).includes('@') &&
+      (await page.evaluate(() => {
+        const pane = document.querySelector('#profile-pane');
+        return (
+          pane &&
+          !pane.hidden &&
+          /Bob Li/.test(pane.innerText) &&
+          /Agent attachment/i.test(pane.innerText) &&
+          /Enable this agent/i.test(pane.innerText) &&
+          /Reply trigger/i.test(pane.innerText) &&
+          /Model/i.test(pane.innerText) &&
+          /Agent ID/i.test(pane.innerText) &&
+          !/OpenCode URL/i.test(pane.innerText) &&
+          !/Basic-auth username/i.test(pane.innerText) &&
+          !/Working directory/i.test(pane.innerText) &&
+          Boolean(pane.querySelector('.profile-start-btn')) &&
+          !pane.querySelector('.profile-edit-btn') &&
+          document.querySelectorAll('.modal').length === 0
+        );
+      })) &&
         (await activeRoomNow()) === roomBeforeProfileClick,
       'left-clicking a contact avatar opens their profile without opening a DM',
     );
-    await page.keyboard.press('Escape');
-    await sleep(200);
+    await sleep(150);
     check(
       await page.$eval('#rail-contacts', (node) => node.classList.contains('active')),
       'Contacts rail button is active',
     );
     await page.click('#rail-chats');
     await page.waitForSelector('#room-list:not([hidden])', { timeout: 5_000 });
+    await sleep(150);
+    await clickRoom('My tools');
+    await page.waitForFunction(
+      () => document.querySelector('#profile-pane')?.hidden && document.querySelector('.chat-title')?.textContent === 'My tools',
+      { timeout: 5_000 },
+    );
     await sleep(150);
 
     // Room drawer.
@@ -480,6 +607,30 @@ async function main() {
       ),
       'group drawer offers an Edit group button',
     );
+    check(
+      await page.evaluate(() =>
+        [...document.querySelectorAll('#drawer button')].some((node) =>
+          /Clear history/i.test(node.textContent),
+        ),
+      ),
+      'room drawer offers a Clear history button',
+    );
+    await page.evaluate(() => {
+      [...document.querySelectorAll('#drawer button')]
+        .find((node) => /Clear history/i.test(node.textContent))
+        ?.click();
+    });
+    await page.waitForSelector('.modal', { timeout: 5_000 });
+    check(
+      await page.evaluate(() => /Clear history/i.test(document.querySelector('.modal-title')?.textContent || '')),
+      'Clear history asks for confirmation',
+    );
+    await page.evaluate(() => {
+      [...document.querySelectorAll('.modal button')]
+        .find((node) => /Cancel/i.test(node.textContent))
+        ?.click();
+    });
+    await sleep(200);
     await page.evaluate(() => {
       [...document.querySelectorAll('#drawer button')]
         .find((node) => /Edit group/i.test(node.textContent))

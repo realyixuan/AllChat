@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.55 · **Status:** Implemented (v0.11.2, Python) · **Last updated:** 2026-12-15
+> **Version:** 1.70 · **Status:** Implemented (v0.14.11, Python) · **Last updated:** 2026-12-16
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -137,19 +137,59 @@ AllChat closes that gap by making agents and tools first-class room participants
 - Group rooms and 1:1 DMs, created from the UI.
 - A **self-chat** is a one-member DM with yourself (named after you, e.g. `Alice` /
   `Message yourself`),
-  opened from the message action on your own row in Contacts. It is idempotent, and
+  opened from your own profile's **Start conversation** button in Contacts. It is
+  idempotent, and
   your own agent answers there exactly as it does in a DM (an `off` trigger stays
   quiet); agent replies do not chain into another turn.
-- A room has a name, topic, members (humans and tools), creator, timestamps.
+- A room has a name, topic, members, creator, timestamps, and (for groups) a
+  unique `handle` generated from the name so the group can be `@mentioned`.
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
 - A group can be deleted by its creator; deletion also removes its messages, agent
-  sessions for that room, read markers, and notifies the members live.
+  sessions for that room, read markers, and notifies the members live. Deleting a
+  group also detaches it from any parent group that used it as a member.
+- **Clear history.** Any effective member can clear a conversation's stored
+  messages for everyone (`DELETE /api/rooms/:id/messages`); the room itself,
+  members and tool/groups settings stay, per-room agent sessions are reset, and a
+  live `room:cleared` event clears the client view and unread state instantly. The
+  room drawer offers **Clear history** with a confirmation dialog for every
+  conversation type.
+- **Exclusive group kinds.** A group contains either people (a people-only group),
+  only tools (a tool-only group), or only groups (a groups-only group) — mixing
+  kinds in one group is rejected (400). DMs contain only people. A people-only
+  group needs at least two people; tool-only and groups-only groups have no direct
+  human members and need at least one tool or group respectively. Their creator
+  reaches them as owner/creator (effective membership: direct member, creator, or
+  a member of a child group, recursively), which also governs room listing,
+  access, event broadcasts, writes and client live updates.
+- **Tools belong to their creator.** A tool stores `ownerId` (the human who made
+  it); only that owner can list it, mention it, edit/test/delete it, or add it to
+  a room. Tool-only rooms are private to their creator; other people cannot see,
+  read, or use the tool. A tool only executes in a room created by its owner.
+- **Adding subgroups.** Only a user who is effectively a member of a subgroup may
+  add it to another group (403 otherwise). Cycles are rejected (400). The group
+  creator can remove members; in a groups-only group any member group can be
+  removed as long as at least one remains.
+- **Mentionable groups and bridged messages.** A groups-only group's member
+  groups are `@mentionable` like participants. A message posted in a parent group
+  is forwarded only to the subgroups its author effectively belongs to; if the
+  message @mentions one or more member groups, only those groups receive it.
+  Messages from parent members who are not in a subgroup are not forwarded, and
+  standalone subgroup messages outside a forwarded thread are not forwarded. The
+  downstream copy keeps the original author/kind/text/mentions (filtered to the
+  subgroup) and carries `meta.forwardedFrom`, triggers the subgroup's agents/tools,
+  and never carries `forwardedAnswer`. It is never re-forwarded (loop prevention).
+  Answers and replies in that forwarded subgroup thread are copied back to the
+  parent authored by the **subgroup itself** (`kind: "group"`, `authorId` = subgroup
+  room id) with a mapped `parentId`; only this final answer copy in the parent
+  carries `meta.forwardedAnswer: true` and shows the `forwarded` badge.
 - A group's **Edit group** dialog (room drawer) edits the name, topic and
-  membership. The creator can remove members (people or tools) but not
-  themselves; non-creators can edit fields and add members, while existing
-  members are locked in the dialog. A removed member loses access at once
-  (their per-room agent session and read marker are cleared, and their open tab
-  receives `room:removed`).
+  membership. For a people-only group the creator can remove people but not
+  themselves; for a tool-only group the checklist lists only tools you own; for a
+  groups-only group it lists groups you belong to (plus groups already in the
+  room). Non-creators can edit fields and add members, while existing members
+  are locked in the dialog. A removed member loses access at once (their per-room
+  agent session and read marker are cleared, and their open tab receives
+  `room:removed`).
 - A DM is displayed with **the other participant's name** (relative to you), not
   the stored "A & B" name; the self-chat shows **your own display name** (no special
   "You" label).
@@ -161,7 +201,9 @@ AllChat closes that gap by making agents and tools first-class room participants
 
 - Every message has an author, optional mentions, parent (for replies/agent
   chains), depth and a chain id.
-- `@handle` addresses a participant. Multiple mentions are allowed.
+- `@handle` addresses a participant (people plus your own tools) or a member
+  group of a groups-only room. Other people's tool handles do not resolve.
+  Multiple mentions are allowed.
 - `@all` / `@everyone` is a broadcast (no agent escalation by itself).
 - No mention = delivered to everyone. Humans always see it; agents only react
   according to their trigger policy (see FR-5).
@@ -242,7 +284,7 @@ Safety rules:
   and a tool can run as often as it is mentioned.
 - A human message starts a new round: it resets `responders` and `hops`, so a
   person stepping into a thread can wake the agents again. This is why a chain
-  between agents stops at `MAX_HOPS` (default 5) messages per participant, while
+  between agents stops at `MAX_HOPS` (default 300) messages per participant, while
   a human can always restart the conversation.
 - Tool-result callbacks are exempt from the "once per round" rule for the agent
   that called the tool, so it can consume the result, but remain bound by its own
@@ -250,6 +292,31 @@ Safety rules:
 
 ### FR-6 Tools
 
+- Tools are **private to their creator** (`ownerId`): they are not listed to
+  other people, cannot be edited/tested/deleted or added to rooms by them, and
+  their handles do not resolve for them. The owner sees their tools nested under
+  their own Contacts row (click yourself to unfold them); group creation offers
+  a tool-only kind for the owner and their tools.
+- **One-to-one auto-accept and agent loop.** In a private conversation containing
+  exactly one tool (the single-tool room opened by Start conversation):
+  - owner **human** messages are accepted as that tool's command automatically
+    (no `@handle` needed); the tool output goes to the human and does **not** wake
+    the owner's agent;
+  - **agent** messages call the tool only when they `@mention` it (on its own
+    line, matching the shared-room call-line rule); the tool's reply is then
+    addressed to the agent message and wakes the owner's agent with
+    `reason: "tool-result"`, letting the agent call it again in a loop;
+  - an agent reply with no `@` mention is the completion/no-reply signal: the
+    tool does not run and no further agent job is created;
+  - the `tool-result` prompt explicitly allows the agent to call the tool again
+    with a new command on its own line until the task is actually complete (it no
+    longer tells the agent to finish after a single tool output); the original
+    `/agent` question is also carried into the prompt when there is no parent
+    human message.
+  The owner/creator is treated as an implicit dispatch participant in a
+  single-tool room solely so those `tool-result` callbacks can reach their agent.
+  In shared/multi-member rooms and multi-tool rooms a tool still runs only when
+  explicitly `@mentioned` (an agent's call line must start its own line).
 - Tool execution is server-side (the script runs on the host).
 - Config: command template, working directory, timeout (default 20 s).
 - Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
@@ -337,16 +404,44 @@ intended.
 - Typing indicator while an agent works; live partial preview of the agent's reply.
 - Sidebar: a narrow left **rail** carries your avatar (profile), Conversations
   (with the total unread badge), Contacts, and New conversation; Settings sits at the
-  bottom. **Clicking a person opens the DM** (your own row opens the self-chat);
-  tools open their editor because they cannot be DM'd. **Right-click a person offers a
-  single `View profile` item**: your own profile and a tool open their editor, another
-  person opens a read-only card. Only your own human profile is editable; there are
-  no inline action buttons and **no search boxes** in the sidebar.
+  bottom. **Clicking a person, tool, or group in Contacts opens their full profile
+  in the right window** with a **Start conversation** button: people show handle,
+  role, presence, description, created date/ID plus their agent settings. On your
+  own profile the Agent attachment section lists enabled, trigger, model, agent ID,
+  OpenCode URL/username, password-set status, working directory and cached
+  sessions; on **other people's profiles** it lists only *Enable this agent*,
+  *Reply trigger*, *Model*, and *Agent ID*. Tools show role, owner, presence,
+  description, mode, language,
+  working directory, timeout, script path, command template, stored code, created
+  date/ID and the private-to-owner note; groups show type (people/tools/groups),
+  topic, creator, member count/details, created date and ID. Your own user profile
+  and your tool profiles also show an **Edit** button that opens the profile/tool
+  editor (the right-pane profile refreshes after saving); other people's profiles
+  are read-only. Start conversation opens/reuses the DM for a person (the
+  self-chat when it is you), opens the group room for a group, or opens/creates a
+  private conversation containing **only that target tool** (a single-tool room).
+  Opening any room hides the profile pane. Clicking your own row
+  still unfolds/collapses your own tools in a lower-level indented list under you
+  (tools do not appear in the top-level contact list) and also shows your own
+  profile. Right-clicking contacts has no popup menu (the browser context menu is
+  suppressed); open a profile with left-click. Only your own human profile is
+  editable; there are no inline action buttons and **no search boxes** in the
+  sidebar.
 - **Groups in Contacts**: a Groups section lists every group you belong to. Clicking
-  opens it; right-click offers `Open` and, for the creator, `Delete group`. The room
-  drawer also carries a `Delete group` button for the creator.
-- Room info drawer: topic and one combined **Participants** list (humans and tool
-  users), roles, agent/tool status, add/remove members.
+  opens its right-pane profile; Start conversation opens the room. The room drawer
+  carries `Edit group` and, for the creator, `Delete group`.
+- Room info drawer: topic and one combined **Participants** list (humans, tools
+  and member groups, each group row carries a `GROUP` badge and opens the group
+  room when you belong to it), roles, agent/tool status, add/remove members.
+- **New conversation** first chooses the membership kind: *People*, *My tools*,
+  or *Groups only*; the checklist only offers people, your own tools, or the groups
+  you belong to accordingly (creator/owner automatically has access to tool-only
+  and groups-only rooms). Mention autocomplete in a parent group includes member
+  groups. Live WebSocket updates use effective membership, so messages and events
+  in groups-only/tool-only rooms render immediately without a reload.
+- Group-authored messages in a parent room render with the group avatar and name
+  plus a `GROUP` badge; the `forwarded` badge appears only on the final answer
+  copy (`meta.forwardedAnswer`), not on copies inside subgroups.
 - Settings: profile editor (basic + agent), tool editor with test runner, OpenCode
   "Detect" and "Test connection". The Contacts tab is the primary participant
   entry; no modal is needed to browse users.
@@ -359,8 +454,9 @@ intended.
 
 - Single JSON store (`data/store.json`, mode 0600) with atomic writes and debounced
   flushes. No external database for v1.
-- Seed data on first run: a five-person team, three tools, two groups and one DM,
-  plus a short seeded conversation.
+- Seed data on first run: a five-person team, three tools owned by Alice (in her
+  private tool-only group *My tools*), two people groups (including the general
+  room) and one DM, plus short seeded conversations.
 - OpenCode endpoint auto-detected from `opencode service status` + the local service
   password file when available; env overrides exist.
 - Server binds `0.0.0.0` and prints LAN URLs.
@@ -547,6 +643,7 @@ Deployment topology is documented in `DEPLOY.md`; `deploy/install-server.sh` and
 ```jsonc
 User {
   id, handle, displayName, kind: "human"|"tool",
+  ownerId?: string,              // tools only: the human creator/owner
   role, description, status: "online"|"away"|"offline",
   avatar: { emoji, color, imageUrl? }, // photo URL or /api/avatars/…; emoji fallback
   createdAt,
@@ -568,15 +665,19 @@ User {
 }
 
 Room {
-  id, name, type: "group"|"dm", topic, memberIds: [...],
+  id, name, type: "group"|"dm", topic,
+  handle?,                       // unique group @handle (slug of name)
+  memberIds: [...],              // people OR tools OR group ids (never mixed)
   createdBy, createdAt, updatedAt
 }
 
 Message {
-  id, roomId, authorId, kind: "human"|"agent"|"tool"|"system",
+  id, roomId, authorId, kind: "human"|"agent"|"tool"|"group"|"system",
   text, createdAt,
   mentions: [userId],
   parentId, depth, chainId,
+  meta.forwardedFrom?: { roomId, messageId },  // bridged copy from another group
+  meta.forwardedAnswer?: true,                 // final subgroup answer in the parent (badge)
   hops: { [userId]: count },     // agent-owner messages in the current round (tools excluded)
   responders: [userId],          // author dedupe for the current round
   meta: { clientId, viaAgent, agentName, model, question, tool: { command, exitCode, durationMs, timedOut }, error, seeded }
@@ -598,31 +699,32 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | POST | `/api/auth/login` | handle + password → session cookie |
 | POST | `/api/auth/logout` | clear the session |
 | GET | `/api/auth/me` | the signed-in user |
-| GET | `/api/bootstrap` | me, users, rooms (with unread), settings, agent defaults |
-| GET | `/api/users` | sanitized participants of my team |
-| POST | `/api/users` | create a **tool** in my team (people register instead) |
+| GET | `/api/bootstrap` | me, visible users (people + my own tools), rooms (with unread), settings, agent defaults |
+| GET | `/api/users` | visible participants: all people + only my own tools |
+| POST | `/api/users` | create a **tool** owned by the signed-in human (people register instead) |
 | POST | `/api/avatars` | upload a raw image body (PNG/JPEG/WebP/GIF, max 2 MB); returns `{url}` |
 | GET | `/api/avatars/:name` | serve an uploaded avatar (session-protected, immutable cache) |
-| PATCH | `/api/users/:id` | edit my profile/agent, or a tool in my team; `password` changes mine |
-| DELETE | `/api/users/:id` | delete my account, or a tool in my team |
-| GET | `/api/rooms` | rooms you belong to + last message |
-| POST | `/api/rooms` | create group/DM, or a one-member self-chat |
-| PATCH | `/api/rooms/:id` | rename, add members; only the group creator can remove members |
+| PATCH | `/api/users/:id` | edit my profile/agent, or one of my own tools (404 for another user's tool); `password` changes mine |
+| DELETE | `/api/users/:id` | delete my account (and my tools), or one of my own tools |
+| GET | `/api/rooms` | rooms you effectively belong to (direct, creator, or through a child group) + last message |
+| POST | `/api/rooms` | create group/DM or one-member self-chat; a group is only people, only my tools, or only groups I belong to (never a mix); returns `handle` |
+| PATCH | `/api/rooms/:id` | rename, add members (same exclusive kind; groups require actor effective membership + no cycles; tools must be mine); only the group creator can remove members |
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
+| DELETE | `/api/rooms/:id/messages` | clear all messages in the room for everyone (effective members only); resets per-room agent sessions and broadcasts `room:cleared` |
 | POST | `/api/rooms/:id/messages` | send message (triggers routing); an empty reply returns `suppressed: true`, not an error |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/agent/invoke` | run a user's agent for one message |
 | POST | `/api/agent/ask` | run my agent on an ad-hoc question; no message or dispatch |
 | GET | `/api/opencode/capabilities?userId=` | proxy: models + agents |
 | POST | `/api/opencode/detect` | discover local OpenCode URL/password |
-| POST | `/api/tools/:id/test` | execute a tool without posting |
+| POST | `/api/tools/:id/test` | execute my own tool without posting |
 | POST | `/api/typing` | optional typing signal |
 
 WebSocket `/ws` requires the session cookie (and the client token when configured).
 Client → server: `{ "type": "hello" }` — the identity is the session, not the frame.
-Server → client: `message`, `room`, `user`, `presence`, `agent:job`,
-`agent:typing`, `agent:delta`, `toast`. Every event is scoped to the recipient's
+Server → client: `message`, `room`, `room:removed`, `room:cleared`, `user`,
+`presence`, `agent:job`, `agent:typing`, `agent:delta`, `toast`. Every event is scoped to the recipient's
 team; presence lists only show teammates.
 
 ---
@@ -910,6 +1012,21 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.70 | 2026-12-16 | Fix PostgreSQL ID gaps: `pg_tool.py` was re-running its seed `INSERT ... ON CONFLICT DO NOTHING` on every tool invocation, so each call consumed serial sequence values without inserting rows (projects advanced 4 per call → +9 per agent insert/query cycle). `ensure_seed` now checks whether the four demo tables exist and skips seeding when present; demo sequences were reset to their current max IDs. Version 0.14.11. |
+| 1.69 | 2026-12-16 | Raised the default hop limit `MAX_HOPS` from 5 to 300 (still overridable with `ALLCHAT_MAX_HOPS`). Version 0.14.10. |
+| 1.68 | 2026-12-16 | Fix agent stopping after one tool reply: the `tool-result` prompt now tells the agent it may call the tool again with a new command on its own line until the task is complete, and only end with a final reply containing no `@` tool call when done. Also preserves a `/agent` question as the original request when the tool result has no parent human message. Version 0.14.9. |
+| 1.67 | 2026-12-16 | Single-tool one-to-one loop: human messages still auto-run the tool with no agent wake-up, while agent messages require an explicit `@tool` call line; tool replies addressed to an agent message wake the owner's agent as `tool-result`, and an agent reply without `@` ends the loop (no tool job, no agent job). Shared/multi-tool rooms unchanged. Version 0.14.8. |
+| 1.66 | 2026-12-16 | Added Clear history: the room drawer has a Clear history button with confirmation for every conversation type, `DELETE /api/rooms/:id/messages` clears stored messages for effective members (keeping the room), resets per-room agent sessions, and broadcasts `room:cleared` so open clients clear messages/unread instantly. Version 0.14.7. |
+| 1.65 | 2026-12-16 | Added the bundled `tools/pg_tool.py` PostgreSQL demo tool: `tables`, `describe <table>`, SQL queries and demo INSERT/UPDATE/DELETE via `psql` against the local `allchat_demo` database (tables `projects`, `deployments`, `team_members`, `incidents`, auto-seeded on first use; destructive/admin SQL blocked). Created the `@pg` tool participant for the workspace owner and added it to the private My tools room. Version 0.14.6. |
+| 1.64 | 2026-12-16 | In a one-to-one conversation containing a single tool, messages are automatically routed to that tool without needing an `@mention`; the message text becomes the command. Shared rooms and multi-tool rooms still require an explicit mention. Version 0.14.5. |
+| 1.63 | 2026-12-16 | On another person's right-window profile, the Agent attachment section now lists only Enable this agent, Reply trigger, Model, and Agent ID; connection URL/username/password status, working directory, and cached sessions stay visible only on your own profile. Version 0.14.4. |
+| 1.62 | 2026-12-16 | Profile cards now show all available details: people include presence, description, created/ID and full agent settings; tools include owner, mode/language, working directory, timeout, script path, command template, stored code and created/ID; groups include type, topic, creator, member details, created/ID. Start conversation on a tool now opens or creates a private conversation with only that single target tool instead of reusing a multi-tool shelf. Version 0.14.3. |
+| 1.61 | 2026-12-16 | Removed the right-click context-menu popup from Contacts (people, tools, groups): right-clicking is suppressed and left-click opens the right-window profile; self-chat is reached through Start conversation on your own profile, and creator group deletion stays in the room drawer. Version 0.14.2. |
+| 1.60 | 2026-12-16 | The right-window contact profile now has an **Edit** button for your own user profile and for your tools (opening the existing profile/tool editor and refreshing the profile pane after save); other people's profiles remain read-only. Version 0.14.1. |
+| 1.59 | 2026-12-16 | Contact list details: clicking a person, tool, or group in Contacts now shows a profile card in the right window (avatar/name/handle, role, description, tool command/private note, or group topic + members) with a **Start conversation** button instead of opening a DM/editor/room immediately. Start conversation opens/reuses the DM or self-chat, opens the group room, or opens/creates the private tool-only room for a tool. Clicking yourself still unfolds your own tools; opening a room closes the profile pane. |
+| 1.58 | 2026-12-15 | Tools are private to their creator: `User.ownerId` is set on creation (legacy tools migrate to the creator of the room they appeared in), `/api/users` + bootstrap only expose people and the caller's own tools, and edit/test/delete/mention/room-add/execution all enforce ownership. Contacts no longer has a top-level Tools section; your own tools live in a lower-level list unfolded by clicking yourself. Group membership is now exclusive between people, tools, and groups (no human+tool or tool+group mixing): a `My tools` room is private to its creator, who can still create it for themselves and keep sessions with their tools. New/edit-room dialogs support People / My tools / Groups only. Seed data updated with Alice's private tool shelf. Version 0.13.0. |
+| 1.57 | 2026-12-15 | Fix live updates in rooms reached through effective membership (groups-only and tool-only rooms): the web client's event filter now uses the same direct-member/creator/child-group recursion as the relay, so sending a message and incoming subgroup/group replies render immediately instead of only appearing after a reload. Also fixes agent invocation membership for effective members. |
+| 1.56 | 2026-12-15 | Nested groups: group membership is exclusive — a group holds either people/tools or only groups (never mixed), DMs hold only people, and groups-only groups keep at least one group. Each group gets a unique slug `handle` and groups can be `@mentioned`. Effective membership (direct member, creator, or child-group member) governs room access, broadcasts, list responses and which parent messages forward. Only a member of a subgroup may add it (403 otherwise), cycles are rejected, and the creator can remove members. Parent messages forward to subgroups the author belongs to, or only to @mentioned member groups; copies keep the original author downstream and trigger subgroup agents/tools, while answers/replies return to the parent authored by the subgroup (`kind: "group"`, `authorId` = subgroup id) with mapped `parentId`; only the final parent copy carries `meta.forwardedAnswer: true` and the visible `forwarded` badge. Forwarded copies are never re-forwarded; non-members' messages and standalone subgroup messages are not forwarded. New-conversation/edit-group dialogs choose people/tools vs groups-only, mention autocomplete includes member groups, and the drawer renders group rows. Version 0.12.0. |
 | 1.55 | 2026-12-15 | Tool creation/editing now has an explicit **Mode**: *Write code* (Language + code editor with starter template) or *Command template*. Only the fields for the selected mode are shown, removing the confusing code-plus-command pair. `tool.mode` is stored (`code` or `command`); switching modes keeps saved code, code mode auto-generates `python3`/`bash <path>`, command mode runs the given template. API and TOOLS.md / web guide updated. Version 0.11.2. |
 | 1.54 | 2026-12-15 | Write custom tools directly in the UI: the Create a tool and tool editor dialogs now have Language (Python/Bash), a Code editor with a starter template, and a Starter template button. The relay stores `tool.language`/`tool.code`, writes the script under `data/tools/<id>.py|.sh`, auto-generates the `python3`/`bash` command when the command template is omitted, updates/moves it on edits, and removes it when the tool is deleted. Command template remains for existing scripts. Version 0.11.1. |
 | 1.53 | 2026-12-15 | Full tool creation dialog: Contacts now offers **+ Create tool**, and the dialog creates the tool with handle, name, role/description, command template, working directory and timeout in one go (plus the guide link). The tool editor remains for later edits and the test runner. Updated TOOLS.md / the web guide. Version 0.10.16. |

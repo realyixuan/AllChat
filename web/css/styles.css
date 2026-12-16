@@ -3390,6 +3390,13 @@ body {
   border: 1px solid var(--line);
 }
 
+.badge.group,
+.badge.forward {
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line);
+}
+
 
 .unread-pill.has-agent {
   padding-left: 4px;
@@ -4055,4 +4062,240 @@ body[data-auth-tab="login"] .auth-card {
 
 .hint a:hover {
   text-decoration: underline;
+}
+
+
+/* Contacts: own tools nested under the current user */
+.contact-caret {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  transition: transform 0.12s ease;
+  flex: none;
+}
+
+.contact-caret.open {
+  transform: rotate(180deg);
+}
+
+.contact-nested {
+  margin-left: 22px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  border-radius: 0 6px 6px 0;
+}
+
+.contact-nested .contact-name {
+  font-size: 12px;
+}
+
+.contact-nested-empty {
+  margin-left: 30px;
+  padding: 4px 8px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Contact profile shown in the right window */
+.chat.profile-open .chat-header,
+.chat.profile-open .message-scroll,
+.chat.profile-open .jump-latest,
+.chat.profile-open .composer-wrap {
+  display: none;
+}
+
+.profile-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  background: var(--chat-canvas);
+}
+
+.profile-pane[hidden] {
+  display: none;
+}
+
+.profile-card {
+  width: min(460px, 100%);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 26px 24px 22px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.profile-card-eyebrow {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  text-align: center;
+  margin-bottom: 16px;
+}
+
+.profile-card-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  text-align: center;
+}
+
+.profile-card-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.profile-card-handle {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.profile-card-role {
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+.profile-card-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.profile-card-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 7px;
+}
+
+.profile-card-desc {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.profile-command {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-soft);
+  background: var(--line-soft);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+
+.profile-card-note {
+  margin-top: 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.profile-members {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.profile-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+.profile-card-actions {
+  margin-top: 22px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.profile-start-btn {
+  min-width: 190px;
+  justify-content: center;
+}
+
+.contact-item.active {
+  background: var(--sidebar-hover);
+}
+
+@media (max-width: 900px) {
+  .profile-pane {
+    padding: 20px 14px;
+    align-items: flex-start;
+  }
+}
+
+/* Contact profile details */
+.profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-info-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  align-items: start;
+}
+
+.profile-info-label {
+  color: var(--muted);
+}
+
+.profile-info-value {
+  color: var(--text-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.profile-code {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: #1f2330;
+  color: #e8eaf0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  white-space: pre;
+}
+
+.profile-member-name {
+  color: var(--text-soft);
+}
+
+.profile-member-handle {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.profile-card .profile-member .badge {
+  margin-left: auto;
 }

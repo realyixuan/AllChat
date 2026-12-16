@@ -295,6 +295,7 @@ network access that user has. There is no sandbox around the command template.
 Useful built-in examples:
 
 - [`tools/redis_tool.py`](./tools/redis_tool.py) — allowlisted commands via `redis-cli`
+- [`tools/pg_tool.py`](./tools/pg_tool.py) — PostgreSQL demo queries (`tables`, `describe`, SQL) via `psql`
 - [`tools/ci_tool.py`](./tools/ci_tool.py) — stateful mock CI with `flock` + atomic save
 - [`tools/files_tool.py`](./tools/files_tool.py) — sandboxed file operations under `cwd`
 - [`tools/ops_tool.py`](./tools/ops_tool.py) — read-only host checks

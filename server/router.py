@@ -140,7 +140,21 @@ def plan_dispatch(
     # author is a legitimate target. Everywhere else agents never answer their
     # own messages.
     is_self_chat = room.get("type") == "dm" and len(members) == 1
-    for member_id in members:
+    # A one-to-one conversation with a single tool: human messages auto-address
+    # the tool, while agent messages only call it when explicitly @mentioned.
+    # The owner (creator) is treated as an implicit participant so a tool reply
+    # to an agent message can wake the owner's agent with reason "tool-result".
+    is_single_tool_room = (
+        room.get("type") == "group"
+        and len(members) == 1
+        and (by_id.get(members[0]) or {}).get("kind") == "tool"
+    )
+    dispatch_members = list(members)
+    if is_single_tool_room:
+        creator = room.get("createdBy")
+        if creator and creator not in dispatch_members:
+            dispatch_members.append(creator)
+    for member_id in dispatch_members:
         if member_id == message.get("authorId") and not is_self_chat:
             continue
         member = by_id.get(member_id)
@@ -148,10 +162,24 @@ def plan_dispatch(
             continue
 
         if member.get("kind") == "tool":
+            # A tool belongs to one person and only runs in that owner's rooms.
+            owner = member.get("ownerId")
+            if owner and room.get("createdBy") != owner:
+                continue
             # Tools have no hop budget. A human may mention one anywhere; an
             # agent's prose mention must not become a command, so for agent
             # messages the call has to start its own line.
-            if member_id in explicit and (
+            # In a one-to-one room with this single tool, human messages are
+            # auto-accepted; agent messages need an explicit @mention so a final
+            # agent reply without '@' naturally stops the tool loop.
+            human_direct = (
+                is_single_tool_room
+                and message.get("kind") == "human"
+                and member_id in members
+            )
+            if human_direct:
+                plan["toolJobs"].append({"user": member, "reason": "direct"})
+            elif member_id in explicit and (
                 not is_agent_message
                 or tool_mention_on_own_line(message.get("text"), member["handle"])
             ):

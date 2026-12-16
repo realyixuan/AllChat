@@ -673,6 +673,47 @@ class RelayTest(unittest.TestCase):
             outsider.close()
 
     # -- messages -------------------------------------------------------
+    def test_clear_room_history(self):
+        tag = str(time.time_ns())[-6:]
+        status, body, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "type": "group",
+                "name": f"clearable-{tag}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, body)
+        room_id = body["room"]["id"]
+        self.api.post(f"/api/rooms/{room_id}/messages", json={"text": "first"})
+        self.other.post(f"/api/rooms/{room_id}/messages", json={"text": "second"})
+        _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+        self.assertEqual(len(listing["messages"]), 2)
+
+        # Any effective member can clear the room history for everyone.
+        status, cleared, _ = self.other.delete(f"/api/rooms/{room_id}/messages")
+        self.assertEqual(status, 200, cleared)
+        self.assertTrue(cleared["ok"])
+        _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+        self.assertEqual(listing["messages"], [])
+        _, rooms, _ = self.other.get("/api/rooms")
+        room = next(item for item in rooms["rooms"] if item["id"] == room_id)
+        self.assertIsNone(room["lastMessage"])
+
+        # The conversation itself stays usable after clearing.
+        status, _, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": "fresh"})
+        self.assertEqual(status, 201)
+        _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+        self.assertEqual([m["text"] for m in listing["messages"]], ["fresh"])
+
+        # Outsiders cannot clear a room they do not belong to.
+        outsider = Api(self.base)
+        try:
+            outsider.register(handle=f"clearout{tag}")
+            self.assertEqual(outsider.delete(f"/api/rooms/{room_id}/messages")[0], 404)
+        finally:
+            outsider.close()
+
     def test_post_and_read_message(self):
         _, rooms, _ = self.api.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]
@@ -725,6 +766,84 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.api.post("/api/rooms/r_nope/messages", json={"text": "hi"})[0], 404)
         self.assertEqual(self.api.get("/api/rooms/r_nope/messages")[0], 404)
 
+    def test_tools_are_private_to_their_owner(self):
+        tag = str(time.time_ns())[-6:]
+        handle = f"owned{tag}"
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": handle,
+                "displayName": "Owned tool",
+                "tool": {"command": 'printf "owned"'},
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        self.assertEqual(tool["user"]["ownerId"], self.api.user["id"])
+        tool_id = tool["user"]["id"]
+
+        # My tool list includes it; Bob's list/bootstrap do not.
+        _, mine, _ = self.api.get("/api/users")
+        self.assertIn(tool_id, [user["id"] for user in mine["users"]])
+        _, theirs, _ = self.other.get("/api/users")
+        self.assertNotIn(tool_id, [user["id"] for user in theirs["users"]])
+        _, theirs_boot, _ = self.other.get("/api/bootstrap")
+        self.assertNotIn(tool_id, [user["id"] for user in theirs_boot["users"]])
+
+        # Bob cannot edit, test or delete my tool.
+        self.assertEqual(
+            self.other.patch(f"/api/users/{tool_id}", json={"tool": {"command": "true"}})[0],
+            404,
+        )
+        self.assertEqual(
+            self.other.post(f"/api/tools/{tool_id}/test", json={"text": "hi"})[0], 404
+        )
+        self.assertEqual(self.other.delete(f"/api/users/{tool_id}")[0], 404)
+
+        # Mixing a human and a tool in one group is rejected, even for the owner.
+        status, error, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"mix-tool-{tag}",
+                "memberIds": [self.api.user["id"], tool_id],
+            },
+        )
+        self.assertEqual(status, 400, error)
+        self.assertIn("never a mix", error["error"]["message"])
+
+        # Bob cannot add Alice's tool to a tool group.
+        status, error, _ = self.other.post(
+            "/api/rooms", json={"name": f"steal-{tag}", "memberIds": [tool_id]}
+        )
+        self.assertEqual(status, 403, error)
+
+        # The owner creates a tool-only group; Bob cannot see or read it.
+        status, room, _ = self.api.post(
+            "/api/rooms", json={"name": f"owned-room-{tag}", "memberIds": [tool_id]}
+        )
+        self.assertEqual(status, 201, room)
+        room_id = room["room"]["id"]
+        self.assertEqual(room["room"]["memberIds"], [tool_id])
+        _, bob_rooms, _ = self.other.get("/api/rooms")
+        self.assertNotIn(room_id, [item["id"] for item in bob_rooms["rooms"]])
+        self.assertEqual(self.other.get(f"/api/rooms/{room_id}/messages")[0], 404)
+
+        # Bob mentioning the private handle in a shared room does not resolve it.
+        status, shared, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"shared-{tag}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, shared)
+        status, message, _ = self.other.post(
+            f"/api/rooms/{shared['room']['id']}/messages",
+            json={"text": f"@{handle} hello"},
+        )
+        self.assertEqual(status, 201, message)
+        self.assertEqual(message["message"]["mentions"], [])
+
     # -- tool execution -------------------------------------------------
     def test_tool_mention_executes_and_replies(self):
         status, tool, _ = self.api.post(
@@ -741,9 +860,10 @@ class RelayTest(unittest.TestCase):
 
         status, room, _ = self.api.post(
             "/api/rooms",
-            json={"memberIds": [self.api.user["id"], tool_id], "name": "echo-room"},
+            json={"memberIds": [tool_id], "name": "echo-room"},
         )
         self.assertEqual(status, 201, room)
+        self.assertEqual(room["room"]["memberIds"], [tool_id])
         room_id = room["room"]["id"]
 
         self.api.post(f"/api/rooms/{room_id}/messages", json={"text": "@echo hello"})
@@ -762,6 +882,180 @@ class RelayTest(unittest.TestCase):
         # Tools are unlimited and never consume a hop budget.
         self.assertEqual(message["hops"], {})
 
+    def test_single_tool_conversation_auto_accepts_without_mention(self):
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": "autotool",
+                "displayName": "Auto tool",
+                "tool": {
+                    "command": 'printf "auto:%s" "$ALLCHAT_COMMAND"',
+                    "timeoutMs": 5000,
+                },
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+        status, room, _ = self.api.post(
+            "/api/rooms",
+            json={"name": "Auto tool", "memberIds": [tool_id]},
+        )
+        self.assertEqual(status, 201, room)
+        room_id = room["room"]["id"]
+
+        # No @mention: in a one-to-one tool conversation the tool runs anyway.
+        status, sent, _ = self.api.post(
+            f"/api/rooms/{room_id}/messages",
+            json={"text": "hello world"},
+        )
+        self.assertEqual(status, 201, sent)
+
+        def reply():
+            _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+            return next(
+                (
+                    m
+                    for m in listing["messages"]
+                    if m["kind"] == "tool" and m["authorId"] == tool_id
+                ),
+                None,
+            )
+
+        message = wait_for(reply, label="auto tool reply")
+        self.assertEqual(message["text"], "auto:hello world")
+        self.assertEqual(message["parentId"], sent["message"]["id"])
+        self.assertEqual(message["meta"]["tool"]["command"], "hello world")
+
+    def test_single_tool_room_agent_loop_wakes_only_for_agent_calls(self):
+        tag = str(time.time_ns())[-6:]
+        handle = f"loop{tag}"
+        owner = Api(self.base)
+        try:
+            owner.register(
+                handle=f"loopowner{tag}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9", "trigger": "mention"},
+            )
+            status, tool, _ = owner.post(
+                "/api/users",
+                json={
+                    "kind": "tool",
+                    "handle": handle,
+                    "displayName": "Loop echo",
+                    "tool": {
+                        "command": 'printf "echo:%s" "$ALLCHAT_COMMAND"',
+                        "timeoutMs": 5000,
+                    },
+                },
+            )
+            self.assertEqual(status, 201, tool)
+            tool_id = tool["user"]["id"]
+            status, room, _ = owner.post(
+                "/api/rooms",
+                json={"name": f"loop-room-{tag}", "memberIds": [tool_id]},
+            )
+            self.assertEqual(status, 201, room)
+            room_id = room["room"]["id"]
+            owner_id = owner.user["id"]
+            token = owner.session_token()
+
+            async def scenario():
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+
+                    async def wait_until(predicate, timeout=6.0):
+                        events = []
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            remaining = max(0.05, deadline - time.monotonic())
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), min(1.0, remaining))
+                            except asyncio.TimeoutError:
+                                continue
+                            event = json.loads(raw)
+                            events.append(event)
+                            if predicate(event, events):
+                                return events
+                        raise AssertionError(f"timeout; last events={events[-5:]}")
+
+                    async def assert_no_event(predicate, timeout=0.6):
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            remaining = deadline - time.monotonic()
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), max(0.05, remaining))
+                            except asyncio.TimeoutError:
+                                return
+                            event = json.loads(raw)
+                            if predicate(event):
+                                raise AssertionError(f"unexpected event: {event}")
+
+                    # 1. Human message -> tool runs, no agent:job is delivered.
+                    status, human_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages", json={"text": "human one"}
+                    )
+                    self.assertEqual(status, 201)
+                    human_id = human_sent["message"]["id"]
+                    events = await wait_until(
+                        lambda event, _: event.get("type") == "message"
+                        and event["message"].get("kind") == "tool"
+                        and event["message"].get("parentId") == human_id
+                    )
+                    self.assertFalse(any(e.get("type") == "agent:job" for e in events))
+                    await assert_no_event(lambda event: event.get("type") == "agent:job")
+
+                    # 2. Agent calls tool with @handle -> tool reply wakes agent.
+                    status, agent_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={
+                            "text": f"Checking.\n@{handle} second",
+                            "meta": {"viaAgent": True},
+                        },
+                    )
+                    self.assertEqual(status, 201)
+                    agent_id = agent_sent["message"]["id"]
+                    events = await wait_until(
+                        lambda event, _: event.get("type") == "agent:job"
+                        and event.get("reason") == "tool-result"
+                        and event.get("userId") == owner_id
+                    )
+                    tool_reply = next(
+                        event["message"]
+                        for event in events
+                        if event.get("type") == "message"
+                        and event["message"].get("kind") == "tool"
+                        and event["message"].get("parentId") == agent_id
+                    )
+                    self.assertEqual(tool_reply["text"], "echo:second")
+                    job = next(event for event in events if event.get("type") == "agent:job")
+                    self.assertEqual(job["roomId"], room_id)
+                    self.assertEqual(job["messageId"], tool_reply["id"])
+
+                    # 3. Agent completes with no '@' -> no tool run and no agent job.
+                    status, _, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={"text": "Final answer — done.", "meta": {"viaAgent": True}},
+                    )
+                    self.assertEqual(status, 201)
+                    await assert_no_event(
+                        lambda event: event.get("type") == "agent:job"
+                        or (
+                            event.get("type") == "message"
+                            and event["message"].get("kind") == "tool"
+                        )
+                    )
+                    _, listing, _ = owner.get(f"/api/rooms/{room_id}/messages?limit=100")
+                    replies = [m for m in listing["messages"] if m.get("kind") == "tool"]
+                    self.assertEqual(len(replies), 2)
+
+            asyncio.run(scenario())
+        finally:
+            owner.close()
+
     def test_agent_tool_call_uses_only_its_call_line(self):
         status, tool, _ = self.api.post(
             "/api/users",
@@ -774,9 +1068,24 @@ class RelayTest(unittest.TestCase):
         )
         self.assertEqual(status, 201, tool)
         tool_id = tool["user"]["id"]
+        status, peer, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": "echo2peer",
+                "displayName": "Echo 2 peer",
+                "tool": {"command": 'printf "peer"', "timeoutMs": 5000},
+            },
+        )
+        self.assertEqual(status, 201, peer)
+        # Use a multi-tool room: the one-to-one auto-accept shortcut does not
+        # apply here, so an agent's prose mention must still stay inert.
         status, room, _ = self.api.post(
             "/api/rooms",
-            json={"name": "echo-line-room", "memberIds": [self.api.user["id"], tool_id]},
+            json={
+                "name": "echo-line-room",
+                "memberIds": [tool_id, peer["user"]["id"]],
+            },
         )
         self.assertEqual(status, 201, room)
         room_id = room["room"]["id"]
@@ -840,7 +1149,7 @@ class RelayTest(unittest.TestCase):
             tool_id = tool["user"]["id"]
             status, room, _ = self.api.post(
                 "/api/rooms",
-                json={"name": "file-tool-room", "memberIds": [self.api.user["id"], tool_id]},
+                json={"name": "file-tool-room", "memberIds": [tool_id]},
             )
             self.assertEqual(status, 201, room)
             room_id = room["room"]["id"]
@@ -907,12 +1216,12 @@ class RelayTest(unittest.TestCase):
         tool_id = tool["user"]["id"]
         status, room_a, _ = self.api.post(
             "/api/rooms",
-            json={"name": "slow-a", "memberIds": [self.api.user["id"], tool_id]},
+            json={"name": "slow-a", "memberIds": [tool_id]},
         )
         self.assertEqual(status, 201, room_a)
-        status, room_b, _ = self.other.post(
+        status, room_b, _ = self.api.post(
             "/api/rooms",
-            json={"name": "slow-b", "memberIds": [self.other.user["id"], tool_id]},
+            json={"name": "slow-b", "memberIds": [tool_id]},
         )
         self.assertEqual(status, 201, room_b)
         room_a_id = room_a["room"]["id"]
@@ -922,7 +1231,7 @@ class RelayTest(unittest.TestCase):
         status, human_a, _ = self.api.post(
             f"/api/rooms/{room_a_id}/messages", json={"text": f"@slowecho alpha-{tag}"}
         )
-        status_b, human_b, _ = self.other.post(
+        status_b, human_b, _ = self.api.post(
             f"/api/rooms/{room_b_id}/messages", json={"text": f"@slowecho beta-{tag}"}
         )
         self.assertEqual(status, 201, human_a)
@@ -936,13 +1245,13 @@ class RelayTest(unittest.TestCase):
             )
 
         reply_a = wait_for(lambda: tool_reply(self.api, room_a_id), label="slow echo A")
-        reply_b = wait_for(lambda: tool_reply(self.other, room_b_id), label="slow echo B")
+        reply_b = wait_for(lambda: tool_reply(self.api, room_b_id), label="slow echo B")
         self.assertEqual(reply_a["text"], f"got:alpha-{tag}")
         self.assertEqual(reply_b["text"], f"got:beta-{tag}")
         self.assertEqual(reply_a["parentId"], human_a["message"]["id"])
         self.assertEqual(reply_b["parentId"], human_b["message"]["id"])
         self.assertNotIn(f"beta-{tag}", json.dumps(self.api.get(f"/api/rooms/{room_a_id}/messages?limit=50")[1]))
-        self.assertNotIn(f"alpha-{tag}", json.dumps(self.other.get(f"/api/rooms/{room_b_id}/messages?limit=50")[1]))
+        self.assertNotIn(f"alpha-{tag}", json.dumps(self.api.get(f"/api/rooms/{room_b_id}/messages?limit=50")[1]))
 
     def test_tool_can_be_created_from_inline_code(self):
         tag = str(time.time_ns())[-6:]
@@ -1057,6 +1366,289 @@ class RelayTest(unittest.TestCase):
             },
         )
         self.assertEqual(status, 400)
+
+    def test_group_members_are_either_people_or_groups(self):
+        tag = str(time.time_ns())[-6:]
+        status, sub, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"sub-{tag}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, sub)
+        sub_id = sub["room"]["id"]
+        self.assertTrue(sub["room"].get("handle"))
+
+        # A group cannot mix people/tools with groups.
+        status, error, _ = self.api.post(
+            "/api/rooms",
+            json={"name": f"mix-{tag}", "memberIds": [self.api.user["id"], sub_id]},
+        )
+        self.assertEqual(status, 400, error)
+        self.assertIn("never a mix", error["error"]["message"])
+
+        status, normal, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"normal-{tag}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, normal)
+        status, error, _ = self.api.patch(
+            f"/api/rooms/{normal['room']['id']}",
+            json={
+                "memberIds": [
+                    self.api.user["id"],
+                    self.other.user["id"],
+                    sub_id,
+                ]
+            },
+        )
+        self.assertEqual(status, 400, error)
+
+        # Only members of a subgroup can add it to a groups-only group.
+        outsider = Api(self.base)
+        try:
+            outsider.register(handle=f"grpout{tag}")
+            status, error, _ = outsider.post(
+                "/api/rooms", json={"name": f"out-{tag}", "memberIds": [sub_id]}
+            )
+            self.assertEqual(status, 403, error)
+
+            status, parent, _ = self.api.post(
+                "/api/rooms", json={"name": f"groups-{tag}", "memberIds": [sub_id]}
+            )
+            self.assertEqual(status, 201, parent)
+            parent_id = parent["room"]["id"]
+            self.assertEqual(parent["room"]["memberIds"], [sub_id])
+            self.assertTrue(parent["room"].get("handle"))
+
+            # Effective membership: someone in a subgroup can open the parent
+            # group; an outsider cannot.
+            _, rooms, _ = self.api.get("/api/rooms")
+            self.assertIn(parent_id, [room["id"] for room in rooms["rooms"]])
+            _, rooms, _ = outsider.get("/api/rooms")
+            self.assertNotIn(parent_id, [room["id"] for room in rooms["rooms"]])
+            self.assertEqual(outsider.get(f"/api/rooms/{parent_id}/messages")[0], 404)
+
+            # A user in a child group can send in the groups-only parent.
+            status, message, _ = self.api.post(
+                f"/api/rooms/{parent_id}/messages", json={"text": f"hello-{tag}"}
+            )
+            self.assertEqual(status, 201, message)
+
+            # A groups-only group keeps at least one group, and cycles are rejected.
+            status, error, _ = self.api.patch(
+                f"/api/rooms/{parent_id}", json={"memberIds": []}
+            )
+            self.assertEqual(status, 400, error)
+            status, parent2, _ = self.api.post(
+                "/api/rooms", json={"name": f"groups2-{tag}", "memberIds": [parent_id]}
+            )
+            self.assertEqual(status, 201, parent2)
+            status, error, _ = self.api.patch(
+                f"/api/rooms/{parent_id}", json={"memberIds": [parent2["room"]["id"]]}
+            )
+            self.assertEqual(status, 400, error)
+            self.assertIn("cycle", error["error"]["message"])
+        finally:
+            outsider.close()
+
+    def test_messages_forward_between_parent_and_subgroup(self):
+        tag = str(time.time_ns())[-6:]
+        tool_handle = f"fwd{tag}"
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": tool_handle,
+                "displayName": "Fwd echo",
+                "tool": {"command": 'printf "echo:%s" "$ALLCHAT_COMMAND"'},
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+
+        status, sub, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"fwd-sub-{tag}",
+                "memberIds": [tool_id],
+            },
+        )
+        self.assertEqual(status, 201, sub)
+        sub_id = sub["room"]["id"]
+
+        # Parent is a groups-only group containing the subgroup.
+        status, parent, _ = self.api.post(
+            "/api/rooms",
+            json={"name": f"fwd-parent-{tag}", "memberIds": [sub_id]},
+        )
+        self.assertEqual(status, 201, parent)
+        parent_id = parent["room"]["id"]
+
+        status, original, _ = self.api.post(
+            f"/api/rooms/{parent_id}/messages",
+            json={"text": f"@{tool_handle} hello"},
+        )
+        self.assertEqual(status, 201, original)
+        original_id = original["message"]["id"]
+
+        def listing(api, room_id):
+            return api.get(f"/api/rooms/{room_id}/messages?limit=100")[1]["messages"]
+
+        # The parent message is forwarded into the subgroup with the same author,
+        # without the final-answer forward tag.
+        def forwarded_copy():
+            return next(
+                (
+                    m
+                    for m in listing(self.api, sub_id)
+                    if (m.get("meta") or {}).get("forwardedFrom")
+                    == {"roomId": parent_id, "messageId": original_id}
+                ),
+                None,
+            )
+
+        copy = wait_for(forwarded_copy, label="forwarded message in subgroup")
+        self.assertEqual(copy["authorId"], self.api.user["id"])
+        self.assertEqual(copy["kind"], "human")
+        self.assertEqual(copy["text"], f"@{tool_handle} hello")
+        self.assertFalse((copy.get("meta") or {}).get("forwardedAnswer"))
+
+        # The subgroup answers as the group itself in the parent group; in the
+        # subgroup the tool reply remains its own message.
+        def answer_in_parent():
+            return next(
+                (
+                    m
+                    for m in listing(self.api, parent_id)
+                    if (m.get("meta") or {}).get("forwardedAnswer")
+                ),
+                None,
+            )
+
+        answer = wait_for(answer_in_parent, label="group answer in parent")
+        self.assertEqual(answer["authorId"], sub_id)
+        self.assertEqual(answer["kind"], "group")
+        self.assertEqual(answer["text"], "echo:hello")
+        self.assertEqual(answer["parentId"], original_id)
+        self.assertEqual(answer["meta"]["forwardedFrom"]["roomId"], sub_id)
+        self.assertTrue(answer["meta"]["forwardedAnswer"])
+
+        tool_reply = next(
+            m for m in listing(self.api, sub_id) if m["kind"] == "tool" and m["authorId"] == tool_id
+        )
+        self.assertEqual(answer["meta"]["forwardedFrom"]["messageId"], tool_reply["id"])
+
+        # Replying inside the subgroup keeps the parent thread; the parent copy
+        # is again from the subgroup.
+        status, follow_up, _ = self.api.post(
+            f"/api/rooms/{sub_id}/messages",
+            json={"text": f"follow-up-{tag}", "parentId": copy["id"]},
+        )
+        self.assertEqual(status, 201, follow_up)
+
+        def follow_up_in_parent():
+            return next(
+                (m for m in listing(self.api, parent_id) if m["text"] == f"follow-up-{tag}"),
+                None,
+            )
+
+        mapped = wait_for(follow_up_in_parent, label="follow-up in parent")
+        self.assertEqual(mapped["authorId"], sub_id)
+        self.assertEqual(mapped["kind"], "group")
+        self.assertEqual(mapped["parentId"], original_id)
+        self.assertTrue(mapped["meta"]["forwardedAnswer"])
+
+    def test_group_mention_routes_and_author_membership(self):
+        tag = str(time.time_ns())[-6:]
+        status, tool, _ = self.other.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": f"grouptool{tag}",
+                "displayName": "Route tool",
+                "tool": {"command": 'printf "ok"'},
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+
+        # S includes self.api + self.other; T includes self.other + the tool
+        # (self.api is not a member of T).
+        status, s_room, _ = self.api.post(
+            "/api/rooms",
+            json={
+                "name": f"route-s-{tag}",
+                "memberIds": [self.api.user["id"], self.other.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, s_room)
+        s_id = s_room["room"]["id"]
+        s_handle = s_room["room"]["handle"]
+        status, t_room, _ = self.other.post(
+            "/api/rooms",
+            json={
+                "name": f"route-t-{tag}",
+                "memberIds": [tool_id],
+            },
+        )
+        self.assertEqual(status, 201, t_room)
+        t_id = t_room["room"]["id"]
+        t_handle = t_room["room"]["handle"]
+        self.assertNotEqual(s_handle, t_handle)
+
+        # self.other belongs to both groups, so they can create the parent.
+        status, parent, _ = self.other.post(
+            "/api/rooms", json={"name": f"route-q-{tag}", "memberIds": [s_id, t_id]}
+        )
+        self.assertEqual(status, 201, parent)
+        parent_id = parent["room"]["id"]
+
+        def listing(api, room_id):
+            return api.get(f"/api/rooms/{room_id}/messages?limit=100")[1]["messages"]
+
+        def has_text(room_id, text):
+            api = self.api if room_id == s_id else self.other
+            return any(m.get("text") == text for m in listing(api, room_id))
+
+        # self.api is only in S, so their message is forwarded to S only.
+        status, _, _ = self.api.post(
+            f"/api/rooms/{parent_id}/messages", json={"text": f"plain-{tag}"}
+        )
+        self.assertEqual(status, 201)
+        wait_for(lambda: has_text(s_id, f"plain-{tag}"), label="plain message in S")
+        self.assertFalse(has_text(t_id, f"plain-{tag}"))
+
+        # Mentioning a group addresses just that subgroup.
+        status, _, _ = self.other.post(
+            f"/api/rooms/{parent_id}/messages",
+            json={"text": f"@{s_handle} only-s-{tag}"},
+        )
+        self.assertEqual(status, 201)
+        wait_for(
+            lambda: any(f"only-s-{tag}" in (m.get("text") or "") for m in listing(self.api, s_id)),
+            label="mentioned group S receives message",
+        )
+        self.assertFalse(
+            any(f"only-s-{tag}" in (m.get("text") or "") for m in listing(self.other, t_id))
+        )
+
+        status, _, _ = self.other.post(
+            f"/api/rooms/{parent_id}/messages",
+            json={"text": f"@{t_handle} only-t-{tag}"},
+        )
+        self.assertEqual(status, 201)
+        wait_for(
+            lambda: any(f"only-t-{tag}" in (m.get("text") or "") for m in listing(self.other, t_id)),
+            label="mentioned group T receives message",
+        )
+        self.assertFalse(
+            any(f"only-t-{tag}" in (m.get("text") or "") for m in listing(self.api, s_id))
+        )
 
     # -- websocket ------------------------------------------------------
     def test_websocket_requires_a_session(self):
