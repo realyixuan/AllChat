@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
 import json
 import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -1051,6 +1053,366 @@ class RelayTest(unittest.TestCase):
                     _, listing, _ = owner.get(f"/api/rooms/{room_id}/messages?limit=100")
                     replies = [m for m in listing["messages"] if m.get("kind") == "tool"]
                     self.assertEqual(len(replies), 2)
+
+            asyncio.run(scenario())
+        finally:
+            owner.close()
+
+    def test_tool_group_agent_loop_wakes_agent_for_tool_replies(self):
+        tag = str(time.time_ns())[-6:]
+        owner = Api(self.base)
+        try:
+            owner.register(
+                handle=f"groupowner{tag}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9", "trigger": "mention"},
+            )
+            tool_ids = []
+            handles = []
+            for index in (1, 2):
+                handle = f"gtool{index}{tag}"
+                status, tool, _ = owner.post(
+                    "/api/users",
+                    json={
+                        "kind": "tool",
+                        "handle": handle,
+                        "displayName": f"Group tool {index}",
+                        "tool": {
+                            "command": 'printf "group:%s" "$ALLCHAT_COMMAND"',
+                            "timeoutMs": 5000,
+                        },
+                    },
+                )
+                self.assertEqual(status, 201, tool)
+                tool_ids.append(tool["user"]["id"])
+                handles.append(handle)
+            status, room, _ = owner.post(
+                "/api/rooms",
+                json={"name": f"tool-group-{tag}", "memberIds": tool_ids},
+            )
+            self.assertEqual(status, 201, room)
+            room_id = room["room"]["id"]
+            owner_id = owner.user["id"]
+            token = owner.session_token()
+
+            async def scenario():
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+
+                    async def wait_until(predicate, timeout=6.0):
+                        events = []
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            remaining = max(0.05, deadline - time.monotonic())
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), min(1.0, remaining))
+                            except asyncio.TimeoutError:
+                                continue
+                            event = json.loads(raw)
+                            events.append(event)
+                            if predicate(event, events):
+                                return events
+                        raise AssertionError(f"timeout; last events={events[-5:]}")
+
+                    async def assert_no_event(predicate, timeout=0.6):
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            remaining = deadline - time.monotonic()
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), max(0.05, remaining))
+                            except asyncio.TimeoutError:
+                                return
+                            event = json.loads(raw)
+                            if predicate(event):
+                                raise AssertionError(f"unexpected event: {event}")
+
+                    # Human @mention runs the tool; its reply must not wake the agent.
+                    status, human_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={"text": f"@{handles[0]} human"},
+                    )
+                    self.assertEqual(status, 201)
+                    human_id = human_sent["message"]["id"]
+                    events = await wait_until(
+                        lambda event, _: event.get("type") == "message"
+                        and event["message"].get("kind") == "tool"
+                        and event["message"].get("parentId") == human_id
+                    )
+                    self.assertFalse(any(e.get("type") == "agent:job" for e in events))
+                    await assert_no_event(lambda event: event.get("type") == "agent:job")
+
+                    # Agent @mention runs the tool; the reply wakes the owner agent.
+                    status, agent_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={
+                            "text": f"Checking.\n@{handles[0]} agent",
+                            "meta": {"viaAgent": True},
+                        },
+                    )
+                    self.assertEqual(status, 201)
+                    events = await wait_until(
+                        lambda event, _: event.get("type") == "agent:job"
+                        and event.get("reason") == "tool-result"
+                        and event.get("userId") == owner_id
+                    )
+                    tool_reply = next(
+                        event["message"]
+                        for event in events
+                        if event.get("type") == "message"
+                        and event["message"].get("kind") == "tool"
+                        and event["message"].get("parentId") == agent_sent["message"]["id"]
+                    )
+                    self.assertEqual(tool_reply["text"], "group:agent")
+                    job = next(event for event in events if event.get("type") == "agent:job")
+                    self.assertEqual(job["roomId"], room_id)
+                    self.assertEqual(job["messageId"], tool_reply["id"])
+
+            asyncio.run(scenario())
+        finally:
+            owner.close()
+
+    def test_cancel_running_agent_reply(self):
+        prompt_started = threading.Event()
+        abort_called = threading.Event()
+
+        class FakeOpencode(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _json(self, payload, status=200):
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                if self.path.startswith("/api/event"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    return
+                if "/message" in self.path:
+                    self._json({"data": []})
+                    return
+                self._json({}, 404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/api/session":
+                    self._json({"data": {"id": "ses_cancel"}})
+                elif self.path.endswith("/prompt"):
+                    prompt_started.set()
+                    abort_called.wait(timeout=10)
+                    self._json({"data": {}})
+                elif self.path.endswith("/abort"):
+                    abort_called.set()
+                    self._json({"data": True})
+                else:
+                    self._json({}, 404)
+
+        fake_port = free_port()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", fake_port), FakeOpencode)
+        server.daemon_threads = True
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        owner = Api(self.base)
+        asker = Api(self.base)
+        try:
+            owner.register(
+                handle=f"cancelowner{time.time_ns() % 100000}",
+                agent={
+                    "enabled": True,
+                    "url": f"http://127.0.0.1:{fake_port}",
+                    "trigger": "mention",
+                },
+            )
+            status, room, _ = owner.post(
+                "/api/rooms",
+                json={"type": "dm", "memberIds": [owner.user["id"]]},
+            )
+            self.assertEqual(status, 201, room)
+            room_id = room["room"]["id"]
+            asker.http.cookies.set("allchat_session", owner.session_token())
+            result: dict = {}
+
+            def run_ask():
+                result["response"] = asker.post(
+                    "/api/agent/ask", json={"roomId": room_id, "text": "long task"}
+                )
+
+            worker = threading.Thread(target=run_ask, daemon=True)
+            worker.start()
+            wait_for(prompt_started.is_set, timeout=5, label="fake OpenCode prompt")
+            status, cancelled, _ = owner.post(
+                "/api/agent/cancel", json={"roomId": room_id}
+            )
+            self.assertEqual(status, 200, cancelled)
+            self.assertTrue(cancelled["ok"])
+            self.assertTrue(cancelled["cancelled"])
+            wait_for(lambda: "response" in result, timeout=5, label="cancelled ask response")
+            status, body, _ = result["response"]
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body.get("cancelled"))
+            self.assertTrue(body.get("suppressed"))
+            self.assertEqual(body.get("text"), "")
+            self.assertTrue(abort_called.wait(timeout=2))
+
+            # Cancelling again with nothing active is a harmless no-op.
+            status, again, _ = owner.post("/api/agent/cancel", json={"roomId": room_id})
+            self.assertEqual(status, 200)
+            self.assertFalse(again["cancelled"])
+            _, listing, _ = owner.get(f"/api/rooms/{room_id}/messages?limit=20")
+            self.assertEqual(listing["messages"], [])
+        finally:
+            asker.close()
+            owner.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_multi_tool_message_runs_per_line_and_coalesces_agent_callback(self):
+        tag = str(time.time_ns())[-6:]
+        owner = Api(self.base)
+        try:
+            owner.register(
+                handle=f"fanowner{tag}",
+                agent={"enabled": True, "url": "http://127.0.0.1:9", "trigger": "mention"},
+            )
+            tool_ids = []
+            handles = []
+            for index in (1, 2):
+                handle = f"fan{index}{tag}"
+                status, tool, _ = owner.post(
+                    "/api/users",
+                    json={
+                        "kind": "tool",
+                        "handle": handle,
+                        "displayName": f"Fan tool {index}",
+                        "tool": {
+                            "command": f'printf "t{index}:%s" "$ALLCHAT_COMMAND"',
+                            "timeoutMs": 5000,
+                        },
+                    },
+                )
+                self.assertEqual(status, 201, tool)
+                tool_ids.append(tool["user"]["id"])
+                handles.append(handle)
+            status, room, _ = owner.post(
+                "/api/rooms",
+                json={"name": f"fan-group-{tag}", "memberIds": tool_ids},
+            )
+            self.assertEqual(status, 201, room)
+            room_id = room["room"]["id"]
+            owner_id = owner.user["id"]
+            token = owner.session_token()
+
+            async def scenario():
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/ws",
+                    additional_headers={"Cookie": f"allchat_session={token}"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 5)
+
+                    async def wait_until(predicate, timeout=6.0):
+                        events = []
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            remaining = max(0.05, deadline - time.monotonic())
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), min(1.0, remaining))
+                            except asyncio.TimeoutError:
+                                continue
+                            event = json.loads(raw)
+                            events.append(event)
+                            if predicate(event, events):
+                                return events
+                        raise AssertionError(f"timeout; last events={events[-5:]}")
+
+                    async def collect_for(duration=0.7):
+                        events = []
+                        deadline = time.monotonic() + duration
+                        while time.monotonic() < deadline:
+                            remaining = deadline - time.monotonic()
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), max(0.05, remaining))
+                            except asyncio.TimeoutError:
+                                continue
+                            events.append(json.loads(raw))
+                        return events
+
+                    # 1. Human multi-tool message: each tool gets its own call line;
+                    #    both replies appear, and no agent job is triggered.
+                    status, human_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={"text": f"@{handles[0]} alpha\n@{handles[1]} beta"},
+                    )
+                    self.assertEqual(status, 201)
+                    human_id = human_sent["message"]["id"]
+                    events = await wait_until(
+                        lambda event, evs: len(
+                            [
+                                e for e in evs
+                                if e.get("type") == "message"
+                                and e["message"].get("kind") == "tool"
+                                and e["message"].get("parentId") == human_id
+                            ]
+                        ) >= 2
+                    )
+                    human_replies = {
+                        e["message"]["text"]
+                        for e in events
+                        if e.get("type") == "message"
+                        and e["message"].get("kind") == "tool"
+                        and e["message"].get("parentId") == human_id
+                    }
+                    self.assertEqual(human_replies, {"t1:alpha", "t2:beta"})
+                    extra = await collect_for()
+                    self.assertFalse(any(e.get("type") == "agent:job" for e in extra))
+
+                    # 2. Agent multi-tool message: both tools get their own line and
+                    #    the two replies produce exactly ONE coalesced tool-result job.
+                    status, agent_sent, _ = owner.post(
+                        f"/api/rooms/{room_id}/messages",
+                        json={
+                            "text": f"Checking both.\n@{handles[0]} gamma\n@{handles[1]} delta",
+                            "meta": {"viaAgent": True},
+                        },
+                    )
+                    self.assertEqual(status, 201)
+                    agent_id = agent_sent["message"]["id"]
+                    events = await wait_until(
+                        lambda event, evs: event.get("type") == "agent:job"
+                        and event.get("reason") == "tool-result"
+                        and event.get("userId") == owner_id
+                    )
+                    agent_replies = [
+                        e["message"]
+                        for e in events
+                        if e.get("type") == "message"
+                        and e["message"].get("kind") == "tool"
+                        and e["message"].get("parentId") == agent_id
+                    ]
+                    self.assertEqual({m["text"] for m in agent_replies}, {"t1:gamma", "t2:delta"})
+                    jobs = [e for e in events if e.get("type") == "agent:job"]
+                    self.assertEqual(len(jobs), 1)
+                    self.assertEqual(jobs[0]["roomId"], room_id)
+                    self.assertIn(jobs[0]["messageId"], {m["id"] for m in agent_replies})
+                    # Let both tool jobs finish and ensure no second callback arrives.
+                    late_events = await collect_for(0.8)
+                    self.assertFalse(
+                        any(e.get("type") == "agent:job" for e in late_events),
+                        late_events,
+                    )
 
             asyncio.run(scenario())
         finally:

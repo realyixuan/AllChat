@@ -390,6 +390,9 @@ def create_app(
     active_invocations: dict[str, dict] = {}
     executed_tools: dict[str, int] = {}
     manual_claims: dict[str, int] = {}
+    # Fan-in for messages that call several tools at once: accumulate all tool
+    # replies for that trigger message and wake the agent only once when done.
+    tool_batches: dict[str, dict] = {}
     background: set[asyncio.Task] = set()
 
     def spawn(coro) -> None:
@@ -819,10 +822,29 @@ def create_app(
             if job["reason"] == "triage" and job["user"]["id"] not in triage_ids:
                 continue
             await enqueue_agent_job(user=job["user"], room=room, message=message, reason=job["reason"])
-        for job in plan["toolJobs"]:
-            spawn(execute_tool_job(store, tool=job["user"], room=room, message=message))
+        tool_jobs = plan["toolJobs"]
+        if len(tool_jobs) > 1:
+            tool_batches[message["id"]] = {"pending": len(tool_jobs)}
+        split_lines = len(tool_jobs) > 1
+        for job in tool_jobs:
+            spawn(
+                execute_tool_job(
+                    store,
+                    tool=job["user"],
+                    room=room,
+                    message=message,
+                    split_lines=split_lines,
+                )
+            )
 
-    async def execute_tool_job(store: Store, *, tool: dict, room: dict, message: dict) -> None:
+    async def execute_tool_job(
+        store: Store,
+        *,
+        tool: dict,
+        room: dict,
+        message: dict,
+        split_lines: bool = False,
+    ) -> None:
         key = f"{message['id']}:{tool['id']}"
         if key in executed_tools:
             return
@@ -838,13 +860,18 @@ def create_app(
             if author and author.get("kind") == "human"
             else room.get("createdBy")
         )
-        if message.get("kind") == "agent":
-            # Only the call line is the command; prose before it must not leak
-            # into the tool (it would become the first word of the command).
+        if message.get("kind") == "agent" or split_lines:
+            # Agent messages and multi-tool human messages carry one tool call
+            # per line: extract this tool's own call line so each tool receives
+            # only its instruction, not the whole multi-line message.
             command_text = tool_command_line(message.get("text"), tool.get("handle") or "")
             if command_text is None:
                 command_text = strip_mentions(
                     message.get("text"), mention_targets(store, room, viewer_id)
+                )
+            elif split_lines:
+                command_text = strip_mentions(
+                    command_text, mention_targets(store, room, viewer_id)
                 )
         else:
             command_text = strip_mentions(
@@ -887,6 +914,14 @@ def create_app(
             },
         )
         await post_message(store, reply)
+        batch = tool_batches.get(message["id"])
+        if batch is not None:
+            batch["pending"] -= 1
+            if batch["pending"] > 0:
+                # Wait for the remaining sibling tool jobs; only the final
+                # completion dispatches the combined tool-result callback.
+                return
+            tool_batches.pop(message["id"], None)
         await dispatch_message(store, reply, room, message)
 
     async def invoke_agent_for_user(
@@ -933,7 +968,15 @@ def create_app(
         )
         is_triage = prompt_reason == "triage"
 
-        active_invocations[user_id] = {"startedAt": now_ms(), "messageId": message_id}
+        cancel_event = asyncio.Event()
+        done_event = asyncio.Event()
+        active_invocations[user_id] = {
+            "startedAt": now_ms(),
+            "messageId": message_id,
+            "roomId": room_id,
+            "cancel": cancel_event,
+            "done": done_event,
+        }
         await hub.broadcast(
             {
                 "type": "agent:typing",
@@ -997,6 +1040,14 @@ def create_app(
                     if question:
                         original_request = question
 
+            tool_results = []
+            if prompt_reason == "tool-result" and message.get("parentId"):
+                tool_results = [
+                    item
+                    for item in history
+                    if item.get("kind") == "tool"
+                    and item.get("parentId") == message.get("parentId")
+                ]
             prompt_text = build_agent_prompt(
                 owner=user,
                 room=room,
@@ -1005,6 +1056,7 @@ def create_app(
                 message=message,
                 reason=prompt_reason,
                 original_request=original_request,
+                tool_results=tool_results,
             )
             since = now_ms()
 
@@ -1038,18 +1090,54 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await stream_task
 
+        cancelled = False
+
+        async def run_cancellable() -> tuple[dict | None, bool]:
+            task = asyncio.create_task(run())
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            done, _pending = await asyncio.wait(
+                {task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done and not cancel_event.is_set():
+                cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_task
+                return task.result(), False
+            cancel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await cancel_task
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            if session_id:
+                with contextlib.suppress(Exception):
+                    await client.abort(session_id)
+            return None, True
+
         try:
             try:
-                reply = await run()
+                reply, cancelled = await run_cancellable()
             except OpencodeError as error:
                 if error.status == 404 and not retried:
                     retried = True
                     (agent.get("sessions") or {}).pop(room_id, None)
                     store.save()
                     session_id = None
-                    reply = await run()
+                    reply, cancelled = await run_cancellable()
                 else:
                     raise
+            if cancelled:
+                return {
+                    "ok": True,
+                    "text": "",
+                    "suppressed": True,
+                    "cancelled": True,
+                    "partial": False,
+                    "sessionId": session_id,
+                    "model": None,
+                    "durationMs": now_ms() - started_at,
+                    "usage": None,
+                }
             model_info = None
             if model:
                 model_info = {"providerID": model["providerID"], "modelID": model["id"]}
@@ -1083,6 +1171,16 @@ def create_app(
                 },
                 user_ids=room_audience(store, room),
             )
+            if cancelled:
+                await hub.broadcast(
+                    {
+                        "type": "agent:cancelled",
+                        "roomId": room_id,
+                        "userId": user_id,
+                    },
+                    user_ids=room_audience(store, room),
+                )
+            done_event.set()
 
     # ------------------------------------------------------------------
     # REST API
@@ -2055,6 +2153,25 @@ def create_app(
                     },
                     user_ids=room_audience(store, room),
                 )
+
+    @app.post("/api/agent/cancel")
+    async def agent_cancel(request: Request) -> dict:
+        store = store_of(request)
+        body = await _read_json(request)
+        user = actor(request)
+        room_id = as_string(body.get("roomId"), 80)
+        if not room_id:
+            raise ApiError("roomId is required.")
+        _room_for_member(store, room_id, user)
+        entry = active_invocations.get(user["id"])
+        if not entry or entry.get("roomId") != room_id:
+            return {"ok": True, "cancelled": False}
+        entry["cancel"].set()
+        done = entry.get("done")
+        if done is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(done.wait(), timeout=5.0)
+        return {"ok": True, "cancelled": True}
 
     @app.post("/api/agent/ask")
     async def agent_ask(request: Request) -> dict:

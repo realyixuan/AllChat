@@ -272,6 +272,7 @@ function bindDom() {
   dom.triageBar = document.getElementById('triage-bar');
   dom.mentionPop = document.getElementById('mention-pop');
   dom.agentModeChip = document.getElementById('agent-mode-chip');
+  dom.agentStopBtn = document.getElementById('agent-stop-btn');
   dom.newRoomBtn = document.getElementById('new-room-btn');
   dom.drawer = document.getElementById('drawer');
   dom.live = document.getElementById('live-region');
@@ -307,6 +308,7 @@ function bindDom() {
     }),
   );
   dom.agentModeChip.addEventListener('click', openAgentMode);
+  dom.agentStopBtn?.addEventListener('click', () => void cancelAgentReply());
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
   dom.composer.addEventListener('input', onComposerInput);
   dom.composer.addEventListener('keydown', onComposerKeyDown);
@@ -396,6 +398,7 @@ async function boot() {
       onStateChange: () => {
         renderHeader();
         renderRoomList();
+        renderComposer();
       },
     });
 
@@ -792,6 +795,16 @@ function handleSocketEvent(event) {
       }
       break;
     }
+    case 'agent:cancelled': {
+      clearAgentPreview(event.userId, event.roomId);
+      if (event.userId === state.meId) {
+        state.pendingAsk.delete(`${event.roomId}:${state.meId}`);
+      }
+      setTyping(event.roomId, event.userId, 'agent', false);
+      renderComposer();
+      if (event.roomId === state.activeRoomId) scheduleRender({ messages: true });
+      break;
+    }
     case 'agent:typing':
     case 'typing': {
       const room = getRoom(event.roomId);
@@ -994,6 +1007,12 @@ async function postAgentResult({ job, result }) {
   const user = getUser(job.userId);
   if (!user || !getRoom(job.roomId)) return;
 
+  if (result?.cancelled) {
+    clearAgentPreview(job.userId, job.roomId);
+    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
+    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
+    return;
+  }
   // Triage can decide the message needs no answer; an empty (or malformed)
   // result is also nothing to post. Never send a blank body: the relay would
   // reject it and the streamed preview would vanish without a trace.
@@ -2020,7 +2039,44 @@ function renderComposer() {
     dom.agentModeChip.title = t('sidebar.agentMode');
   }
 
+  if (dom.agentStopBtn) {
+    dom.agentStopBtn.hidden = !ownAgentReplying(room);
+  }
+
   renderTriage();
+}
+
+function ownAgentReplying(room) {
+  if (!room || !state.meId) return false;
+  const job = runtime?.currentJob?.(state.meId);
+  if (job?.roomId === room.id) return true;
+  if (state.pendingAsk.has(`${room.id}:${state.meId}`)) return true;
+  return roomTyping(room.id).get(state.meId)?.kind === 'agent';
+}
+
+async function cancelAgentReply() {
+  const room = activeRoom();
+  if (!room) return;
+  const btn = dom.agentStopBtn;
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/agent/cancel', {
+      method: 'POST',
+      body: { roomId: room.id },
+    });
+    if (data?.cancelled) {
+      clearAgentPreview(state.meId, room.id);
+      state.pendingAsk.delete(`${room.id}:${state.meId}`);
+      setTyping(room.id, state.meId, 'agent', false);
+      renderComposer();
+      toast(t('agents.stopped'), 'info', 1800);
+    }
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+    renderComposer();
+  }
 }
 
 /**
@@ -2492,11 +2548,8 @@ function sizeReplyQuotes() {
   if (!row) return;
   const pane = row.clientWidth;
   if (pane <= 0) return;
-  // Mirror the .msg-main max-width rule, including its mobile variant.
-  const narrow = window.matchMedia('(max-width: 900px)').matches;
-  const maxBubble = narrow
-    ? Math.min(pane * 0.82, 560)
-    : Math.min(pane * 0.74, 680);
+  // Mirrors .msg-main: bubbles may use the full row width minus the avatar/gap.
+  const maxBubble = Math.max(120, pane - 46);
   const width = Math.max(120, Math.floor(maxBubble * 0.7));
   for (const quote of dom.messageList.querySelectorAll('.reply-quote')) {
     quote.style.maxWidth = `${width}px`;

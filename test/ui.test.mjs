@@ -165,6 +165,22 @@ async function main() {
       () => getComputedStyle(document.getElementById('message-scroll')).scrollBehavior,
     );
     check(scrollBehavior === 'auto', `the log jumps to the bottom instead of animating (${scrollBehavior})`);
+    const bubbleWidths = await page.evaluate(() => {
+      const main = document.querySelector('.msg-main');
+      const bubble = document.querySelector('.msg-main .bubble');
+      return {
+        chat: document.getElementById('chat').getBoundingClientRect().width,
+        main: main?.getBoundingClientRect().width || 0,
+        maxWidth: main ? getComputedStyle(main).maxWidth : '',
+        bubbleMaxWidth: bubble ? getComputedStyle(bubble).maxWidth : '',
+      };
+    });
+    check(
+      bubbleWidths.maxWidth === 'none' &&
+        bubbleWidths.bubbleMaxWidth === '100%' &&
+        bubbleWidths.main >= bubbleWidths.chat * 0.85,
+      `message boxes can stretch to the full chat room width (${Math.round(bubbleWidths.main)} / ${Math.round(bubbleWidths.chat)})`,
+    );
 
     // IME composition: Enter confirms a Chinese candidate and must not send.
     const rowsBeforeIme = await page.$$eval('.msg-row', (rows) => rows.length);
@@ -272,6 +288,23 @@ async function main() {
     check(
       await page.evaluate(() => [...document.querySelectorAll('.tool-bubble')].some((n) => /exit 0/.test(n.innerText))),
       'tool card shows the exit status',
+    );
+    const toolWidths = await page.evaluate(() => {
+      const chat = document.getElementById('chat').getBoundingClientRect().width;
+      const bubbles = [...document.querySelectorAll('.tool-bubble')];
+      return {
+        chat,
+        widths: bubbles.map((bubble) => bubble.getBoundingClientRect().width),
+        mainWidths: bubbles.map((bubble) => bubble.closest('.msg-main')?.getBoundingClientRect().width || 0),
+      };
+    });
+    const widestTool = Math.max(...toolWidths.widths, 0);
+    const widestMain = Math.max(...toolWidths.mainWidths, 1);
+    check(
+      toolWidths.widths.length > 0 &&
+        widestTool >= widestMain * 0.85 &&
+        widestTool >= toolWidths.chat * 0.8,
+      `tool message boxes stretch with the chat row (${Math.round(widestTool)} / ${Math.round(toolWidths.chat)})`,
     );
 
     // Markdown + HTML sanitisation.
@@ -1068,6 +1101,78 @@ async function main() {
     } finally {
       page.off('request', intercept);
       await page.setRequestInterception(false);
+    }
+
+    // --- Stop button interrupts a running agent reply -------------------
+    const heldInvoke = [];
+    let cancelCalls = 0;
+    const stopIntercept = (request) => {
+      if (request.url().includes('/api/agent/cancel')) {
+        cancelCalls += 1;
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, cancelled: true }),
+        });
+        return;
+      }
+      if (request.url().includes('/api/agent/invoke')) {
+        heldInvoke.push(request);
+        return;
+      }
+      request.continue();
+    };
+    await page.setRequestInterception(true);
+    page.on('request', stopIntercept);
+    try {
+      const rowsBeforeStop = (await page.$$('.msg-row')).length;
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
+        (buttons[buttons.length - 1] || buttons[0])?.click();
+      });
+      await page.waitForFunction(
+        () => {
+          const button = document.getElementById('agent-stop-btn');
+          return Boolean(button) && !button.hidden;
+        },
+        { timeout: 5_000 },
+      );
+      check(true, 'Stop button appears while my agent is replying');
+      await page.click('#agent-stop-btn');
+      await sleep(200);
+      check(cancelCalls === 1, 'Stop calls /api/agent/cancel');
+      if (heldInvoke[0]) {
+        await heldInvoke[0].respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, text: '', suppressed: true, cancelled: true, partial: false, model: null }),
+        });
+      }
+      await page.waitForFunction(
+        () => document.getElementById('agent-stop-btn')?.hidden === true,
+        { timeout: 5_000 },
+      );
+      check(
+        (await page.$$('.msg-row')).length === rowsBeforeStop,
+        'a cancelled agent reply posts no message',
+      );
+    } catch (error) {
+      check(false, `Stop button cancels the agent reply (${error.message})`);
+    } finally {
+      page.off('request', stopIntercept);
+      await page.setRequestInterception(false);
+      for (const request of heldInvoke) {
+        try {
+          await request.respond({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, text: '', suppressed: true, cancelled: true, partial: false, model: null }),
+          });
+        } catch {
+          /* already handled */
+        }
+      }
+      await sleep(200);
     }
 
     // --- an empty/suppressed turn posts nothing and shows no error ------

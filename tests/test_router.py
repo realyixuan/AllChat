@@ -233,6 +233,60 @@ class DispatchPlanTest(unittest.TestCase):
         )
         self.assertEqual(plan["toolJobs"], [])
 
+    def test_multi_tool_group_wakes_owner_agent_for_tool_replies(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        tools = [
+            {"id": "u_t1", "handle": "t1", "displayName": "T1", "kind": "tool", "tool": {}, "ownerId": "u_a"},
+            {"id": "u_t2", "handle": "t2", "displayName": "T2", "kind": "tool", "tool": {}, "ownerId": "u_a"},
+        ]
+        users = [owner, *tools]
+        room = {
+            "id": "r_tools",
+            "type": "group",
+            "name": "My tools",
+            "memberIds": ["u_t1", "u_t2"],
+            "createdBy": "u_a",
+        }
+
+        # Human messages in a multi-tool group need an explicit @mention.
+        plan = plan_dispatch(
+            message=message(roomId="r_tools", text="run t1"),
+            room=room,
+            users=users,
+        )
+        self.assertEqual(plan["toolJobs"], [])
+        self.assertEqual(plan["agentJobs"], [])
+
+        # Agent message mentioning one tool runs just that tool.
+        agent_sent = message(
+            roomId="r_tools",
+            kind="agent",
+            text="Checking.\n@t1 status",
+            mentions=["u_t1"],
+        )
+        plan = plan_dispatch(message=agent_sent, room=room, users=users)
+        self.assertEqual([job["user"]["id"] for job in plan["toolJobs"]], ["u_t1"])
+        self.assertEqual(plan["agentJobs"], [])
+
+        # Its tool reply wakes the owner's agent as tool-result.
+        tool_reply = message(
+            roomId="r_tools",
+            authorId="u_t1",
+            kind="tool",
+            text="ok",
+            parentId=agent_sent["id"],
+        )
+        plan = plan_dispatch(message=tool_reply, room=room, users=users, parent=agent_sent)
+        self.assertEqual(plan["toolJobs"], [])
+        self.assertEqual([job["user"]["id"] for job in plan["agentJobs"]], ["u_a"])
+        self.assertEqual(plan["agentJobs"][0]["reason"], "tool-result")
+
+        # A tool reply to a human message still does not wake the agent.
+        human_sent = message(roomId="r_tools", text="@t1 status", mentions=["u_t1"])
+        plan = plan_dispatch(message=tool_reply, room=room, users=users, parent=human_sent)
+        self.assertEqual(plan["agentJobs"], [])
+        self.assertEqual(plan["toolJobs"], [])
+
     def test_legacy_all_trigger_now_uses_triage(self):
         # `all` was removed: an old saved trigger must not create a
         # trigger-all job; the agent triages the message like everyone else.
@@ -466,8 +520,89 @@ class ToolResultPromptTest(unittest.TestCase):
         self.assertIn("count the rows", prompt)
         self.assertIn("You may call @pg again", prompt)
         self.assertIn("own line", prompt)
+        self.assertIn("at most ONE", prompt)
+        self.assertIn("Multiple @pg lines in one message do NOT all run", prompt)
         self.assertNotIn("Do NOT call @pg again", prompt)
         self.assertIn("no @ signals completion", prompt)
+
+    def test_tool_group_prompt_explains_agent_loop_and_one_call_per_message(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        tools = [
+            {"id": "u_t1", "handle": "pg", "displayName": "PG", "kind": "tool", "tool": {}},
+            {"id": "u_t2", "handle": "redis", "displayName": "Redis", "kind": "tool", "tool": {}},
+        ]
+        room = {
+            "id": "r_tools",
+            "type": "group",
+            "name": "My tools",
+            "memberIds": ["u_t1", "u_t2"],
+            "createdBy": "u_a",
+        }
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, *tools],
+            transcript_messages=[],
+            message=message(roomId="r_tools", authorId="u_a", text="do some work"),
+            reason="mention",
+        )
+        self.assertIn("Tool group room rules", prompt)
+        self.assertIn("@pg, @redis", prompt)
+        self.assertIn("MULTIPLE DIFFERENT tools in the SAME message", prompt)
+        self.assertIn("WAITS for EVERY called tool to finish", prompt)
+        self.assertIn("ONE combined tool-result turn", prompt)
+        self.assertIn("NO @ tool mention", prompt)
+
+    def test_single_tool_room_normal_prompt_explains_one_call_per_message(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        tool_user = {"id": "u_t", "handle": "pg", "displayName": "PG", "kind": "tool", "tool": {}}
+        room = {"id": "r_t", "type": "group", "name": "PostgreSQL", "memberIds": ["u_t"], "createdBy": "u_a"}
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, tool_user],
+            transcript_messages=[],
+            message=message(roomId="r_t", authorId="u_a", text="do some work"),
+            reason="mention",
+        )
+        self.assertIn("one-to-one conversation with the single tool @pg", prompt)
+        self.assertIn("at most ONE instruction", prompt)
+        self.assertIn("Multiple @pg lines in one message do NOT all run", prompt)
+        self.assertIn("NO @ mention", prompt)
+
+
+    def test_multiple_tool_results_prompt_combines_all_outputs(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        pg_tool = {"id": "u_pg", "handle": "pg", "displayName": "PG", "kind": "tool", "tool": {}}
+        redis_tool = {"id": "u_r", "handle": "redis", "displayName": "Redis", "kind": "tool", "tool": {}}
+        room = {
+            "id": "r_tools",
+            "type": "group",
+            "name": "My tools",
+            "memberIds": ["u_pg", "u_r"],
+            "createdBy": "u_a",
+        }
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, pg_tool, redis_tool],
+            transcript_messages=[],
+            message=message(roomId="r_tools", authorId="u_r", kind="tool", text="PONG"),
+            reason="tool-result",
+            original_request="check all tools",
+            tool_results=[
+                message(roomId="r_tools", authorId="u_pg", kind="tool", text="1"),
+                message(roomId="r_tools", authorId="u_r", kind="tool", text="PONG"),
+            ],
+        )
+        self.assertIn("2 tools you called have now answered", prompt)
+        self.assertIn("Tool result from @pg", prompt)
+        self.assertIn("```\n1\n```", prompt)
+        self.assertIn("Tool result from @redis", prompt)
+        self.assertIn("```\nPONG\n```", prompt)
+        self.assertIn("check all tools", prompt)
+        self.assertIn("include ALL independent tool calls in ONE message", prompt)
+        self.assertIn("waits for ALL of them to finish", prompt)
 
 
 class NoReplyTest(unittest.TestCase):

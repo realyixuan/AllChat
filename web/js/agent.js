@@ -155,4 +155,8 @@ export class AgentRuntime {
   isBusy(userId) {
     return this.busy.has(userId);
   }
+
+  currentJob(userId) {
+    return this.busy.get(userId) || null;
+  }
 }

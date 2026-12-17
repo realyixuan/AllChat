@@ -7,7 +7,7 @@
     <title>AllChat · humans, agents & tools</title>
     <link rel="alternate icon" href="/icon-192.png" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%232f6fed'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%232f6fed'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/css/styles.css?v=0.14.11" />
+    <link rel="stylesheet" href="/css/styles.css?v=0.14.19" />
   </head>
   <body>
     <div class="app" id="app">
@@ -54,7 +54,10 @@
           </div>
           <div class="composer-tip">
             <span data-i18n-html="chat.enterToSend"><b>Enter</b> to send · <b>Shift+Enter</b> new line</span>
-            <span id="agent-mode-chip" class="agent-mode-chip" data-i18n-title="sidebar.agentMode" data-i18n="agents.all" title="Agent runtime mode">Agents: all</span>
+            <div class="composer-tip-actions">
+              <button id="agent-stop-btn" class="agent-stop-btn" type="button" hidden data-i18n-title="agents.stopReply" data-i18n="agents.stop" title="Stop agent reply">Stop</button>
+              <span id="agent-mode-chip" class="agent-mode-chip" data-i18n-title="sidebar.agentMode" data-i18n="agents.all" title="Agent runtime mode">Agents: all</span>
+            </div>
           </div>
         </div>
       </main>
@@ -69,6 +72,6 @@
 
     <script src="/vendor/marked.min.js"></script>
     <script src="/vendor/purify.min.js"></script>
-    <script type="module" src="/js/app.js?v=0.14.11"></script>
+    <script type="module" src="/js/app.js?v=0.14.19"></script>
   </body>
 </html>

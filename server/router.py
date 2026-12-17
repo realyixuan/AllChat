@@ -140,17 +140,18 @@ def plan_dispatch(
     # author is a legitimate target. Everywhere else agents never answer their
     # own messages.
     is_self_chat = room.get("type") == "dm" and len(members) == 1
-    # A one-to-one conversation with a single tool: human messages auto-address
-    # the tool, while agent messages only call it when explicitly @mentioned.
-    # The owner (creator) is treated as an implicit participant so a tool reply
-    # to an agent message can wake the owner's agent with reason "tool-result".
-    is_single_tool_room = (
+    # Tool-only rooms (one-to-one single-tool or multi-tool group): the owner
+    # (creator) is treated as an implicit participant so a tool reply to an
+    # agent message can wake the owner's agent with reason "tool-result".
+    # In a one-to-one single-tool room human messages also auto-address the tool.
+    is_tool_room = (
         room.get("type") == "group"
-        and len(members) == 1
-        and (by_id.get(members[0]) or {}).get("kind") == "tool"
+        and bool(members)
+        and all((by_id.get(member) or {}).get("kind") == "tool" for member in members)
     )
+    is_single_tool_room = is_tool_room and len(members) == 1
     dispatch_members = list(members)
-    if is_single_tool_room:
+    if is_tool_room:
         creator = room.get("createdBy")
         if creator and creator not in dispatch_members:
             dispatch_members.append(creator)

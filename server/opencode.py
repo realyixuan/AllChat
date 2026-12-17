@@ -209,6 +209,15 @@ class OpencodeClient:
         )
         return (result or {}).get("data") or []
 
+    async def abort(self, session_id: str) -> Any:
+        """Best-effort interrupt of a running OpenCode turn."""
+        return await self._request(
+            f"/api/session/{urllib.parse.quote(session_id, safe='')}/abort",
+            method="POST",
+            body={},
+            timeout=5,
+        )
+
     async def delete_session(self, session_id: str) -> Any:
         return await self._request(
             f"/api/session/{urllib.parse.quote(session_id, safe='')}",
@@ -428,6 +437,7 @@ def build_agent_prompt(
     message: dict,
     reason: str,
     original_request: str | None = None,
+    tool_results: list[dict] | None = None,
 ) -> str:
     """The prompt frame sent to OpenCode: who the agent is, who is present, how to call tools."""
     users_by_id = {user["id"]: user for user in users}
@@ -454,30 +464,116 @@ def build_agent_prompt(
     transcript = _format_transcript(transcript_messages, users_by_id)
     tool_result = reason == "tool-result" or message.get("kind") == "tool"
 
+    members = room.get("memberIds") or []
+    room_tools = [users_by_id.get(member) for member in members]
+    is_tool_room = (
+        room.get("type") == "group"
+        and bool(members)
+        and all(tool and tool.get("kind") == "tool" for tool in room_tools)
+    )
+    tool_room_rules = ""
+    if is_tool_room and len(room_tools) == 1:
+        handle = room_tools[0]["handle"]
+        tool_room_rules = (
+            f"One-to-one tool room rules:\n"
+            f"- This room is a one-to-one conversation with the single tool @{handle}.\n"
+            f"- Send at most ONE instruction to @{handle} per message, on its own line: "
+            f"@{handle} <command>.\n"
+            f"- If you need several instructions, send one, wait for the tool reply, then send the next "
+            f"instruction in a new message. Multiple @{handle} lines in one message do NOT all run — "
+            "only the first call line is executed.\n"
+            f"- When your task is complete, reply with the final answer and NO @ mention; that ends the loop.\n\n"
+        )
+    elif is_tool_room:
+        handles = ", ".join(f"@{tool['handle']}" for tool in room_tools)
+        tool_room_rules = (
+            f"Tool group room rules:\n"
+            f"- This room contains {len(room_tools)} tools: {handles}.\n"
+            "- You may call MULTIPLE DIFFERENT tools in the SAME message. Put each call on its own line, "
+            "one call line per tool: @tool1 <command>\n@tool2 <command>.\n"
+            "- The relay runs all called tools concurrently and WAITS for EVERY called tool to finish, "
+            "then returns ONE combined tool-result turn containing all their outputs. Prefer batching "
+            "independent checks/tools into one message instead of calling them one per message.\n"
+            "- For any single tool, only the FIRST call line in a message runs; a second command for the "
+            "same tool needs a later message.\n"
+            "- Tool replies to your message come back to you as a combined tool-result turn; keep calling "
+            "tools as needed until the task is complete.\n"
+            "- When your task is complete, reply with the final answer and NO @ tool mention; that ends the loop.\n\n"
+        )
+    multi_tool_group = is_tool_room and len(room_tools) > 1
+
     header = (
         f'[AllChat] You are the personal agent of @{owner["handle"]} '
         f'({owner["displayName"]} · {owner.get("role") or "team member"}) in the AllChat room "#{room["name"]}".\n'
         f"You speak on {owner['displayName']}'s behalf. Be concise, practical and format the answer as Markdown.\n\n"
         f"Participants in this room:\n{participants}\n\n"
+        f"{tool_room_rules}"
         f"Recent conversation (oldest first, for context):\n{transcript or '(no earlier messages)'}"
     )
 
     if tool_result:
         original = f"\nOriginal request:\n{original_request}\n" if original_request else ""
+        results = [
+            item
+            for item in (tool_results or [])
+            if isinstance(item, dict) and item.get("kind") == "tool"
+        ]
+        if len(results) > 1:
+            blocks = []
+            for item in results:
+                tool_author = users_by_id.get(item.get("authorId"))
+                label = f"@{tool_author['handle']}" if tool_author else "tool"
+                blocks.append(
+                    f"Tool result from {label}:\n```\n{item.get('text') or ''}\n```"
+                )
+            results_block = "\n\n".join(blocks)
+            answered = f"{len(results)} tools you called have now answered (combined results)"
+        else:
+            results_block = f"Tool result from {author_label}:\n```\n{message.get('text')}\n```"
+            answered = "A tool you called has now answered"
+        if multi_tool_group:
+            next_rule = (
+                "If you still need live data or another action, include ALL independent tool calls in "
+                "ONE message — one call line per different tool on its own line. The relay runs them "
+                "concurrently and waits for ALL of them to finish before returning all results together. "
+                "Do not send independent tools one per message; for the same tool only one call line per "
+                "message runs. You may call a tool again in a later message with a new command; do not "
+                "repeat the exact same command unless you are retrying after a failure."
+            )
+        else:
+            next_rule = (
+                "If you still need live data or another action, put the next tool call on its own line, "
+                f"for example: {author_label} <command>. Send at most ONE tool instruction per message; "
+                "if you need several, send the next one only after this reply. You may call "
+                f"{author_label} again with a new command; do not repeat the exact same command unless you are retrying after a failure."
+            )
         return (
             f"{header}\n\n"
-            f"A tool you called has now answered.{original}\n"
-            f"Tool result from {author_label}:\n"
-            f"```\n{message.get('text')}\n```\n\n"
+            f"{answered}.{original}\n"
+            f"{results_block}\n\n"
             "Continue working on the task:\n"
-            "1. Use the tool output above as authoritative and check whether the task is complete.\n"
-            f"2. If you still need live data or another action, put the next tool call on its own line, "
-            f"for example: {author_label} <command>. You may call {author_label} again with a new command; "
-            "do not repeat the exact same command unless you are retrying after a failure.\n"
+            "1. Use the tool output(s) above as authoritative and check whether the task is complete.\n"
+            f"2. {next_rule}\n"
             "3. If you do not need another tool call, finish with the final answer. Do not include any "
             "@mention (an @ tool call means you want the tool to keep working; a reply with no @ signals completion).\n"
-            "4. If the tool failed, explain what failed and either try a corrected call on its own line or finish with the best next step.\n"
+            "4. If a tool failed, explain what failed and either try a corrected call on its own line or finish with the best next step.\n"
             "5. Reply with the answer only — no name prefix, no \"Agent:\" prefix. Markdown is welcome."
+        )
+
+    if multi_tool_group:
+        tool_call_guidance = (
+            "If you need live data or actions, put each tool call on its own line (for example "
+            "@redis GET deploy:version). You may include MULTIPLE DIFFERENT tools in one message "
+            "(one call line per tool); the relay runs them concurrently, waits for all to finish, "
+            "and returns one combined tool-result turn. For the same tool only one call line per "
+            "message runs. Never write a tool's @handle in prose — use `@tool` in backticks when discussing it."
+        )
+    else:
+        tool_call_guidance = (
+            "If you need live data or an action, put exactly ONE tool call on its own line, "
+            "for example: @redis GET deploy:version. If you need several instructions, send one "
+            "and wait for its reply before sending the next. Never write a tool's @handle in prose "
+            "— use `@tool` in backticks when discussing it."
         )
 
     if reason == "triage":
@@ -490,7 +586,7 @@ def build_agent_prompt(
             "with exactly NO_REPLY and nothing else.\n\n"
             "Rules:\n"
             f"1. Reply with the answer only. Do not prefix it with your name or \"@{owner['handle']}:\".\n"
-            "2. If you need live data or an action, put the tool call on its own line, for example: @redis GET deploy:version. Never write a tool's @handle in prose — use `@tool` in backticks when discussing it.\n"
+            f"2. {tool_call_guidance}\n"
             "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
             "4. Mention a teammate with @handle only when they must act; otherwise answer the room. Do not @mention the person you are replying to just to greet or acknowledge them.\n"
             "5. Use NO_REPLY only when you genuinely have nothing useful to add.\n"
@@ -503,7 +599,7 @@ def build_agent_prompt(
         "A new message is addressed to you. Answer it as the owner's delegate.\n\n"
         "Rules:\n"
         f"1. Reply with the answer only. Do not prefix it with your name, \"@{owner['handle']}:\", or \"Agent:\".\n"
-        "2. If you need live data or an action, put the tool call on its own line, for example: @redis GET deploy:version. Never write a tool's @handle in prose — use `@tool` in backticks when discussing it.\n"
+        f"2. {tool_call_guidance}\n"
         "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
         "4. Mention a teammate with @handle only when they must act; otherwise answer the room. Do not @mention the person you are replying to just to greet or acknowledge them.\n"
         "5. Keep it under ~200 words unless the question needs more detail. Use Markdown tables/code when useful."

@@ -4299,3 +4299,66 @@ body[data-auth-tab="login"] .auth-card {
 .profile-card .profile-member .badge {
   margin-left: auto;
 }
+
+
+/* Message bubbles stretch up to the full width of the chat room. */
+.msg-main {
+  max-width: none;
+  flex: 1;
+  min-width: 0;
+}
+
+.msg-body {
+  width: 100%;
+  max-width: 100%;
+}
+
+.bubble {
+  max-width: 100%;
+}
+
+.bubble.tool-bubble {
+  width: 100%;
+  max-width: none;
+}
+
+
+/* Stop button shown while the signed-in user's agent is replying. */
+.composer-tip-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-stop-btn {
+  border: 1px solid rgba(207, 34, 46, 0.35);
+  background: #fff;
+  color: var(--danger);
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.agent-stop-btn:hover {
+  background: #fbeaea;
+}
+
+.agent-stop-btn[hidden] {
+  display: none;
+}
+
+.agent-stop-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+
+@media (max-width: 560px) {
+  .composer-tip {
+    display: flex;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+}

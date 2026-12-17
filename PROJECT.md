@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.70 · **Status:** Implemented (v0.14.11, Python) · **Last updated:** 2026-12-16
+> **Version:** 1.77 · **Status:** Implemented (v0.14.19, Python) · **Last updated:** 2026-12-17
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -308,15 +308,47 @@ Safety rules:
     `reason: "tool-result"`, letting the agent call it again in a loop;
   - an agent reply with no `@` mention is the completion/no-reply signal: the
     tool does not run and no further agent job is created;
+  - the agent prompt for a single-tool room explicitly states the one-to-one
+    rules: **at most ONE `@tool <command>` instruction per message**, wait for
+    the tool reply before sending the next one (multiple call lines in one
+    message do not all run — only the first executes), and finish with a final
+    reply containing no `@` mention;
   - the `tool-result` prompt explicitly allows the agent to call the tool again
     with a new command on its own line until the task is actually complete (it no
     longer tells the agent to finish after a single tool output); the original
     `/agent` question is also carried into the prompt when there is no parent
     human message.
-  The owner/creator is treated as an implicit dispatch participant in a
-  single-tool room solely so those `tool-result` callbacks can reach their agent.
-  In shared/multi-member rooms and multi-tool rooms a tool still runs only when
-  explicitly `@mentioned` (an agent's call line must start its own line).
+  The owner/creator is treated as an implicit dispatch participant in every
+  tool-only room (single-tool or multi-tool tool group) so those `tool-result`
+  callbacks can reach their agent.
+- **Tool-group agent loop.** A multi-tool tool group owned by its creator behaves
+  the same as the one-to-one tool conversation for agent callbacks:
+  - human messages must explicitly `@mention` a tool (no auto-accept);
+  - an agent message calls a tool only via an explicit `@tool <command>` line,
+    and tool replies addressed to that agent message wake the owner's agent with
+    `reason: "tool-result"` so it can keep calling tools until done;
+  - a tool reply to a human message does **not** wake the agent;
+  - an agent reply with no `@` tool mention ends the loop;
+  - the room prompt includes **Tool group room rules**: at most one instruction
+    per tool per message, tool replies come back as `tool-result` turns, and a
+    final answer with no `@` ends the task.
+  In shared/multi-member non-tool rooms and multi-tool rooms a tool still runs
+  only when explicitly `@mentioned` (an agent's call line must start its own line).
+- **Multi-tool messages (fan-out/fan-in).** One message may call several different
+  tools, one call line per tool (`@redis ping\n@ops uptime`). Each tool receives
+  only its own call line (not the whole multi-line text), and all mentioned tools
+  run asynchronously/concurrently. Tool replies are still posted as individual
+  tool messages (each parented to the trigger message), but agent wake-up is
+  coalesced: the relay waits until all tool jobs from that trigger message finish
+  and then dispatches **one** `tool-result` job whose prompt includes every tool
+  result in the batch, so the agent produces one combined answer instead of
+  replying once per tool. A human-triggered multi-tool message still does not
+  wake the agent. In a multi-tool group the agent prompt explicitly instructs it
+  to batch **different** tools into one message (one call line per tool) so they
+  run concurrently and the relay waits for **all** of them before returning the
+  combined result; it also tells the agent that only the first call line per tool
+  in a message runs, so a second command for the same tool needs a later message.
+  Single-tool rooms keep the one-instruction-per-message rule.
 - Tool execution is server-side (the script runs on the host).
 - Config: command template, working directory, timeout (default 20 s).
 - Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
@@ -394,6 +426,9 @@ intended.
   (tools warm grey); a monogram is used when no emoji is set.
 - Markdown: headings, lists, tables, blockquotes, links, inline code and fenced
   code with a copy button. HTML is sanitised (DOMPurify).
+- Message bubbles (including tool cards, whose 720px cap is removed) can stretch
+  to the full chat-room width: the old 74% / 680px max-width cap is removed;
+  `.msg-main` fills the row beside the avatar, with bubbles capped at 100%.
 - Composer: one auto-growing textarea; Enter sends, Shift+Enter adds a newline,
   and typing `@` opens the mention autocomplete. `@` is the routing syntax. A
   leading `/agent <question>` speaks the question **directly to your own agent**:
@@ -402,6 +437,12 @@ intended.
   holds the question, rendered as a single card with the question in a tinted
   section above the answer. There is no send button, fixed `@` button or recipient hint.
 - Typing indicator while an agent works; live partial preview of the agent's reply.
+- While **your own** agent is replying in the current room, a **Stop** button
+  appears in the composer tip (`POST /api/agent/cancel {roomId}`). Cancelling
+  aborts the in-flight wait (and best-effort interrupts the OpenCode session),
+  clears the streaming preview/typing state, suppresses the final agent post,
+  and broadcasts `agent:cancelled` so other tabs clear too. The next agent turn
+  can start normally after cancellation.
 - Sidebar: a narrow left **rail** carries your avatar (profile), Conversations
   (with the total unread badge), Contacts, and New conversation; Settings sits at the
   bottom. **Clicking a person, tool, or group in Contacts opens their full profile
@@ -716,6 +757,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/agent/invoke` | run a user's agent for one message |
 | POST | `/api/agent/ask` | run my agent on an ad-hoc question; no message or dispatch |
+| POST | `/api/agent/cancel` | cancel my currently running agent turn in a room (`{roomId}`); returns `{ok, cancelled}` and suppresses its final post |
 | GET | `/api/opencode/capabilities?userId=` | proxy: models + agents |
 | POST | `/api/opencode/detect` | discover local OpenCode URL/password |
 | POST | `/api/tools/:id/test` | execute my own tool without posting |
@@ -724,7 +766,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 WebSocket `/ws` requires the session cookie (and the client token when configured).
 Client → server: `{ "type": "hello" }` — the identity is the session, not the frame.
 Server → client: `message`, `room`, `room:removed`, `room:cleared`, `user`,
-`presence`, `agent:job`, `agent:typing`, `agent:delta`, `toast`. Every event is scoped to the recipient's
+`presence`, `agent:job`, `agent:typing`, `agent:delta`, `agent:cancelled`, `toast`. Every event is scoped to the recipient's
 team; presence lists only show teammates.
 
 ---
@@ -1012,6 +1054,13 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.77 | 2026-12-17 | Tool-group agent prompts now explicitly tell the agent to batch multiple different tools into one message (one call line per tool); the relay runs them concurrently and waits for all of them before delivering one combined tool-result prompt. Tool-result and normal/triage prompts also explain this batching rule; single-tool rooms keep one instruction per message. Version 0.14.19. |
+| 1.76 | 2026-12-17 | Multi-tool messages now fan out and fan in: per-tool call-line command extraction for human multi-tool messages, all mentioned tools run concurrently, and agent callbacks are coalesced per trigger message — one `tool-result` job with all tool outputs in the prompt after the last sibling tool finishes, so the agent answers once with a combined result. Human-triggered multi-tool messages still never wake the agent. Version 0.14.18. |
+| 1.75 | 2026-12-17 | Added manual Stop/interrupt for a running agent reply: `POST /api/agent/cancel` cancels the active invocation for the signed-in user in a room (cancels waiting/streaming task, best-effort OpenCode session abort, suppresses final post), broadcasts `agent:cancelled`, and the composer tip shows a Stop button while your own agent is replying. Client clears preview/typing/pending-ask immediately; next turns work normally. Version 0.14.17. |
+| 1.74 | 2026-12-17 | Tool groups now wake the owner's agent for tool replies just like one-to-one tool conversations: the creator is an implicit dispatch participant for any tool-only room, so tool replies to agent call lines become `tool-result` jobs while replies to human messages stay human-only. Prompts include explicit Tool group room rules (one instruction per tool per message, replies wake the agent, no-`@` final answer ends the loop). Version 0.14.16. |
+| 1.73 | 2026-12-17 | Agent prompts now explicitly explain one-to-one tool-room rules: send at most one `@tool` instruction per message on its own line, wait for the tool reply before sending the next (multiple call lines in one message only execute the first), and end with a no-`@` final answer when complete. Applied to normal, triage, and tool-result prompts. Version 0.14.15. |
+| 1.72 | 2026-12-17 | Tool message cards also stretch to the full chat-room width: removed the separate 720px cap on `.bubble.tool-bubble` (width 100%); UI test verifies tool bubble width tracks the room. Version 0.14.14. |
+| 1.71 | 2026-12-17 | Message bubbles can now stretch to the full chat-room width: removed the 74% / 680px max-width cap on `.msg-main`, let it fill the row beside the avatar, and capped bubbles at 100%; reply-quote width follows the new available width. Version 0.14.13. |
 | 1.70 | 2026-12-16 | Fix PostgreSQL ID gaps: `pg_tool.py` was re-running its seed `INSERT ... ON CONFLICT DO NOTHING` on every tool invocation, so each call consumed serial sequence values without inserting rows (projects advanced 4 per call → +9 per agent insert/query cycle). `ensure_seed` now checks whether the four demo tables exist and skips seeding when present; demo sequences were reset to their current max IDs. Version 0.14.11. |
 | 1.69 | 2026-12-16 | Raised the default hop limit `MAX_HOPS` from 5 to 300 (still overridable with `ALLCHAT_MAX_HOPS`). Version 0.14.10. |
 | 1.68 | 2026-12-16 | Fix agent stopping after one tool reply: the `tool-result` prompt now tells the agent it may call the tool again with a new command on its own line until the task is complete, and only end with a final reply containing no `@` tool call when done. Also preserves a `/agent` question as the original request when the tool result has no parent human message. Version 0.14.9. |
