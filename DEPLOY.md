@@ -7,10 +7,13 @@ AllChat can run as one process (laptop demo) or as two roles:
    user's host              user's host                       one host anywhere
 ```
 
-- **Relay** — owns rooms, messages, routing, tools and persistence. It is the only
-  source of truth.
-- **Client node** — one per user host. Serves the web UI from its own address and
-  forwards `/api/*` and `/ws` to the relay. It stores nothing.
+- **Relay** — stores users, rooms, messages and auth; switches messages/events between
+  client nodes (including group forwarding). It runs no agents/tools/OpenCode. It is the
+  only canonical chat-state source of truth.
+- **Client node** — one per user host. Serves the web UI, forwards `/api/*` and `/ws`
+  to the relay, and hosts the persistent per-user agent/tool runtime + OpenCode calls.
+  It keeps only local runtime state (captured sessions + OpenCode session map under
+  `CLIENT_DATA_DIR`, default `./data/client`).
 
 Users open `http://<their-own-host>:8900`. The relay does not need to be reachable
 from their browser, and it deliberately serves no web UI: opening the relay port in a
@@ -31,8 +34,9 @@ Both roles are Python (FastAPI + uvicorn).
 
 Optional, only for live agent replies:
 
-- An OpenCode service reachable from the browser (or via the relay proxy).
-- Redis if you want the demo `@redis` tool to answer.
+- An OpenCode service reachable from the client node runtime (not the browser).
+- Redis/PostgreSQL if you want the demo `@redis`/`@pg` tools to answer (tools run on
+  the client-node host).
 
 Node.js is **not** required at runtime. It is only used by the optional browser
 smoke test (`npm run test:ui`).
@@ -347,7 +351,7 @@ A manual **release → Run workflow** builds the artifacts without publishing a 
 | API returns `502 {"error": ... "relay unreachable"}` | relay down or URL wrong | `journalctl -u allchat-client`, then fix `ALLCHAT_RELAY` |
 | `systemctl status` shows `EADDRINUSE` | port taken | reinstall with another `--port`, or stop the other process |
 | Web UI works, WebSocket stays offline | proxy in the middle blocks upgrades | nothing should terminate the connection; the node bridges `/ws` |
-| Agents never reply | browser has no OpenCode access | run OpenCode with CORS for the client origin, or point the agent URL at the relay proxy |
+| Agents never reply | client node runtime cannot reach OpenCode, or runtime has no captured session | check `CLIENT_DATA_DIR`, OpenCode URL/config, and `journalctl -u allchat-client`; sign in again through the client node |
 | `python3-venv is missing` | distro splits venv out | `apt install python3-venv` (or the distro equivalent) then re-run |
 | `pip install` fails behind a proxy | no package index access | pre-create `.venv` with a wheel cache, or set `PIP_INDEX_URL` |
 | `port must be a number` | bad `--port` | pass a numeric port |
@@ -376,4 +380,5 @@ curl -s http://127.0.0.1:8900/__client
 /etc/systemd/system/allchat-server.service
 /etc/systemd/system/allchat-client.service
 /var/lib/allchat/store.json           relay data (mode 0600), relay only
+~allchat/data/client/runtime-sessions.json  client runtime local state (or CLIENT_DATA_DIR)
 ```

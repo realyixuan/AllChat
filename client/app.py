@@ -1,8 +1,9 @@
 """The AllChat client node.
 
-Serves the web UI from this host's own origin and proxies the relay. It holds no
-chat state: restarting it loses nothing, and every API call is answered by the
-relay.
+Serves the web UI from this host's own origin, proxies the relay, and hosts the
+agent/tool runtime for signed-in users. Canonical chat state lives in the relay;
+the client keeps only local runtime state (captured sessions + OpenCode session
+map) so agents/tools keep working even when no browser tab is open.
 """
 
 from __future__ import annotations
@@ -14,8 +15,10 @@ import json
 import logging
 import os
 import pathlib
+import re
 import time
 import urllib.parse
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -24,7 +27,9 @@ import websockets
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from shared.config import DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
+from client.opencode import OpencodeClient, OpencodeError, detect_local_opencode
+from client.runtime import RuntimeApiError, RuntimeManager
+from shared.config import CLIENT_DATA_DIR, DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
 
 log = logging.getLogger("allchat.client")
 
@@ -94,8 +99,128 @@ def create_app(
     relay_ws = f"{relay_ws_scheme}://{relay_url.netloc}{relay_base}/ws"
     started_at = time.monotonic()
 
-    app = FastAPI(title="AllChat client node", version=VERSION)
+    data_dir = pathlib.Path(os.environ.get("CLIENT_DATA_DIR") or os.environ.get("ALLCHAT_CLIENT_DATA_DIR") or CLIENT_DATA_DIR)
+    runtime_manager = RuntimeManager(relay=relay_origin, client_token=client_token, data_dir=data_dir)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await runtime_manager.start()
+        try:
+            yield
+        finally:
+            await runtime_manager.stop()
+
+    app = FastAPI(title="AllChat client node", version=VERSION, lifespan=lifespan)
     app.state.relay = relay_origin
+    app.state.runtimes = runtime_manager
+
+    def runtime_error(error: Exception) -> JSONResponse:
+        status = getattr(error, "status", 502)
+        return JSONResponse(
+            status_code=status,
+            content={
+                "error": {
+                    "status": status,
+                    "message": getattr(error, "message", str(error)),
+                    "tag": getattr(error, "tag", None),
+                }
+            },
+        )
+
+    async def runtime_for_request(request: Request):
+        token = request.cookies.get("allchat_session")
+        if not token:
+            raise RuntimeApiError("Sign in to continue.", 401, "auth-required")
+        runtime = await runtime_manager.runtime_for_token(token)
+        if runtime is None:
+            raise RuntimeApiError("Sign in to continue.", 401, "auth-required")
+        return runtime
+
+    async def request_json(request: Request) -> dict:
+        try:
+            data = await request.json()
+        except Exception:
+            raise RuntimeApiError("Invalid JSON body.", 400) from None
+        if not isinstance(data, dict):
+            raise RuntimeApiError("Invalid JSON body.", 400)
+        return data
+
+    @app.post("/api/agent/invoke")
+    async def agent_invoke(request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            room_id = str(body.get("roomId") or "").strip()
+            message_id = str(body.get("messageId") or "").strip()
+            if not room_id or not message_id:
+                raise RuntimeApiError("roomId and messageId are required.", 400)
+            if body.get("jobId"):
+                raise RuntimeApiError("Unknown or expired agent job.", 404)
+            result = await runtime.run_manual(room_id, message_id)
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.post("/api/agent/ask")
+    async def agent_ask(request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            result = await runtime.ask(str(body.get("roomId") or ""), str(body.get("text") or ""))
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.post("/api/agent/cancel")
+    async def agent_cancel(request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            room_id = str(body.get("roomId") or "").strip()
+            if not room_id:
+                raise RuntimeApiError("roomId is required.", 400)
+            result = await runtime.cancel(room_id)
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.post("/api/tools/{tool_id}/test")
+    async def tool_test(tool_id: str, request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            result = await runtime.tool_test(tool_id, str(body.get("text") or ""))
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.get("/api/opencode/capabilities")
+    async def opencode_capabilities(request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            user_id = request.query_params.get("userId")
+            return JSONResponse(await runtime.opencode_capabilities(user_id))
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.post("/api/opencode/detect")
+    async def opencode_detect(request: Request):
+        try:
+            await runtime_for_request(request)
+        except RuntimeApiError as error:
+            return runtime_error(error)
+        found = await detect_local_opencode()
+        reachable = None
+        info = None
+        if found["url"]:
+            try:
+                client = OpencodeClient(found["url"], found["username"], found["password"])
+                info = await client.info()
+                reachable = True
+            except OpencodeError as error:
+                reachable = False
+                info = {"error": error.message}
+        return JSONResponse({**found, "found": bool(found["url"]), "reachable": reachable, "info": info})
 
     @app.get("/__client")
     async def identity() -> dict:
@@ -107,6 +232,7 @@ def create_app(
             "port": port,
             "scheme": scheme,
             "uptime": round(time.monotonic() - started_at),
+            "runtimes": len(runtime_manager.runtimes),
         }
 
     @app.api_route(
@@ -114,6 +240,14 @@ def create_app(
         methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS", "HEAD"],
     )
     async def proxy(path: str, request: Request) -> Response:
+        if path.startswith("runtime/") or path == "runtime":
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"status": 403, "message": "Runtime endpoints are internal to the client node.", "tag": None}},
+            )
+        token = request.cookies.get("allchat_session")
+        if token and token not in runtime_manager.runtimes:
+            await runtime_manager.runtime_for_token(token)
         target = f"{relay_origin}{relay_base}{request.url.path}"
         if request.url.query:
             target = f"{target}?{request.url.query}"
@@ -137,6 +271,20 @@ def create_app(
                     }
                 },
             )
+        # Capture login/register session cookies so the client runtime can keep
+        # working even after the browser closes (and reconnect after restart).
+        if request.url.path in ("/api/auth/login", "/api/auth/register") and upstream.status_code < 400:
+            try:
+                payload = json.loads(upstream.content.decode("utf-8"))
+            except Exception:
+                payload = {}
+            user = payload.get("user") if isinstance(payload, dict) else None
+            for header_value in upstream.headers.get_list("set-cookie"):
+                match = re.search(r"allchat_session=([^;\s]+)", header_value)
+                if match and user and user.get("id"):
+                    await runtime_manager.add_session(match.group(1), user["id"], user.get("handle") or "")
+        elif request.url.path == "/api/auth/logout" and upstream.status_code < 400 and token:
+            runtime_manager.remove_session(token)
         out_headers = {
             key: value
             for key, value in upstream.headers.items()

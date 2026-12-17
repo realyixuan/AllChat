@@ -58,6 +58,46 @@ class ClientNodeTest(unittest.TestCase):
         self.assertEqual(body["role"], "client")
         self.assertEqual(body["relay"], self.relay_base)
         self.assertEqual(body["port"], self.client_port)
+        self.assertGreaterEqual(body.get("runtimes", 0), 1)
+
+    def test_runtime_runs_tools_without_any_browser_tab(self):
+        # Registration captured the session in the client node; the runtime
+        # connects to the relay directly, so no browser WebSocket is needed.
+        status, tool, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": f"nodetab{time.time_ns() % 100000}",
+                "displayName": "Node tab tool",
+                "tool": {"command": 'printf "node:%s" "$ALLCHAT_COMMAND"'},
+            },
+        )
+        self.assertEqual(status, 201, tool)
+        tool_id = tool["user"]["id"]
+        status, room, _ = self.api.post(
+            "/api/rooms",
+            json={"name": f"node-tab-room-{time.time_ns()}", "memberIds": [tool_id]},
+        )
+        self.assertEqual(status, 201, room)
+        room_id = room["room"]["id"]
+        status, _, _ = self.api.post(
+            f"/api/rooms/{room_id}/messages", json={"text": "no-browser"}
+        )
+        self.assertEqual(status, 201)
+
+        def reply():
+            _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
+            return next(
+                (
+                    message
+                    for message in listing["messages"]
+                    if message.get("kind") == "tool" and message.get("authorId") == tool_id
+                ),
+                None,
+            )
+
+        message = wait_for(reply, timeout=10.0, label="client runtime tool reply")
+        self.assertEqual(message["text"], "node:no-browser")
 
     def test_proxies_api_reads(self):
         status, body, _ = self.api.get("/api/health")

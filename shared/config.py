@@ -17,6 +17,10 @@ WEB_ROOT = PROJECT_ROOT / "web"
 DATA_DIR = pathlib.Path(os.environ.get("DATA_DIR") or (PROJECT_ROOT / "data")).resolve()
 
 MAX_HOPS = int(os.environ.get("ALLCHAT_MAX_HOPS") or 300) or 300
+#: Client-node local state (captured sessions, runtime OpenCode session map).
+CLIENT_DATA_DIR = pathlib.Path(
+    os.environ.get("CLIENT_DATA_DIR") or os.environ.get("ALLCHAT_CLIENT_DATA_DIR") or (PROJECT_ROOT / "data" / "client")
+).resolve()
 MAX_TEXT = 20_000
 MAX_TOOL_OUTPUT = 16_000
 DEFAULT_TOOL_TIMEOUT = 20_000

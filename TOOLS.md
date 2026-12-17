@@ -1,15 +1,17 @@
 # Writing your own tool
 
 A **tool** is a participant like a person or an agent, but instead of a browser
-or an LLM it runs a command on the **relay host** when it is `@mentioned`.
+or an LLM it runs a command on the **client-node host** when it is `@mentioned`.
+The relay stores the tool config/messages and switches replies; the client runtime
+executes the tool locally.
 
 ```text
 You: @wordcount the quick brown fox
 Tool: 4 words, 19 characters
 ```
 
-This guide explains how to add one, how the relay invokes it, and what the
-script needs to read and return.
+This guide explains how to add one, how the client runtime invokes it, and what
+the script needs to read and return.
 
 ---
 
@@ -26,8 +28,9 @@ script needs to read and return.
    - **Mode** — choose how the tool is defined (only the fields for that mode are shown):
      - **Write code** (default): write the tool directly in the dark code editor.
        Pick **Language** (Python or Bash); the editor starts with a starter
-       template (**Starter template** resets it). The relay saves it under
-       `data/tools/<tool-id>.py` or `.sh` and runs it with `python3` or `bash`
+       template (**Starter template** resets it). The relay stores the code in the
+       tool config; the client runtime materializes it under
+       `CLIENT_DATA_DIR/tools/<tool-id>.py|.sh` and runs it with `python3` or `bash`
        automatically — no command template is needed.
      - **Command template**: run an existing script or a custom shell command,
        e.g. `python3 /home/me/tools/wordcount.py`. Supports `{command}` and the
@@ -68,8 +71,8 @@ Content-Type: application/json
 ```
 
 For an inline script use `"mode": "code"` with `language` (`python` or `bash`)
-and `code`; the relay writes the script under `data/tools/` and runs it with
-`python3` / `bash` automatically:
+and `code`; the client runtime writes the script under `CLIENT_DATA_DIR/tools/` and
+runs it with `python3` / `bash` automatically:
 
 ```json
 {
@@ -107,9 +110,10 @@ The test endpoint returns:
 
 ---
 
-## 2. How the relay invokes a tool
+## 2. How the client runtime invokes a tool
 
-When a message mentions `@wordcount`, the relay:
+When a message mentions `@wordcount`, the owner's client-node runtime (trigger
+planning applies; the relay only switches the message):
 
 1. Strips the mention to get the **command text**:
    - human message: the whole message minus mentions
@@ -120,10 +124,11 @@ When a message mentions `@wordcount`, the relay:
    - a fresh copy of the environment + the `ALLCHAT_*` variables below
    - a new process group, killed if the timeout expires
 3. Captures `stdout` and `stderr` (ANSI codes stripped, each truncated to 16 KB)
-4. Posts the output back into the room as a `tool` message with
+4. Posts the output back through the relay as a `tool` message with
    `meta.tool = { command, exitCode, durationMs, timedOut, truncated }`
-5. If the tool was replying to an **agent’s** message, the agent gets a
-   `tool-result` job so it can read the output and finish its answer.
+5. If the tool was replying to an **agent’s** message, the client runtime plans a
+   combined `tool-result` turn (fan-in waits for sibling tools) so the agent can read
+   the output and finish its answer.
 
 ### Environment variables
 
@@ -138,8 +143,8 @@ Every invocation receives these variables:
 | `ALLCHAT_FROM` | Sender’s handle (`alice`, `tester2`, …) |
 | `ALLCHAT_FROM_ID` | Sender’s user id |
 
-The tool’s own environment is inherited from the relay process as well, so a
-tool script can read `PATH`, `HOME`, etc. Do not put secrets in the relay’s
+The tool’s own environment is inherited from the client-node process as well, so a
+tool script can read `PATH`, `HOME`, etc. Do not put secrets in the client process’s
 environment if you install untrusted tools.
 
 ### Template placeholders
@@ -268,11 +273,11 @@ run at the same time.
 
 ## 6. Security
 
-Tools run **on the relay host as the relay user**, with whatever filesystem and
+Tools run **on the client-node host as the client-node user**, with whatever filesystem and
 network access that user has. There is no sandbox around the command template.
 
-- Only add tools you trust; anyone who can create/edit a tool in the shared
-  workspace can run a command on the relay host.
+- Only add tools you trust; a tool runs on its creator's client-node host. Keep the
+  client host isolated if needed.
 - A tool receives the message text as `ALLCHAT_COMMAND`. Validate it against an
   allowlist (see the Redis tool) before using it in shell commands or SQL.
 - Prefer a dedicated `cwd` for a filesystem tool and confine paths to it; the

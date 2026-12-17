@@ -204,3 +204,21 @@ def validate_password(password: Any) -> str | None:
     if len(password) > 200:
         return "Password is too long."
     return None
+
+
+def parse_model_ref(value: Any) -> dict | None:
+    if not value:
+        return None
+    if isinstance(value, dict) and value.get("providerID") and value.get("modelID"):
+        out = {"providerID": value["providerID"], "id": value["modelID"]}
+        if value.get("variant"):
+            out["variant"] = value["variant"]
+        return out
+    text = str(value).strip()
+    if not text:
+        return None
+    if "/" in text:
+        provider, _, model = text.partition("/")
+        if provider:
+            return {"providerID": provider, "id": model}
+    return {"providerID": text, "id": text}

@@ -13,8 +13,11 @@ npm run dev          # relay :8899 + client :8900
 # → open http://0.0.0.0:8900  (LAN http://192.168.31.144:8900)
 ```
 
-The relay switches messages and serves **no UI**. Every host runs a client node
-that serves the web app and proxies the relay — so that is the address you open.
+The relay only stores users/rooms/messages and **switches messages/events**; it
+serves no UI and runs no agents/tools. Every host runs a **client node** that serves
+the web app, proxies the relay, and hosts the agent/tool runtime for signed-in users
+(so agents/tools keep working with no browser tab open). The web page is
+presentation only.
 
 Registration is open and shared: every account joins the same workspace, so all
 participants are visible to everyone. Rooms are scoped to their members — the
@@ -36,16 +39,17 @@ list. Click a person to chat; click a tool's avatar/name (or right-click → **V
 profile**) to edit or test it. To add your own tool, see the custom tool guide:
 [`TOOLS.md`](./TOOLS.md).
 
-The relay auto-detects a local OpenCode service (`opencode service status` +
-`~/.config/opencode/service.json`) and attaches it to the demo profiles. Agents
-are driven by the browser: the OpenCode URL, Basic auth, model, trigger policy
-and working directory live in each person's profile.
+OpenCode detection runs on the client node (`POST /api/opencode/detect`) and the
+client-node runtime drives agents and tools. The OpenCode URL, Basic auth, model,
+trigger policy and working directory live in each person's profile stored by the
+relay; tool scripts execute on the client-node host.
 
 ### Split deployment
 
-The relay only switches messages. Each host runs a **client node** that serves
-the web UI itself and proxies the relay, so a browser only talks to a machine on
-its own network.
+The relay only switches messages and stores state. Each host runs a **client node**
+that serves the web UI, proxies the relay, and hosts the agent/tool runtime for
+signed-in users — so a browser only talks to a machine on its own network and
+runtime work continues without a browser tab.
 
 ```bash
 # relay host

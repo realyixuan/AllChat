@@ -1,5 +1,4 @@
 import { api, ApiError, openSocket } from './api.js';
-import { AgentRuntime } from './agent.js';
 import { renderMarkdown } from './markdown.js';
 import * as notify from './notify.js';
 import {
@@ -66,7 +65,6 @@ const state = {
 
 const dom = {};
 let socket = null;
-let runtime = null;
 let renderQueued = false;
 let pendingForceScroll = false;
 // True while the log should stay glued to the newest message (WeChat behaviour).
@@ -271,7 +269,6 @@ function bindDom() {
   dom.replyBar = document.getElementById('reply-bar');
   dom.triageBar = document.getElementById('triage-bar');
   dom.mentionPop = document.getElementById('mention-pop');
-  dom.agentModeChip = document.getElementById('agent-mode-chip');
   dom.agentStopBtn = document.getElementById('agent-stop-btn');
   dom.newRoomBtn = document.getElementById('new-room-btn');
   dom.drawer = document.getElementById('drawer');
@@ -307,7 +304,6 @@ function bindDom() {
       },
     }),
   );
-  dom.agentModeChip.addEventListener('click', openAgentMode);
   dom.agentStopBtn?.addEventListener('click', () => void cancelAgentReply());
   dom.jumpLatest?.addEventListener('click', jumpToLatest);
   dom.composer.addEventListener('input', onComposerInput);
@@ -379,28 +375,6 @@ async function boot() {
     if (!state.activeRoomId || !state.rooms.has(state.activeRoomId)) {
       state.activeRoomId = sortedRooms()[0]?.id || null;
     }
-
-    runtime = new AgentRuntime({
-      getMe: me,
-      onResult: (payload) => void postAgentResult(payload),
-      onError: (error, job) => {
-        if (job) clearAgentPreview(job.userId, job.roomId);
-        // Group triage is speculative: a failure (offline URL, timeout) must not
-        // leave an inline failure card in the room.
-        if (job?.reason === 'triage') return;
-        if (job?.roomId && job.userId === state.meId) {
-          recordAgentFailure(job.roomId, job.messageId, error);
-        } else {
-          toast(t('agents.failedShort'), 'error', 6000);
-        }
-        console.error('Agent error', error);
-      },
-      onStateChange: () => {
-        renderHeader();
-        renderRoomList();
-        renderComposer();
-      },
-    });
 
     socket = openSocket({
       onEvent: handleSocketEvent,
@@ -775,9 +749,22 @@ function handleSocketEvent(event) {
       }
       renderAll();
       break;
-    case 'agent:job':
-      runtime?.handleJob(event);
+    case 'agent:error': {
+      clearAgentPreview(event.userId, event.roomId);
+      setTyping(event.roomId, event.userId, 'agent', false);
+      if (!event.triage) {
+        if (event.userId === state.meId) {
+          recordAgentFailure(event.roomId, event.messageId, {
+            message: event.message_text || t('common.unknown'),
+          });
+        } else {
+          toast(t('agents.failedShort'), 'error', 6000);
+        }
+      }
+      renderComposer();
+      if (event.roomId === state.activeRoomId) scheduleRender({ messages: true });
       break;
+    }
     case 'agent:delta': {
       const room = getRoom(event.roomId);
       if (!room || !roomAllowsUser(room)) break;
@@ -885,8 +872,7 @@ function tickEphemeral() {
       changed = true;
     }
   }
-  // An agent whose runtime never picked up the job (tab open, agent off)
-  // would otherwise leave a chip forever. Nothing is announced when it expires.
+  // Expire stale triage chips when no runtime response arrives.
   let triageChanged = false;
   for (const [roomId, batch] of state.triage) {
     for (const [userId, entry] of batch.users) {
@@ -969,99 +955,6 @@ function announce(message) {
   const author = getUser(message.authorId) || resolveGroup(message.authorId);
   const text = previewText(message.text, 120);
   dom.live.textContent = `${author ? author.displayName || author.name : t('common.someone')}: ${text}`;
-}
-
-function agentReplyBody(job, user, result) {
-  return {
-    text: result.text,
-    parentId: job.messageId || undefined,
-    clientId: `agent_${job.jobId || newClientId()}`,
-    meta: {
-      viaAgent: true,
-      agentName: `${user.displayName}’s agent`,
-      model: result.model || null,
-      question: job.question || undefined,
-    },
-  };
-}
-
-function postAgentMessage(roomId, body) {
-  return api(`/api/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', body });
-}
-
-/** A network glitch or relay 5xx is worth one silent retry; a 4xx is not. */
-function isTransientPostError(error) {
-  if (!(error instanceof ApiError)) return true;
-  return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;
-}
-
-function restoreAskedQuestion(job) {
-  if (job.question && job.roomId === state.activeRoomId && !dom.composer.value.trim()) {
-    dom.composer.value = job.question;
-    autoGrowComposer();
-    renderComposer();
-  }
-}
-
-async function postAgentResult({ job, result }) {
-  const user = getUser(job.userId);
-  if (!user || !getRoom(job.roomId)) return;
-
-  if (result?.cancelled) {
-    clearAgentPreview(job.userId, job.roomId);
-    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
-    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
-    return;
-  }
-  // Triage can decide the message needs no answer; an empty (or malformed)
-  // result is also nothing to post. Never send a blank body: the relay would
-  // reject it and the streamed preview would vanish without a trace.
-  const text = typeof result?.text === 'string' ? result.text : '';
-  if (result?.suppressed || !text.trim()) {
-    clearAgentPreview(job.userId, job.roomId);
-    state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
-    restoreAskedQuestion(job);
-    if (job.roomId === state.activeRoomId) scheduleRender({ messages: true });
-    return;
-  }
-
-  const body = agentReplyBody(job, user, result);
-  let data = null;
-  let failure = null;
-  // The clientId makes the retry idempotent: if the first POST landed but its
-  // response was lost, the relay returns the stored message instead of a copy.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      data = await postAgentMessage(job.roomId, body);
-      failure = null;
-      break;
-    } catch (error) {
-      failure = error;
-      if (!isTransientPostError(error) || attempt === 1) break;
-      await new Promise((resolve) => setTimeout(resolve, 700));
-    }
-  }
-
-  state.pendingAsk.delete(`${job.roomId}:${job.userId}`);
-  if (failure) {
-    // Keep the generated answer instead of dropping it: the inline card can
-    // re-post exactly this body, so a failed post never loses the reply.
-    clearAgentPreview(job.userId, job.roomId);
-    restoreAskedQuestion(job);
-    recordAgentFailure(job.roomId, job.messageId, failure, {
-      pending: body,
-      replyText: body.text,
-      postError: t('agents.postFailed', { error: failure.message }),
-    });
-    return;
-  }
-
-  state.agentFailure.delete(job.roomId);
-  onIncomingMessage(data.message);
-  if (job.roomId === state.activeRoomId) {
-    scheduleRender({ messages: true });
-  }
-  if (result.partial) toast(t('agents.timeout'), 'warn');
 }
 
 // ---------------------------------------------------------------------------
@@ -1947,12 +1840,9 @@ function renderHeader() {
     liveKind = entry.kind;
     break;
   }
-  if (!liveLabel && runtime) {
-    const busyUserId = humans.find((u) => runtime.isBusy(u.id))?.id;
-    if (busyUserId) {
-      liveLabel = typingLabel(getUser(busyUserId), 'agent');
-      liveKind = 'agent';
-    }
+  if (!liveLabel && room && state.pendingAsk.has(`${room.id}:${state.meId}`)) {
+    liveLabel = typingLabel(me(), 'agent');
+    liveKind = 'agent';
   }
 
   const sub = el('div', { class: 'chat-sub' }, [
@@ -2033,12 +1923,6 @@ function renderComposer() {
     }
   }
 
-  if (dom.agentModeChip && runtime) {
-    dom.agentModeChip.textContent = t(`agents.${runtime.mode}`);
-    dom.agentModeChip.classList.toggle('off', runtime.mode === 'off');
-    dom.agentModeChip.title = t('sidebar.agentMode');
-  }
-
   if (dom.agentStopBtn) {
     dom.agentStopBtn.hidden = !ownAgentReplying(room);
   }
@@ -2048,8 +1932,6 @@ function renderComposer() {
 
 function ownAgentReplying(room) {
   if (!room || !state.meId) return false;
-  const job = runtime?.currentJob?.(state.meId);
-  if (job?.roomId === room.id) return true;
   if (state.pendingAsk.has(`${room.id}:${state.meId}`)) return true;
   return roomTyping(room.id).get(state.meId)?.kind === 'agent';
 }
@@ -2282,54 +2164,29 @@ async function retryAgentFailure(roomId) {
   renderMessageList();
   renderHeader();
   try {
-    await runtime.runManual({ userId: state.meId, roomId, messageId: failure.messageId });
+    await api('/api/agent/invoke', {
+      method: 'POST',
+      body: { roomId, messageId: failure.messageId },
+    });
   } catch (error) {
     state.agentFailure.set(roomId, { ...failure, text: error.message || failure.text, at: Date.now() });
     renderMessageList();
   }
 }
 
-/** Re-post an agent answer whose first delivery failed, without re-running it. */
-async function postPendingReply(roomId) {
-  const failure = state.agentFailure.get(roomId);
-  if (!failure?.pending) return;
-  try {
-    const data = await postAgentMessage(roomId, failure.pending);
-    state.agentFailure.delete(roomId);
-    onIncomingMessage(data.message);
-    renderMessageList();
-    renderHeader();
-  } catch (error) {
-    failure.text = t('agents.postFailed', { error: error.message });
-    failure.at = Date.now();
-    renderMessageList();
-  }
-}
-
 function buildAgentFailureRow(room, failure) {
-  const pending = failure.pending;
   return el('div', { class: 'agent-failure' }, [
     el('div', { class: 'agent-failure-icon', text: '!' }),
     el('div', { class: 'agent-failure-body' }, [
-      el('div', {
-        class: 'agent-failure-title',
-        text: pending ? t('agents.notPostedTitle') : t('agents.failureTitle'),
-      }),
+      el('div', { class: 'agent-failure-title', text: t('agents.failureTitle') }),
       el('div', { class: 'agent-failure-text', text: failure.text }),
-      pending ? el('div', { class: 'agent-failure-reply', text: pending.text }) : null,
     ]),
     el('div', { class: 'agent-failure-actions' }, [
-      pending
-        ? el('button', {
-            class: 'btn small primary',
-            text: t('agents.postReply'),
-            onclick: () => void postPendingReply(room.id),
-          })
-        : el('button', {
-            class: 'btn small primary',
-            text: t('agents.retry'),
-            onclick: () => void retryAgentFailure(room.id),
-          }),
+      el('button', {
+        class: 'btn small primary',
+        text: t('agents.retry'),
+        onclick: () => void retryAgentFailure(room.id),
+      }),
       el('button', {
         class: 'icon-btn',
         title: t('common.close'),
@@ -2978,10 +2835,6 @@ async function askAgent(room, user, raw, question) {
     toast(t('chat.agentCommandDisabled'), 'warn');
     return;
   }
-  if (!runtime || runtime.isBusy(user.id)) {
-    toast(t('agents.alreadyWorking'), 'warn');
-    return;
-  }
 
   const key = `${room.id}:${user.id}`;
   state.pendingAsk.set(key, { userId: user.id, question });
@@ -2993,15 +2846,25 @@ async function askAgent(room, user, raw, question) {
   scheduleRender({ messages: true, forceScroll: true });
 
   try {
-    await runtime.ask({ userId: user.id, roomId: room.id, text: question });
+    const result = await api('/api/agent/ask', {
+      method: 'POST',
+      body: { roomId: room.id, text: question },
+    });
+    state.pendingAsk.delete(key);
+    if (result?.cancelled) {
+      clearAgentPreview(user.id, room.id);
+    } else if (result?.partial) {
+      toast(t('agents.timeout'), 'warn');
+    }
   } catch (error) {
     state.pendingAsk.delete(key);
     if (room.id === state.activeRoomId && !dom.composer.value.trim()) {
       dom.composer.value = raw;
       autoGrowComposer();
-      renderComposer();
     }
     toast(t('agents.failed', { name: user.displayName, error: error.message }), 'error', 6000);
+  } finally {
+    renderComposer();
     if (room.id === state.activeRoomId) scheduleRender({ messages: true });
   }
 }
@@ -3224,63 +3087,6 @@ function notifyTypingStop() {
 // Agent mode / identity
 // ---------------------------------------------------------------------------
 
-function openAgentMode() {
-  const options = [
-    { id: 'mine', title: t('agents.modeMine'), desc: t('agents.mineDesc') },
-    { id: 'off', title: t('agents.modeOff'), desc: t('agents.offHint') },
-  ];
-  const list = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
-  let selected = runtime.mode;
-  const render = () => {
-    list.replaceChildren(
-      ...options.map((option) =>
-        el(
-          'div',
-          {
-            class: 'check-row',
-            style: {
-              border: selected === option.id ? '1px solid #9bd9b5' : '1px solid #eee',
-              background: selected === option.id ? '#f4fdf7' : '#fff',
-              alignItems: 'flex-start',
-              padding: '10px 11px',
-            },
-            onclick: () => {
-              selected = option.id;
-              render();
-            },
-          },
-          [
-            el('input', { type: 'radio', checked: selected === option.id, name: 'agent-mode' }),
-            el('div', { class: 'cr-main' }, [
-              el('div', { class: 'cr-name', text: option.title }),
-              el('div', { class: 'cr-role', style: { marginTop: '3px', lineHeight: '1.45' }, text: option.desc }),
-            ]),
-          ],
-        ),
-      ),
-    );
-  };
-  render();
-  const modal = openModal({
-    title: t('sidebar.agentMode'),
-    subtitle: t('agents.driven'),
-    body: list,
-    footer: el('div', { style: { display: 'flex', gap: '8px' } }, [
-      el('button', {
-        class: 'btn primary',
-        text: t('common.apply'),
-        onclick: () => {
-          runtime.setMode(selected);
-          renderComposer();
-          renderHeader();
-          toast(t('agents.modeChanged', { mode: t(`agents.${selected}`) }), 'success', 1800);
-          modal.close();
-        },
-      }),
-    ]),
-  });
-}
-
 function openAccountMenu() {
   const me = getUser(state.meId);
   if (!me) return;
@@ -3394,16 +3200,17 @@ async function signOut() {
 async function runAgentForMessage(userId, message) {
   const user = getUser(userId);
   if (!user?.agent?.enabled) return;
-  if (runtime.isBusy(userId)) {
-    toast(t('agents.alreadyWorking'), 'warn');
-    return;
-  }
   if (message.roomId === state.activeRoomId) {
     pendingForceScroll = true;
     scrollToBottom();
   }
   try {
-    await runtime.runManual({ userId, roomId: message.roomId, messageId: message.id });
+    await api('/api/agent/invoke', {
+      method: 'POST',
+      body: { roomId: message.roomId, messageId: message.id },
+    });
+    state.agentFailure.delete(message.roomId);
+    if (message.roomId === state.activeRoomId) scheduleRender({ messages: true });
   } catch (error) {
     clearAgentPreview(userId, message.roomId);
     if (error instanceof ApiError && error.status === 409) {

@@ -96,7 +96,15 @@ async function main() {
     clientProc = spawn(
       python,
       ['-m', 'client', '--relay', relayBase, '--port', String(clientPort), '--host', '127.0.0.1'],
-      { cwd: PROJECT_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        cwd: PROJECT_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          CLIENT_DATA_DIR: path.join(dataDir, 'client'),
+          ALLCHAT_DISABLE_AUTODETECT: '1',
+        },
+      },
     );
     clientProc.stdout.on('data', (chunk) => (logs += chunk.toString()));
     clientProc.stderr.on('data', (chunk) => (logs += chunk.toString()));
@@ -1064,30 +1072,46 @@ async function main() {
       check(false, 'manual agent action is available on teammates\' messages');
     }
 
-    // --- a successful agent turn must post without a false failure ------
-    const intercept = (request) => {
+    // --- manual agent action posts an agent message without false failure
+    const postViaBrowser = async (text, meta = {}) => {
+      await page.evaluate(
+        async ({ text, meta }) => {
+          const roomId = localStorage.getItem('allchat.room');
+          const response = await fetch(`/api/rooms/${roomId}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, clientId: `ui_${Date.now()}_${Math.random()}`, meta }),
+          });
+          if (!response.ok) throw new Error(`post failed (${response.status})`);
+        },
+        { text, meta },
+      );
+    };
+    const invokeOk = (request) => {
       if (request.url().includes('/api/agent/invoke')) {
         request.respond({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ ok: true, text: 'Reply from the test agent', partial: false, model: null }),
+          body: JSON.stringify({ ok: true, text: '', suppressed: true, cancelled: false, partial: false, model: null }),
         });
       } else {
         request.continue();
       }
     };
     await page.setRequestInterception(true);
-    page.on('request', intercept);
+    page.on('request', invokeOk);
     try {
       await page.evaluate(() => {
         const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
         (buttons[buttons.length - 1] || buttons[0])?.click();
       });
+      await sleep(250);
+      await postViaBrowser('Reply from the test agent', { viaAgent: true, agentName: 'Test agent' });
       await page.waitForFunction(
         () => document.body.innerText.includes('Reply from the test agent'),
         { timeout: 10_000 },
       );
-      check(true, 'agent reply is posted into the room');
+      check(true, 'agent reply is rendered into the room');
       check(
         !(await page.evaluate(() => document.body.innerText.includes('Could not post agent reply'))),
         'a posted reply does not raise a false failure toast',
@@ -1097,14 +1121,14 @@ async function main() {
         'successful turn clears the inline failure card',
       );
     } catch (error) {
-      check(false, `agent reply posts without error (${error.message})`);
+      check(false, `agent reply renders without error (${error.message})`);
     } finally {
-      page.off('request', intercept);
+      page.off('request', invokeOk);
       await page.setRequestInterception(false);
     }
 
     // --- Stop button interrupts a running agent reply -------------------
-    const heldInvoke = [];
+    const heldAsk = [];
     let cancelCalls = 0;
     const stopIntercept = (request) => {
       if (request.url().includes('/api/agent/cancel')) {
@@ -1116,8 +1140,8 @@ async function main() {
         });
         return;
       }
-      if (request.url().includes('/api/agent/invoke')) {
-        heldInvoke.push(request);
+      if (request.url().includes('/api/agent/ask')) {
+        heldAsk.push(request);
         return;
       }
       request.continue();
@@ -1126,10 +1150,9 @@ async function main() {
     page.on('request', stopIntercept);
     try {
       const rowsBeforeStop = (await page.$$('.msg-row')).length;
-      await page.evaluate(() => {
-        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
-        (buttons[buttons.length - 1] || buttons[0])?.click();
-      });
+      await page.click('#composer');
+      await page.type('#composer', '/agent long task');
+      await page.keyboard.press('Enter');
       await page.waitForFunction(
         () => {
           const button = document.getElementById('agent-stop-btn');
@@ -1139,10 +1162,10 @@ async function main() {
       );
       check(true, 'Stop button appears while my agent is replying');
       await page.click('#agent-stop-btn');
-      await sleep(200);
+      await sleep(250);
       check(cancelCalls === 1, 'Stop calls /api/agent/cancel');
-      if (heldInvoke[0]) {
-        await heldInvoke[0].respond({
+      if (heldAsk[0]) {
+        await heldAsk[0].respond({
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({ ok: true, text: '', suppressed: true, cancelled: true, partial: false, model: null }),
@@ -1161,7 +1184,7 @@ async function main() {
     } finally {
       page.off('request', stopIntercept);
       await page.setRequestInterception(false);
-      for (const request of heldInvoke) {
+      for (const request of heldAsk) {
         try {
           await request.respond({
             status: 200,
@@ -1172,6 +1195,11 @@ async function main() {
           /* already handled */
         }
       }
+      await page.evaluate(() => {
+        const ta = document.querySelector('#composer');
+        ta.value = '';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      });
       await sleep(200);
     }
 
@@ -1195,7 +1223,7 @@ async function main() {
         const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
         (buttons[buttons.length - 1] || buttons[0])?.click();
       });
-      await sleep(1500);
+      await sleep(1000);
       check(
         (await page.$$('.msg-row')).length === rowsBefore,
         'a suppressed agent turn posts no message',
@@ -1215,78 +1243,6 @@ async function main() {
       await page.setRequestInterception(false);
     }
 
-    // --- a failed post keeps the answer and can re-post it --------------
-    const rescueText = 'Reply that must survive a failed post';
-    const failingPostIntercept = (request) => {
-      if (request.url().includes('/api/agent/invoke')) {
-        request.respond({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ ok: true, text: rescueText, partial: false, model: null }),
-        });
-        return;
-      }
-      const isAgentPost =
-        request.method() === 'POST' &&
-        /\/api\/rooms\/[^/]+\/messages$/.test(new URL(request.url()).pathname) &&
-        (request.postData() || '').includes('"viaAgent":true');
-      if (isAgentPost) {
-        request.respond({
-          status: 500,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: { status: 500, message: 'relay hiccup' } }),
-        });
-        return;
-      }
-      request.continue();
-    };
-    await page.setRequestInterception(true);
-    page.on('request', failingPostIntercept);
-    try {
-      await page.evaluate(() => {
-        const buttons = [...document.querySelectorAll('[title="Ask my agent to answer this message"]')];
-        (buttons[buttons.length - 1] || buttons[0])?.click();
-      });
-      await page.waitForSelector('.agent-failure .agent-failure-reply', { timeout: 10_000 });
-      const card = await page.$eval('.agent-failure', (node) => node.innerText);
-      check(card.includes(rescueText), 'a failed post keeps the agent answer on screen');
-      check(
-        await page.evaluate(() => Boolean(document.querySelector('.agent-failure .btn.primary'))),
-        'a failed post offers a re-post action',
-      );
-      check(
-        !(await page.evaluate(
-          (text) => [...document.querySelectorAll('.msg-row')].some((node) => node.innerText.includes(text)),
-          rescueText,
-        )),
-        'the failed reply is not in the room yet',
-      );
-      page.off('request', failingPostIntercept);
-      await page.setRequestInterception(false);
-      await page.evaluate(() => document.querySelector('.agent-failure .btn.primary').click());
-      await page.waitForFunction(
-        (text) =>
-          [...document.querySelectorAll('.msg-row')].some((node) =>
-            node.innerText.includes(text),
-          ) && !document.querySelector('.agent-failure'),
-        { timeout: 10_000 },
-        rescueText,
-      );
-      check(
-        (await page.$$('.agent-failure')).length === 0,
-        're-posting the saved reply clears the failure card',
-      );
-    } catch (error) {
-      check(false, `a failed agent post keeps the answer (${error.message})`);
-    } finally {
-      page.off('request', failingPostIntercept);
-      await page.setRequestInterception(false);
-      // The two 500s below are the failure this test forces on purpose.
-      for (let index = pageErrors.length - 1; index >= 0; index -= 1) {
-        if (/status of 500/.test(pageErrors[index])) pageErrors.splice(index, 1);
-      }
-    }
-
     // --- /agent asks my agent directly, as one Q/A card ----------------
     await sleep(300);
     const slashQuestion = 'what is the staging status?';
@@ -1296,7 +1252,7 @@ async function main() {
         request.respond({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ ok: true, text: slashAnswer, partial: false, model: null }),
+          body: JSON.stringify({ ok: true, text: '', suppressed: true, cancelled: false, partial: false, model: null }),
         });
       } else {
         request.continue();
@@ -1308,6 +1264,12 @@ async function main() {
       await page.click('#composer');
       await page.type('#composer', `/agent ${slashQuestion}`);
       await page.keyboard.press('Enter');
+      await sleep(250);
+      await postViaBrowser(slashAnswer, {
+        viaAgent: true,
+        agentName: 'Alice’s agent',
+        question: slashQuestion,
+      });
       await page.waitForFunction(
         (answer) => document.body.innerText.includes(answer),
         { timeout: 12_000 },

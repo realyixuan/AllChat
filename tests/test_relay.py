@@ -22,6 +22,7 @@ from tests.helpers import (
     Api,
     free_port,
     http_json,
+    start_client,
     start_relay,
     wait_for,
     wait_health,
@@ -34,9 +35,20 @@ class RelayTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.data_dir = pathlib.Path(cls.tmp.name)
         cls.port = free_port()
-        cls.base = f"http://127.0.0.1:{cls.port}"
-        cls.relay = start_relay(port=cls.port, data_dir=cls.data_dir)
-        wait_health(cls.base)
+        cls.client_port = free_port()
+        cls.relay_base = f"http://127.0.0.1:{cls.port}"
+        cls.base = f"http://127.0.0.1:{cls.client_port}"
+        cls.relay = start_relay(port=cls.port, data_dir=cls.data_dir / "relay")
+        wait_health(cls.relay_base)
+        cls.client = start_client(
+            port=cls.client_port,
+            relay=cls.relay_base,
+            data_dir=cls.data_dir / "client",
+        )
+        wait_for(
+            lambda: http_json(f"{cls.base}/__client")[1].get("ok"),
+            label="client node",
+        )
 
         cls.api = Api(cls.base)
         cls.api.register(team="alpha", handle="alphaalice", displayName="Alice A", role="Engineer")
@@ -47,6 +59,7 @@ class RelayTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.api.close()
         cls.other.close()
+        cls.client.stop()
         cls.relay.stop()
         cls.tmp.cleanup()
 
@@ -518,19 +531,14 @@ class RelayTest(unittest.TestCase):
         finally:
             third.close()
 
-    def test_group_triage_notifies_only_online_agents(self):
-        online = Api(self.base)
-        offline = Api(self.base)
+    def test_group_triage_events_are_broadcast_to_the_room(self):
+        agent_api = Api(self.base)
         try:
-            online.register(
+            agent_api.register(
                 handle=f"onlineagent{time.time_ns() % 100000}",
                 agent={"enabled": True, "url": "http://127.0.0.1:9"},
             )
-            offline.register(
-                handle=f"offlineagent{time.time_ns() % 100000}",
-                agent={"enabled": True, "url": "http://127.0.0.1:9"},
-            )
-            ids = [self.api.user["id"], online.user["id"], offline.user["id"]]
+            ids = [self.api.user["id"], agent_api.user["id"]]
             status, body, _ = self.api.post(
                 "/api/rooms",
                 json={"type": "group", "name": f"triage-{time.time_ns()}", "memberIds": ids},
@@ -538,7 +546,7 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(status, 201)
             room_id = body["room"]["id"]
             probe = f"triage-probe-{time.time_ns()}"
-            token = online.session_token()
+            token = self.api.session_token()
 
             async def scenario():
                 events = []
@@ -549,7 +557,7 @@ class RelayTest(unittest.TestCase):
                     await ws.send(json.dumps({"type": "hello"}))
                     await asyncio.wait_for(ws.recv(), 5)
                     self.api.post(f"/api/rooms/{room_id}/messages", json={"text": probe})
-                    deadline = time.monotonic() + 6
+                    deadline = time.monotonic() + 8
                     while time.monotonic() < deadline:
                         try:
                             event = json.loads(await asyncio.wait_for(ws.recv(), 1))
@@ -558,20 +566,18 @@ class RelayTest(unittest.TestCase):
                         events.append(event)
                         if event.get("type") == "triage:done":
                             break
-                        if event.get("type") == "agent:job":
-                            return events, event
-                    return events, None
+                    return events
 
-            events, job = asyncio.run(scenario())
-            self.assertIsNotNone(job, events)
-            self.assertEqual(job["reason"], "triage")
+            events = asyncio.run(scenario())
             starts = [event for event in events if event.get("type") == "triage:start"]
             self.assertEqual(len(starts), 1)
-            self.assertEqual(starts[0]["userIds"], [online.user["id"]])
-            self.assertNotIn(offline.user["id"], starts[0]["userIds"])
+            self.assertIn(agent_api.user["id"], starts[0]["userIds"])
+            done = [event for event in events if event.get("type") == "triage:done"]
+            self.assertTrue(done)
+            self.assertEqual(done[0]["userId"], agent_api.user["id"])
+            self.assertFalse(done[0]["replied"])
         finally:
-            online.close()
-            offline.close()
+            agent_api.close()
 
     def test_triage_done_is_broadcast_even_when_the_agent_fails(self):
         agent_api = Api(self.base)
@@ -588,7 +594,7 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(status, 201)
             room_id = body["room"]["id"]
             probe = f"triage-{time.time_ns()}"
-            token = agent_api.session_token()
+            token = self.api.session_token()
 
             async def scenario():
                 async with websockets.connect(
@@ -598,22 +604,6 @@ class RelayTest(unittest.TestCase):
                     await ws.send(json.dumps({"type": "hello"}))
                     await asyncio.wait_for(ws.recv(), 5)
                     self.api.post(f"/api/rooms/{room_id}/messages", json={"text": probe})
-                    job = None
-                    while job is None:
-                        event = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                        if event.get("type") == "agent:job":
-                            job = event
-                    # The OpenCode URL points at a closed port, so the turn
-                    # fails; the waiting zone must still be cleared.
-                    agent_api.post(
-                        "/api/agent/invoke",
-                        json={
-                            "jobId": job["jobId"],
-                            "userId": job["userId"],
-                            "roomId": job["roomId"],
-                            "messageId": job["messageId"],
-                        },
-                    )
                     while True:
                         event = json.loads(await asyncio.wait_for(ws.recv(), 10))
                         if event.get("type") == "triage:done":
@@ -1007,8 +997,8 @@ class RelayTest(unittest.TestCase):
                         and event["message"].get("kind") == "tool"
                         and event["message"].get("parentId") == human_id
                     )
-                    self.assertFalse(any(e.get("type") == "agent:job" for e in events))
-                    await assert_no_event(lambda event: event.get("type") == "agent:job")
+                    self.assertFalse(any(e.get("type") == "agent:error" or (e.get("type") == "agent:typing" and e.get("kind") == "agent") for e in events))
+                    await assert_no_event(lambda event: event.get("type") == "agent:error" or (event.get("type") == "agent:typing" and event.get("kind") == "agent"))
 
                     # 2. Agent calls tool with @handle -> tool reply wakes agent.
                     status, agent_sent, _ = owner.post(
@@ -1021,8 +1011,7 @@ class RelayTest(unittest.TestCase):
                     self.assertEqual(status, 201)
                     agent_id = agent_sent["message"]["id"]
                     events = await wait_until(
-                        lambda event, _: event.get("type") == "agent:job"
-                        and event.get("reason") == "tool-result"
+                        lambda event, _: event.get("type") == "agent:error"
                         and event.get("userId") == owner_id
                     )
                     tool_reply = next(
@@ -1033,18 +1022,19 @@ class RelayTest(unittest.TestCase):
                         and event["message"].get("parentId") == agent_id
                     )
                     self.assertEqual(tool_reply["text"], "echo:second")
-                    job = next(event for event in events if event.get("type") == "agent:job")
-                    self.assertEqual(job["roomId"], room_id)
-                    self.assertEqual(job["messageId"], tool_reply["id"])
+                    error = next(event for event in events if event.get("type") == "agent:error")
+                    self.assertEqual(error["roomId"], room_id)
+                    self.assertEqual(error["messageId"], tool_reply["id"])
 
-                    # 3. Agent completes with no '@' -> no tool run and no agent job.
+                    # 3. Agent completes with no '@' -> no tool run and no agent turn.
                     status, _, _ = owner.post(
                         f"/api/rooms/{room_id}/messages",
                         json={"text": "Final answer — done.", "meta": {"viaAgent": True}},
                     )
                     self.assertEqual(status, 201)
                     await assert_no_event(
-                        lambda event: event.get("type") == "agent:job"
+                        lambda event: event.get("type") == "agent:error"
+                        or (event.get("type") == "agent:typing" and event.get("kind") == "agent")
                         or (
                             event.get("type") == "message"
                             and event["message"].get("kind") == "tool"
@@ -1141,8 +1131,8 @@ class RelayTest(unittest.TestCase):
                         and event["message"].get("kind") == "tool"
                         and event["message"].get("parentId") == human_id
                     )
-                    self.assertFalse(any(e.get("type") == "agent:job" for e in events))
-                    await assert_no_event(lambda event: event.get("type") == "agent:job")
+                    self.assertFalse(any(e.get("type") == "agent:error" or (e.get("type") == "agent:typing" and e.get("kind") == "agent") for e in events))
+                    await assert_no_event(lambda event: event.get("type") == "agent:error" or (event.get("type") == "agent:typing" and event.get("kind") == "agent"))
 
                     # Agent @mention runs the tool; the reply wakes the owner agent.
                     status, agent_sent, _ = owner.post(
@@ -1154,8 +1144,7 @@ class RelayTest(unittest.TestCase):
                     )
                     self.assertEqual(status, 201)
                     events = await wait_until(
-                        lambda event, _: event.get("type") == "agent:job"
-                        and event.get("reason") == "tool-result"
+                        lambda event, _: event.get("type") == "agent:error"
                         and event.get("userId") == owner_id
                     )
                     tool_reply = next(
@@ -1166,9 +1155,9 @@ class RelayTest(unittest.TestCase):
                         and event["message"].get("parentId") == agent_sent["message"]["id"]
                     )
                     self.assertEqual(tool_reply["text"], "group:agent")
-                    job = next(event for event in events if event.get("type") == "agent:job")
-                    self.assertEqual(job["roomId"], room_id)
-                    self.assertEqual(job["messageId"], tool_reply["id"])
+                    error = next(event for event in events if event.get("type") == "agent:error")
+                    self.assertEqual(error["roomId"], room_id)
+                    self.assertEqual(error["messageId"], tool_reply["id"])
 
             asyncio.run(scenario())
         finally:
@@ -1377,7 +1366,7 @@ class RelayTest(unittest.TestCase):
                     }
                     self.assertEqual(human_replies, {"t1:alpha", "t2:beta"})
                     extra = await collect_for()
-                    self.assertFalse(any(e.get("type") == "agent:job" for e in extra))
+                    self.assertFalse(any(e.get("type") == "agent:error" for e in extra))
 
                     # 2. Agent multi-tool message: both tools get their own line and
                     #    the two replies produce exactly ONE coalesced tool-result job.
@@ -1391,8 +1380,7 @@ class RelayTest(unittest.TestCase):
                     self.assertEqual(status, 201)
                     agent_id = agent_sent["message"]["id"]
                     events = await wait_until(
-                        lambda event, evs: event.get("type") == "agent:job"
-                        and event.get("reason") == "tool-result"
+                        lambda event, evs: event.get("type") == "agent:error"
                         and event.get("userId") == owner_id
                     )
                     agent_replies = [
@@ -1403,14 +1391,14 @@ class RelayTest(unittest.TestCase):
                         and e["message"].get("parentId") == agent_id
                     ]
                     self.assertEqual({m["text"] for m in agent_replies}, {"t1:gamma", "t2:delta"})
-                    jobs = [e for e in events if e.get("type") == "agent:job"]
-                    self.assertEqual(len(jobs), 1)
-                    self.assertEqual(jobs[0]["roomId"], room_id)
-                    self.assertIn(jobs[0]["messageId"], {m["id"] for m in agent_replies})
+                    errors = [e for e in events if e.get("type") == "agent:error"]
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(errors[0]["roomId"], room_id)
+                    self.assertIn(errors[0]["messageId"], {m["id"] for m in agent_replies})
                     # Let both tool jobs finish and ensure no second callback arrives.
                     late_events = await collect_for(0.8)
                     self.assertFalse(
-                        any(e.get("type") == "agent:job" for e in late_events),
+                        any(e.get("type") == "agent:error" for e in late_events),
                         late_events,
                     )
 
@@ -2094,19 +2082,24 @@ class RelayTokenTest(unittest.TestCase):
 
 
 class AgentJobScopeTest(unittest.TestCase):
-    """An agent job belongs to one person and is delivered only to them."""
+    """Agent runtime is client-node owned; browser gets presentation events only."""
 
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.data_dir = pathlib.Path(cls.tmp.name)
         cls.port = free_port()
-        cls.base = f"http://127.0.0.1:{cls.port}"
-        cls.relay = start_relay(port=cls.port, data_dir=pathlib.Path(cls.tmp.name))
-        wait_health(cls.base)
-
+        cls.client_port = free_port()
+        cls.relay_base = f"http://127.0.0.1:{cls.port}"
+        cls.base = f"http://127.0.0.1:{cls.client_port}"
+        cls.relay = start_relay(port=cls.port, data_dir=cls.data_dir / "relay")
+        wait_health(cls.relay_base)
+        cls.client = start_client(
+            port=cls.client_port, relay=cls.relay_base, data_dir=cls.data_dir / "client"
+        )
+        wait_for(lambda: http_json(f"{cls.base}/__client")[1].get("ok"), label="client node")
         cls.alice = Api(cls.base)
         cls.alice.register(team="jobs", handle="jobnalice")
-        # carol has an enabled agent, so mentioning her produces a job.
         cls.carol = Api(cls.base)
         cls.carol.register(
             team="jobs",
@@ -2118,64 +2111,52 @@ class AgentJobScopeTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.alice.close()
         cls.carol.close()
+        cls.client.stop()
         cls.relay.stop()
         cls.tmp.cleanup()
 
-    def test_job_is_delivered_only_to_its_owner(self):
+    def test_runtime_handles_mentions_without_browser_job_protocol(self):
         alice_token = self.alice.session_token()
-        carol_token = self.carol.session_token()
 
         async def scenario():
             async with websockets.connect(
                 f"ws://127.0.0.1:{self.port}/ws",
                 additional_headers={"Cookie": f"allchat_session={alice_token}"},
-            ) as alice_ws, websockets.connect(
-                f"ws://127.0.0.1:{self.port}/ws",
-                additional_headers={"Cookie": f"allchat_session={carol_token}"},
-            ) as carol_ws:
-                await alice_ws.send(json.dumps({"type": "hello"}))
-                await carol_ws.send(json.dumps({"type": "hello"}))
-                await asyncio.wait_for(alice_ws.recv(), 5)
-                await asyncio.wait_for(carol_ws.recv(), 5)
-
+            ) as ws:
+                await ws.send(json.dumps({"type": "hello"}))
+                await asyncio.wait_for(ws.recv(), 5)
                 _, rooms, _ = self.alice.get("/api/rooms")
                 room_id = rooms["rooms"][0]["id"]
                 self.alice.post(f"/api/rooms/{room_id}/messages", json={"text": "@jobncarol help"})
 
-                # Carol's socket must receive the job.
-                job = None
-                for _ in range(10):
-                    event = json.loads(await asyncio.wait_for(carol_ws.recv(), 5))
-                    if event.get("type") == "agent:job":
-                        job = event
-                        break
-                self.assertIsNotNone(job)
-                self.assertEqual(job["userId"], self.carol.user["id"])
-
-                # Alice's socket must not see it. Read whatever arrives until the
-                # message echoes back, and assert no job passed through.
+                saw_error = False
+                saw_message = False
                 while True:
-                    event = json.loads(await asyncio.wait_for(alice_ws.recv(), 5))
+                    event = json.loads(await asyncio.wait_for(ws.recv(), 8))
                     self.assertNotEqual(event.get("type"), "agent:job")
+                    if (
+                        event.get("type") == "agent:error"
+                        and event.get("userId") == self.carol.user["id"]
+                    ):
+                        saw_error = True
                     if event.get("type") == "message" and "@jobncarol" in event["message"]["text"]:
+                        saw_message = True
+                    if saw_error and saw_message:
                         return True
 
         self.assertTrue(asyncio.run(scenario()))
 
-    def test_only_the_owner_can_claim_a_job(self):
+    def test_agent_invoke_uses_the_session_actor(self):
         _, rooms, _ = self.alice.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]
-        # Enqueue a job by mentioning carol, then try to claim it as alice.
-        self.alice.post(f"/api/rooms/{room_id}/messages", json={"text": "@jobncarol ping"})
-
-        # Alice cannot even run her own agent without one configured, and the
-        # server never accepts a userId from the body: it uses her session.
+        _, listing, _ = self.alice.get(f"/api/rooms/{room_id}/messages?limit=20")
+        message_id = listing["messages"][0]["id"]
         status, body, _ = self.alice.post(
             "/api/agent/invoke",
-            json={"userId": self.carol.user["id"], "roomId": room_id, "messageId": "m_x"},
+            json={"userId": self.carol.user["id"], "roomId": room_id, "messageId": message_id},
         )
-        self.assertIn(status, (400, 404))
-        self.assertNotEqual(body.get("error", {}).get("tag"), "claimed")
+        self.assertEqual(status, 400, body)
+        self.assertIn("no enabled agent", body["error"]["message"])
 
     def test_ask_validates_the_question_and_the_agent(self):
         _, rooms, _ = self.alice.get("/api/rooms")

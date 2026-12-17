@@ -6,7 +6,7 @@ import asyncio
 import unittest
 
 from shared.config import MAX_TOOL_OUTPUT
-from server.tools import format_tool_output, run_tool_script
+from client.tools import format_tool_output, run_tool_script
 from shared.util import shell_quote, truncate
 
 

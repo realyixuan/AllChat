@@ -16,7 +16,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from shared.util import is_safe_agent_url, truncate
+from shared.util import is_safe_agent_url, parse_model_ref, truncate
 
 
 class OpencodeError(Exception):
@@ -44,24 +44,6 @@ def normalize_url(raw: Any) -> str:
         netloc = f"{host}:{parts.port}"
     rebuilt = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
     return rebuilt.rstrip("/")
-
-
-def parse_model_ref(value: Any) -> dict | None:
-    if not value:
-        return None
-    if isinstance(value, dict) and value.get("providerID") and value.get("modelID"):
-        out = {"providerID": value["providerID"], "id": value["modelID"]}
-        if value.get("variant"):
-            out["variant"] = value["variant"]
-        return out
-    text = str(value).strip()
-    if not text:
-        return None
-    if "/" in text:
-        provider, _, model = text.partition("/")
-        if provider:
-            return {"providerID": provider, "id": model}
-    return {"providerID": text, "id": text}
 
 
 async def detect_local_opencode() -> dict:

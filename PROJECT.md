@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.77 · **Status:** Implemented (v0.14.19, Python) · **Last updated:** 2026-12-17
+> **Version:** 1.78 · **Status:** Implemented (v0.15.0, Python) · **Last updated:** 2026-12-17
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -16,16 +16,18 @@ conversation can include AI agents that act on behalf of their owners and
 scriptable tool bots (Redis, host operations, CI, …) that execute commands and
 answer in the room.
 
-The chat server is a message relay: it stores rooms, messages, participants and
-routing state, and distributes events over WebSocket. It does **not** implement an
-agent. Agents are external services — currently **OpenCode** — and the browser-side
-agent runtime invokes them through the OpenCode HTTP API (with a thin credential-
-injecting proxy to avoid CORS and key exposure in every request).
+The three roles follow a strict separation:
 
-Deployments are split: the relay only switches messages, and each host runs a
-**client node** that connects to the relay and serves the web UI on that host, so a
-browser only ever talks to a machine on its own network. The relay deliberately
-serves no web UI at all — it is infrastructure, not an end-user surface.
+1. **Relay server** (`server/`) — stores users, rooms, messages and sessions, enforces
+   auth/room membership, and **switches messages/events between client nodes** (including
+   group forwarding). It runs no agents, no tools, no triggers and no OpenCode calls.
+2. **Client node** (`client/`) — per-host runtime: serves the web UI, proxies the relay,
+   and hosts the persistent agent/tool runtime for signed-in users (trigger planning,
+   OpenCode turns, local tool subprocesses, streaming/cancel, runtime events, retries).
+   It keeps only local runtime state (captured sessions + OpenCode session map); canonical
+   chat state lives in the relay.
+3. **Web UI** (`web/`) — presentation only: renders rooms/messages/profiles/streams and
+   sends user actions to its same-origin client node. No agent job handling or runtime.
 
 Registration is open: every account lands in **one shared workspace**, so all
 participants are visible to everyone on the relay. Rooms are scoped to their
@@ -35,25 +37,19 @@ is required for every API call and WebSocket; identity always comes from the
 session cookie, never from the request body.
 
 ```text
-┌────────────┐   http://this-host:8900  ┌──────────────────┐
-│  Browser   │ ◄─────────────────────── │  Client node      │
-│  (chat UI) │   static UI + /api + /ws │  client/          │
-│            │ ───────────────────────► │  FastAPI + proxy  │
-└─────┬──────┘                          └────────┬─────────┘
-      │ agent runtime (browser JS)               │ HTTP + WS proxy
-      │ POST /api/agent/invoke                   ▼
-      │                                 ┌──────────────────┐
-      │                                 │  Relay           │
-      │                                 │  server/         │
-      │                                 │  routing + store │
-      │                                 └────────┬─────────┘
-      ▼                                          │ tool exec
-┌──────────────┐                                 ▼
-│  OpenCode    │                          ┌──────────────┐
-│  HTTP API    │                          │ redis-tool   │
-│  (per user)  │                          │ ops-tool     │
-└──────────────┘                          │ ci-tool      │
-                                          └──────────────┘
+┌────────────┐  http://this-host:8900  ┌──────────────────────────────┐
+│  Browser   │ ◄────────────────────── │  Client node (client/)       │
+│ presentation│  static UI + /api + /ws │  FastAPI: proxy + runtime     │
+│   only     │ ──────────────────────► │  agent/tool execution + OpenCode│
+└────────────┘                         └──────────────┬───────────────┘
+                                                      │ HTTP + WS (role=runtime)
+                                                      ▼
+                                       ┌──────────────────────────────┐
+                                       │  Relay server (server/)       │
+                                       │  users · rooms · messages     │
+                                       │  message/event switching      │
+                                       │  auth · room membership       │
+                                       └──────────────────────────────┘
 ```
 
 There is no single-process mode: the relay never serves the UI. For a local demo run
@@ -216,14 +212,14 @@ AllChat closes that gap by making agents and tools first-class room participants
 - Profile fields: enabled, endpoint URL, Basic-auth username/password, model
   (`providerID/modelID`), OpenCode agent id, working directory, trigger policy,
   auto-reply on/off.
-- The browser "Agent runtime" watches WebSocket jobs and calls the relay's
-  `/api/agent/invoke`. The relay proxies OpenCode with stored credentials so the
-  password is not needed in every browser request. While an answer is generated the
-  relay subscribes to OpenCode's `/api/event` stream (`session.text.delta`) and
-  forwards coalesced token chunks over WebSocket; a 250 ms session poll remains only
-  to detect completion, errors and idle.
-- One OpenCode session is mapped per **(user, room)** and reused, so the agent
-  keeps conversational memory.
+- The **client-node runtime** owns agent execution. It connects to the relay as a
+  runtime WebSocket for its user, evaluates trigger planning locally
+  (`client/runtime_router.py`), calls OpenCode directly (`client/opencode.py`) using
+  the profile config it fetches through the internal runtime endpoint, streams
+  coalesced `agent:delta` events through the relay, and posts the agent message back
+  to the relay. The browser is only a presentation surface.
+- One OpenCode session is mapped per **(user, room)** in the client node and reused,
+  so the agent keeps conversational memory even when no browser tab is open.
 - Agent output is posted with `kind: "agent"` but `authorId` = its owner, rendered
   with a "via agent" badge. An empty turn (or triage `NO_REPLY`) is never posted:
   the relay returns `suppressed: true` and the client stays quiet. A failed reply
@@ -349,7 +345,7 @@ Safety rules:
   combined result; it also tells the agent that only the first call line per tool
   in a message runs, so a second command for the same tool needs a later message.
   Single-tool rooms keep the one-instruction-per-message rule.
-- Tool execution is server-side (the script runs on the host).
+- Tool execution is client-node side (the script runs on the client-node host).
 - Config: command template, working directory, timeout (default 20 s).
 - Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
   a starter template) or `command` (run an existing script or custom template).
@@ -405,11 +401,19 @@ intended.
 
 ### FR-7 Agent ↔ tool loop
 
-1. Alice types `@alice check the deploy version` (or someone mentions Alice).
-2. Alice's agent runs, inspects room context, replies with `@redis GET deploy:version`.
-3. The relay executes the Redis tool and posts its output.
-4. Because the tool replied to Alice's agent, Alice's agent gets a follow-up job with
-   the tool result and posts the final answer in Markdown.
+1. Alice types a message mentioning Alice's agent (or a DM/triage wakes it).
+2. Alice's **client-node runtime** sees the room message over its relay WebSocket,
+   plans the dispatch locally, runs OpenCode with the transcript + prompt, and posts
+   the agent message back to the relay (`@redis GET deploy:version`).
+3. The relay switches/stores that message; Alice's runtime sees it, plans the tool
+   job and executes the Redis tool locally on the client host.
+4. The runtime posts the tool reply (`kind: "tool"`) through the relay; the relay
+   switches it to the room. Because it replies to Alice's agent message, Alice's
+   runtime plans one coalesced `tool-result` turn with the tool output and posts the
+   final answer in Markdown.
+5. Fan-in for multi-tool messages is handled in the client runtime: it waits for all
+   pending sibling tool replies before sending the single combined tool-result prompt,
+   while the relay only switches/stores the individual tool messages.
 
 ### FR-8 UI
 
@@ -438,11 +442,10 @@ intended.
   section above the answer. There is no send button, fixed `@` button or recipient hint.
 - Typing indicator while an agent works; live partial preview of the agent's reply.
 - While **your own** agent is replying in the current room, a **Stop** button
-  appears in the composer tip (`POST /api/agent/cancel {roomId}`). Cancelling
-  aborts the in-flight wait (and best-effort interrupts the OpenCode session),
-  clears the streaming preview/typing state, suppresses the final agent post,
-  and broadcasts `agent:cancelled` so other tabs clear too. The next agent turn
-  can start normally after cancellation.
+  appears in the composer tip; it calls the client node (`POST /api/agent/cancel
+  {roomId}`), which cancels the runtime invocation, best-effort aborts the OpenCode
+  session, suppresses the final agent post, clears preview/typing state, and routes
+  `agent:cancelled` through the relay so all tabs clear. The next turn works normally.
 - Sidebar: a narrow left **rail** carries your avatar (profile), Conversations
   (with the total unread badge), Contacts, and New conversation; Settings sits at the
   bottom. **Clicking a person, tool, or group in Contacts opens their full profile
@@ -512,84 +515,60 @@ intended.
 
 | Component | Responsibility | Tech |
 |-----------|----------------|------|
-| **Web client** (`web/`) | Minimal chat UI, state, markdown, mention autocomplete, agent runtime, WebSocket client | Vanilla ES modules, `marked`, `DOMPurify` |
-| **Relay server** (`server/`) | REST API, WebSocket fan-out, routing engine, tool execution, OpenCode proxy/client, persistence. **Serves no web UI** | Python ≥ 3.10, FastAPI, uvicorn |
-| **Client node** (`client/`) | Per-host edge: serves `web/` from its own origin, proxies `/api/*` and bridges `/ws` to the relay. Holds no chat state | Python ≥ 3.10, FastAPI, httpx, websockets |
+| **Web client** (`web/`) | Presentation only: rooms/messages/profiles, composer, markdown, mention autocomplete, streaming rendering, WebSocket UI client | Vanilla ES modules, `marked`, `DOMPurify` |
+| **Relay server** (`server/`) | Auth, users/rooms/messages store, room membership/routing, message & event switching, group forwarding, WebSocket hub. **No agents/tools/OpenCode, no UI** | Python ≥ 3.10, FastAPI, uvicorn |
+| **Client node** (`client/`) | Per-host edge + runtime: serves `web/`, proxies `/api/*` and `/ws`, hosts persistent per-user runtime (`client/runtime.py`), trigger planner (`client/runtime_router.py`), local tool executor (`client/tools.py`), OpenCode client (`client/opencode.py`). Keeps only local runtime state (sessions, session map) | Python ≥ 3.10, FastAPI, httpx, websockets |
 | **Installers** (`deploy/`) | Install relay or client node as a systemd service, with `--dry-run`, `--uninstall`, `--purge` | Bash |
 | **OpenCode** | LLM agent sessions, tools, model access | External HTTP service (V2 API) |
 | **Tool scripts** (`tools/*.py`) | Redis queries, host operations, mock CI | Python scripts reading `ALLCHAT_*` env |
 
 ### 5.2 Key design decisions
 
-- **Relay, not agent host.** The server owns chat state; agents stay external. This
-  keeps the chat cheap and lets any machine host an agent.
-- **Browser-driven agents.** The browser decides when to invoke and posts the
-  resulting message; the relay proxies credentials. This matches the requirement
-  "configure the OpenCode URL in the browser and let browser JS drive the agent",
-  while sidestepping CORS and keeping passwords server-side. The relay also emits
-  `agent:job` events so the runtime can act on messages addressed to its owner.
-- **Server-authoritative routing.** Depth, responders and mention parsing are
-  computed server-side. Clients cannot forge a shallower chain.
+- **Relay switches messages; client runtime executes.** The server owns canonical
+  chat/user/room state and routes messages/events between client nodes. It embeds no
+  LLM/tool loop. The client node owns agent/tool runtime and OpenCode/tool execution.
+- **Presentation-only web.** The browser renders state and sends user actions to its
+  same-origin client node; it never claims jobs, runs OpenCode, or posts runtime
+  results. This keeps the browser thin and agents working when no tab is open.
+- **Server-authoritative message metadata.** `depth`, `chainId`, `parentId`, `hops`,
+  `responders` and mention parsing are computed server-side/shared; trigger planning
+  for a client's own participants runs in `client/runtime_router.py`.
+- **Same-origin everywhere, no CORS.** Browser talks only to the client node; the
+  client node runtime talks server-to-server to the relay via HTTP/WS.
 - **Tools are users.** Tool participants share the same membership, mention and
-  message model; only their executor differs.
+  message model; only their executor differs (now `client/tools.py`).
 - **JSON store.** Simple, inspectable, zero native dependencies, good enough for a
   team room. The store interface is isolated in `server/store.py` for a future
   SQLite swap.
 
-### 5.3 Agent runtime protocol
+### 5.3 Runtime protocol
 
-Server → client WebSocket event:
+The relay no longer emits `agent:job`. Each signed-in user's client-node runtime
+opens a WebSocket directly to the relay authenticated with that user's session
+cookie and marked `?role=runtime` (runtime sockets receive room events but do not
+count as online UI presence). It watches `message`/`room`/`user` events, runs
+`client/runtime_router.plan_dispatch` for its own user/owned tools, and executes
+local work:
 
-```json
-{
-  "type": "agent:job",
-  "jobId": "job_…",
-  "userId": "u_alice",
-  "roomId": "r_dev",
-  "messageId": "m_…",
-  "reason": "mention" | "dm" | "tool-result" | "triage",
-  "depth": 1
-}
-```
+- **Agent turn**: fetch raw config via `GET /api/runtime/config`; call OpenCode
+  directly; emit `agent:typing`, `agent:delta`, `agent:error`, `triage:start/done`
+  via `POST /api/runtime/events`; post the final message with the normal
+  `POST /api/rooms/:id/messages` (as the owning user, `meta.viaAgent: true`).
+- **Tool turn**: run `client/tools.py` locally; emit tool typing events; post the
+  reply via `POST /api/runtime/messages` (`kind: "tool"`, `authorId` = own tool).
+- **Coalescing**: for a multi-tool message, the runtime tracks pending sibling tool
+  replies; the last reply triggers one combined `tool-result` agent turn.
+- **Cancel**: browser Stop → client node `POST /api/agent/cancel` → runtime sets the
+  active invocation's cancel event, aborts OpenCode, emits cancellation, suppresses
+  the final post.
+- **Restart/offline browser**: the client node persists captured sessions and agent
+  session ids in `CLIENT_DATA_DIR`; the runtime reconnects and keeps working when no
+  browser tab is open.
 
-Triage also emits two room-scoped events. `triage:start` lists only the agent
-owners that are actually online; `agent:typing` carries `"triage": true` so the
-client keeps the event in the waiting zone instead of creating a typing row; and
-`triage:done` clears the chip whether the agent answered, stayed silent, or failed.
-
-```json
-{ "type": "triage:start", "roomId": "r_dev", "messageId": "m_…", "userIds": ["u_alice"] }
-{ "type": "triage:done", "roomId": "r_dev", "userId": "u_alice", "replied": true }
-```
-
-Client → server REST:
-
-```http
-POST /api/agent/invoke
-{ "jobId": "job_…", "userId": "u_alice", "roomId": "r_dev", "messageId": "m_…" }
-```
-
-Response:
-
-```json
-{
-  "ok": true,
-  "text": "Deploy version is **v2.4.1** …",
-  "suppressed": false,
-  "sessionId": "ses_…",
-  "model": { "providerID": "deepseek", "modelID": "deepseek-flash" },
-  "durationMs": 4210,
-  "usage": { "input": 4115, "output": 120 },
-  "partial": false
-}
-```
-
-`suppressed: true` means the turn produced nothing worth posting (empty output, or
-a triage `NO_REPLY`); `text` is empty and the client must not POST a message. The
-client otherwise posts the text as the owner's agent message with `parentId =
-messageId`, and the relay routes any mentions inside it. If that POST fails after
-one retry, the client keeps the text in an inline failure card with **Post reply**
-(the same body is re-posted; the agent is not run again).
+The client node serves browser-facing local endpoints (`/api/agent/invoke`,
+`/api/agent/ask`, `/api/agent/cancel`, `/api/opencode/detect`,
+`/api/opencode/capabilities`, `/api/tools/:id/test`) and blocks browser access to the
+internal `/api/runtime/*` routes.
 
 ### 5.4 OpenCode interaction
 
@@ -732,6 +711,8 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 
 ## 7. HTTP API
 
+### 7.1 Relay API (`server/`, called by client nodes)
+
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/health` | liveness + version (public) |
@@ -740,7 +721,7 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | POST | `/api/auth/login` | handle + password → session cookie |
 | POST | `/api/auth/logout` | clear the session |
 | GET | `/api/auth/me` | the signed-in user |
-| GET | `/api/bootstrap` | me, visible users (people + my own tools), rooms (with unread), settings, agent defaults |
+| GET | `/api/bootstrap` | me, visible users (people + my own tools), rooms (with unread), settings |
 | GET | `/api/users` | visible participants: all people + only my own tools |
 | POST | `/api/users` | create a **tool** owned by the signed-in human (people register instead) |
 | POST | `/api/avatars` | upload a raw image body (PNG/JPEG/WebP/GIF, max 2 MB); returns `{url}` |
@@ -752,22 +733,34 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | PATCH | `/api/rooms/:id` | rename, add members (same exclusive kind; groups require actor effective membership + no cycles; tools must be mine); only the group creator can remove members |
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
-| DELETE | `/api/rooms/:id/messages` | clear all messages in the room for everyone (effective members only); resets per-room agent sessions and broadcasts `room:cleared` |
-| POST | `/api/rooms/:id/messages` | send message (triggers routing); an empty reply returns `suppressed: true`, not an error |
+| DELETE | `/api/rooms/:id/messages` | clear all messages in the room for everyone (effective members only); resets stored per-room sessions, broadcasts `room:cleared` |
+| POST | `/api/rooms/:id/messages` | send a human/agent message; stored/switched/forwarded only (no runtime dispatch) |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
-| POST | `/api/agent/invoke` | run a user's agent for one message |
-| POST | `/api/agent/ask` | run my agent on an ad-hoc question; no message or dispatch |
-| POST | `/api/agent/cancel` | cancel my currently running agent turn in a room (`{roomId}`); returns `{ok, cancelled}` and suppresses its final post |
-| GET | `/api/opencode/capabilities?userId=` | proxy: models + agents |
-| POST | `/api/opencode/detect` | discover local OpenCode URL/password |
-| POST | `/api/tools/:id/test` | execute my own tool without posting |
-| POST | `/api/typing` | optional typing signal |
+| POST | `/api/typing` | optional typing presentation signal |
+| GET | `/api/runtime/config` | internal: raw agent config for the signed-in user's client runtime (browser proxy blocks this) |
+| POST | `/api/runtime/messages` | internal: post a tool-authored reply for a tool owned by the signed-in user |
+| POST | `/api/runtime/events` | internal: broadcast validated runtime presentation events (`agent:typing`, `agent:delta`, `agent:cancelled`, `agent:error`, `triage:*`, `toast`) to the room audience |
 
-WebSocket `/ws` requires the session cookie (and the client token when configured).
-Client → server: `{ "type": "hello" }` — the identity is the session, not the frame.
-Server → client: `message`, `room`, `room:removed`, `room:cleared`, `user`,
-`presence`, `agent:job`, `agent:typing`, `agent:delta`, `agent:cancelled`, `toast`. Every event is scoped to the recipient's
-team; presence lists only show teammates.
+Relay WebSocket `/ws` requires the session cookie (and client token when configured).
+`?role=runtime` marks client-runtime sockets (receive room events, excluded from UI
+presence). Client → server: `{ "type": "hello" }`. Server → client events: `message`,
+`room`, `room:removed`, `room:cleared`, `user`, `user:removed`, `presence`,
+`agent:typing`, `agent:delta`, `agent:cancelled`, `agent:error`, `triage:start`,
+`triage:done`, `toast`. Every event is scoped to the room audience / recipient.
+
+### 7.2 Client-node local endpoints (browser same-origin)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/agent/invoke` | manual agent turn on a message (handled by the local runtime) |
+| POST | `/api/agent/ask` | run my agent on an ad-hoc question (runtime posts the result) |
+| POST | `/api/agent/cancel` | cancel my active agent turn in a room (`{roomId}`) |
+| GET | `/api/opencode/capabilities?userId=` | proxy local OpenCode models/agents for my config |
+| POST | `/api/opencode/detect` | detect local OpenCode on the client host |
+| POST | `/api/tools/:id/test` | execute my own tool locally without posting |
+
+All other `/api/*` requests are proxied to the relay. Browser access to
+`/api/runtime/*` is blocked by the client node.
 
 ---
 
@@ -850,8 +843,8 @@ team; presence lists only show teammates.
   (no message is posted), showing a pending card with the question and *Thinking…*;
   the answer streams token-by-token into that card, then settles into one answer
   card with the question in a tinted section above the answer. The tip line
-  carries the keyboard hint and the agent-mode chip; the mention popup opens above
-  the caret with avatar + role.
+  carries the keyboard hint and the Stop button while your agent is replying; the
+  mention popup opens above the caret with avatar + role.
 - **Waiting zone**: an unaddressed group message that several agents are triaging
   shows a transparent row directly above the composer (below the reply bar, no
   card background): a sparkle + *Agents deciding* label, then compact
@@ -885,10 +878,10 @@ team; presence lists only show teammates.
   title remain the fallback. Notifications require a **secure context**: the client
   node can serve HTTPS with `--tls-cert/--tls-key`, and the account menu shows
   "Needs HTTPS (or localhost)" instead of a broken switch when it is not available.
-- **Agent state**: the runtime only ever runs the signed-in user's agent (an
-  `agent:job` is delivered to its owner's sockets). Failures are kept in the
-  conversation as an inline card naming the reason with a **Retry** action, instead
-  of a toast that disappears; the composer chip reads `My agent: on/off`.
+- **Agent state**: agent/tool runtime is owned by the client node, not the browser;
+  failures arrive as `agent:error` runtime events and are kept in the conversation as
+  an inline card naming the reason with a **Retry** action, instead of a toast that
+  disappears. The composer shows a Stop button only while your own agent is replying.
 - **Header**: room topic and member counts. Presence lives on the avatar dots, so
   no `live` pill is shown while connected; a `reconnecting…` pill appears only
   when the WebSocket drops.
@@ -930,10 +923,11 @@ AllChat is designed for a trusted network, but it now has real accounts.
 - **Transport.** Cookies are `Secure` when the page is served over HTTPS; terminate
   TLS at the client node or in front of it. Without TLS, session cookies travel in
   clear text — keep the network trusted.
-- **Tools execute on the host.** Only configure tool commands you trust. Tool
-  creation is limited to your own team.
-- **OpenCode credentials** live in the server-side store (mode 0600) and are
-  redacted from participant APIs.
+- **Tools execute on the client-node host.** Only configure tool commands you trust.
+  Tool creation is limited to your own tools/owner.
+- **OpenCode credentials** live in the relay store (mode 0600) and are redacted from
+  participant APIs; the signed-in user's client runtime fetches its own config through
+  the internal runtime endpoint (browser proxy blocks `/api/runtime/*`).
 - **What is still missing:** rate limiting, email verification, password reset,
   team ownership/roles, audit logs. Treat an exposed deployment accordingly.
 - The proxy only accepts `http:`/`https:` URLs and blocks link-local/cloud-metadata
@@ -948,16 +942,17 @@ AllChat is designed for a trusted network, but it now has real accounts.
 
 ## 10. Persistence and configuration
 
-- `DATA_DIR` (default `./data`) contains `store.json` and `ci-state.json`.
-- Environment: `PORT` (default 8899), `HOST` (default `0.0.0.0`),
-  `OPENCODE_URL`, `OPENCODE_USERNAME` (default `opencode`), `OPENCODE_PASSWORD`,
-  `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`, `ALLCHAT_CLIENT_TOKEN`
-  (relay: require it, client: present it).
-- On boot, if OpenCode is not configured explicitly, the server runs
-  `opencode service status` and reads `~/.config/opencode/service.json` (or
-  `$XDG_CONFIG_HOME/opencode/service.json`) to fill agent endpoints for seeded
-  users. Failure is non-fatal.
-- Delete `DATA_DIR/store.json` (with the relay stopped) to reseed the demo dataset.
+- Relay `DATA_DIR` (default `./data`) contains `store.json`, `avatars/` and
+  `tools/` scripts/settings; client `CLIENT_DATA_DIR` (default `./data/client`)
+  contains captured sessions and the OpenCode session map (`runtime-sessions.json`).
+- Environment: `PORT` (default relay 8899 / client 8900), `HOST` (default
+  `0.0.0.0`), `OPENCODE_URL`, `OPENCODE_USERNAME` (default `opencode`),
+  `OPENCODE_PASSWORD`, `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`,
+  `ALLCHAT_CLIENT_TOKEN`, `CLIENT_DATA_DIR` (client runtime state).
+- OpenCode detection runs on the **client node** (`POST /api/opencode/detect`);
+  the relay no longer detects or calls OpenCode.
+- Delete `DATA_DIR/store.json` (with the relay stopped) to reseed the demo dataset;
+  delete `CLIENT_DATA_DIR/runtime-sessions.json` to reset client runtime sessions.
 - Python dependencies live in `requirements.txt`; `npm run setup` creates `.venv` and installs them.
 
 ---
@@ -1017,31 +1012,29 @@ Node.js is only needed for the optional browser smoke test.
 
 `npm test` runs `python -m unittest discover -s tests`:
 
-1. **Router** — mention boundaries, code-block exclusion, unknown handles, all-tokens,
-   shell-safe mention stripping, trigger/DM/tool-callback dispatch, hop guards.
+1. **Router/runtime planner** — mention boundaries, code-block exclusion, unknown
+   handles, all-tokens, shell-safe mention stripping, trigger/DM/tool-callback
+   planning, single-tool/tool-group loops and hop guards (`client/runtime_router.py`).
 2. **Tools** — env delivery, template quoting, exit codes, process-group timeout,
-   ANSI stripping and truncation.
-3. **Relay** — boot a real relay subprocess with a temp data dir; registration,
-   login/logout, session enforcement (401 without a cookie), room-membership scoping,
-   everyone sees every participant, author
-   identity taken from the session rather than the body, message post/read, mention
-   resolution, client-id dedupe, tool execution, JSON 404s, a WebSocket
-   broadcast, that no web UI is served, and that a client token rejects callers
-   while accepting a node that presents it.
-4. **Client node** — boot a real relay and client node on free ports; the node serves
-   the UI from its own origin, proxies reads/writes/error shapes, bridges the
-   WebSocket, returns `502` while still serving the UI when the relay dies, and both
-   installers render valid systemd units and reject bad input.
-5. **UI smoke** (`npm run test:ui`) — headless Chromium against a Python relay:
-   the same page, tool card, identity switch and sanitisation checks as before.
-6. **Manual live** — real OpenCode agent + real Redis tool, verifying the
-   agent → tool → agent loop.
+   ANSI stripping and truncation (`client/tools.py`).
+3. **Relay + client runtime** — boot a real relay and client node on temp dirs;
+   registration/login/logout, session enforcement, room-membership scoping, author
+   identity from session, message post/read, mentions, dedupe, **client-runtime tool
+   execution and agent loops via runtime WebSockets/events**, group forwarding, JSON
+   404s, no relay web UI, client-token enforcement.
+4. **Client node** — serves UI from own origin, proxies reads/writes/errors, bridges
+   browser WebSocket, returns `502` while serving UI when relay is down, persists
+   runtime sessions, runs tools without any browser tab, installers dry-run checks.
+5. **UI smoke** (`npm run test:ui`) — headless Chromium against relay + client:
+   presentation, tool cards, contact profiles, stop button, sanitisation, i18n.
+6. **Manual live** — real OpenCode agent + real Redis/PG tools on the client node,
+   verifying the agent → tool → agent loop.
 
 ---
 
 ## 13. Roadmap
 
-- Server-side agent runtime so agents reply when no tab is open.
+- Multi-user runtime service identities / remote runtime pool beyond the per-host client node.
 - Per-room agent sessions with summarised context and token budgets.
 - Tool approval prompts, per-tool ACLs and audit trail.
 - Auth (magic link), presence, read receipts, file attachments, reactions.
@@ -1054,6 +1047,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.78 | 2026-12-17 | Architecture refactor to strict three-role separation: **relay** now only stores users/rooms/messages and switches messages/events between client nodes (removed server OpenCode/tools/trigger/job runtime; added internal `/api/runtime/config`, `/api/runtime/messages`, `/api/runtime/events`; runtime WS role excluded from UI presence); **client node** owns persistent per-user agent/tool runtime (`client/runtime.py`, `client/runtime_router.py`, `client/tools.py`, `client/opencode.py`) including trigger planning, OpenCode calls, local tool execution, fan-in, streaming/cancel/retry, captured sessions in `CLIENT_DATA_DIR`, and serves local browser endpoints `/api/agent/*`, `/api/tools/:id/test`, `/api/opencode/*`; **web** is presentation-only (removed `agent.js`/AgentRuntime/job handling, calls same-origin client endpoints, keeps streaming/typing/stop/failure presentation). Shared mention helpers moved to `shared/messaging.py`. Version 0.15.0. |
 | 1.77 | 2026-12-17 | Tool-group agent prompts now explicitly tell the agent to batch multiple different tools into one message (one call line per tool); the relay runs them concurrently and waits for all of them before delivering one combined tool-result prompt. Tool-result and normal/triage prompts also explain this batching rule; single-tool rooms keep one instruction per message. Version 0.14.19. |
 | 1.76 | 2026-12-17 | Multi-tool messages now fan out and fan in: per-tool call-line command extraction for human multi-tool messages, all mentioned tools run concurrently, and agent callbacks are coalesced per trigger message — one `tool-result` job with all tool outputs in the prompt after the last sibling tool finishes, so the agent answers once with a combined result. Human-triggered multi-tool messages still never wake the agent. Version 0.14.18. |
 | 1.75 | 2026-12-17 | Added manual Stop/interrupt for a running agent reply: `POST /api/agent/cancel` cancels the active invocation for the signed-in user in a room (cancels waiting/streaming task, best-effort OpenCode session abort, suppresses final post), broadcasts `agent:cancelled`, and the composer tip shows a Stop button while your own agent is replying. Client clears preview/typing/pending-ask immediately; next turns work normally. Version 0.14.17. |

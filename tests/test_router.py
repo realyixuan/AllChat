@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import unittest
 
-from server.router import (
+from client.runtime_router import is_agent_eligible, plan_dispatch
+from client.opencode import build_agent_prompt, is_no_reply
+from shared.messaging import (
     extract_mentions,
-    is_agent_eligible,
     is_addressed,
-    plan_dispatch,
     strip_mentions,
     tool_command_line,
     tool_mention_on_own_line,
 )
-from server.opencode import build_agent_prompt, is_no_reply
 
 
 def human(

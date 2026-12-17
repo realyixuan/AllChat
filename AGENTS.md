@@ -23,53 +23,62 @@ description matches the code.
 
 ## Architecture rules
 
-1. **The relay does not host agents.** It stores chat state, routes messages, runs tools,
-   and proxies OpenCode. Do not embed an LLM loop in the server.
-2. **Agents are browser-driven in v1.** The client receives `agent:job` events and calls
-   `POST /api/agent/invoke`; the server proxies credentials and talks to OpenCode. Keep
-   this contract unless the roadmap item for a server-side runtime is implemented (then
-   update `PROJECT.md`).
-3. **Routing is server-authoritative.** Mention parsing, `depth`, `chainId`, and
-   `responders` are computed in `server/router.py`. Never trust client-supplied depth or
-   responder lists.
-4. **Tools are participants.** Keep the same membership/mention/message model; only the
-   executor differs. Tool commands are configured templates executed in
-   `server/tools.py`.
-5. **Python owns the runtime.** Relay and client node are FastAPI/uvicorn apps; do not
+1. **The relay only switches messages/stores state.** `server/` stores users, rooms,
+   messages, sessions and auth, enforces membership/routing and switches
+   messages/events between client nodes. It must not run agents, tools, triggers,
+   OpenCode calls or embedding an LLM loop.
+2. **The client node owns the runtime.** `client/runtime.py` hosts a persistent
+   per-user runtime: it watches relay events, plans triggers
+   (`client/runtime_router.py`), runs OpenCode (`client/opencode.py`) and tools
+   (`client/tools.py`), streams runtime events and posts agent/tool messages back to
+   the relay. Runtime keeps working with no browser tab open.
+3. **The web is presentation only.** `web/` renders state and sends user actions to its
+   same-origin client node. Do not reintroduce agent job handling, OpenCode calls or
+   tool execution in the browser.
+4. **Message metadata is server-authoritative.** Mention parsing uses
+   `shared/messaging.py`; `depth`, `chainId`, `parentId`, `hops`, `responders` are
+   computed in `server/app.py`; clients cannot forge a shallower chain. Trigger
+   planning for a client's own agents/tools lives in `client/runtime_router.py`.
+5. **Tools are participants.** Keep the same membership/mention/message model; only
+   the executor differs (`client/tools.py`).
+6. **Python owns the runtime.** Relay and client node are FastAPI/uvicorn apps; do not
    reintroduce a Node server. Node is only test tooling for the browser smoke test.
-6. **The client node is stateless.** `client/app.py` serves `web/` and proxies;
-   never cache or replicate chat state there.
-7. **The relay serves no UI.** `server/app.py` must never expose `web/` assets; it is
+7. **The client node keeps only local runtime state.** `client/app.py` serves `web/`,
+   proxies `/api/*`/`/ws`, and holds captured sessions + the OpenCode session map in
+   `CLIENT_DATA_DIR`; canonical chat state remains in the relay.
+8. **The relay serves no UI.** `server/app.py` must never expose `web/` assets; it is
    infrastructure. Browsers reach chat only through a client node. Keep it that way when
    adding endpoints, and keep `ALLCHAT_CLIENT_TOKEN` enforcement working.
-8. **No build step.** The web client is plain ES modules; vendor browser libraries under
+9. **No build step.** The web client is plain ES modules; vendor browser libraries under
    `web/vendor/`. `npm run setup && npm start` must always be enough.
-9. **Bind `0.0.0.0`.** Never default a role to loopback. Print LAN URLs on boot.
-10. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
+10. **Bind `0.0.0.0`.** Never default a role to loopback. Print LAN URLs on boot.
+11. **Safety.** Enforce `MAX_HOPS`, per-chain responder dedupe, tool timeouts and output
    truncation. Sanitise Markdown with DOMPurify. Never render raw HTML from users.
-11. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
+12. **Secrets.** OpenCode passwords live in `data/store.json` (mode 0600) and are never
    included in participant API responses. Do not commit `data/` or `.env` files.
 
 ## File map
 
 ```text
 server/                 RELAY role (`python -m server`)
-server/app.py           FastAPI app: REST, WebSocket hub, routing, agent calls (no UI)
+server/app.py           FastAPI app: auth, store APIs, room/message switching, WS hub, runtime endpoints (no UI, no runtime)
 server/store.py         JSON persistence (atomic, 0600) + debounce
 server/seed.py          Demo team, rooms, tools, history
-server/router.py        Mention parsing + trigger/loop policy
-server/tools.py         Execute tool scripts safely, truncate, timeout
-server/opencode.py      OpenCode V2 client, session map, polling, prompt contract
 
 client/                 CLIENT role (`python -m client`)
-client/app.py           FastAPI app: serves web/ and proxies a relay (stateless)
+client/app.py           FastAPI app: serves web/, proxies relay, local runtime endpoints, captures sessions
+client/runtime.py       Persistent per-user agent/tool runtime (WS watch, dispatch, fan-in, streaming, cancel)
+client/runtime_router.py Trigger/loop planning for agents/tools
+client/tools.py         Execute tool scripts safely, truncate, timeout
+client/opencode.py      OpenCode V2 client, session map, polling, prompt contract
 
 shared/                 code both roles import
-shared/config.py        paths, limits, LAN address discovery
-shared/util.py          ids, sanitisation, shell quote, SSRF guard
+shared/config.py        paths, limits, LAN address discovery, CLIENT_DATA_DIR
+shared/util.py          ids, sanitisation, shell quote, SSRF guard, model refs
+shared/messaging.py     mention parsing, tool call-line extraction, stripping
 web/index.html          Shell markup
 web/css/styles.css      Theme: base layout + refined override block
-web/js/*.js             api, state, render, markdown, agent runtime, app
+web/js/*.js             api, presentation/render, markdown, app (no runtime)
 web/vendor/             marked + DOMPurify
 tools/*.py              Demo tool scripts (redis, ops, ci, files)
 tests/*.py              unittest: router, tools, relay, client node, installers
@@ -92,7 +101,9 @@ deploy/deb/             unit/default/postinst files used by the package
   body for authorization; use `request.state.user` (HTTP) or the session-bound socket.
   There is one shared workspace: do not reintroduce per-team partitioning.
 - **Credentials stay server-side.** Passwords are scrypt hashes; never return them or
-  log them. New auth logic needs tests for the 401 path and for authorisation failures.
+  log them in participant APIs. The client runtime fetches its own raw agent config via
+  the internal runtime endpoint (browser proxy blocks `/api/runtime/*`). New auth logic
+  needs tests for the 401 path and for authorisation failures.
 
 - **Notifications are opt-in.** `web/js/notify.js` owns permission and preferences; never prompt on load, and never notify for the user's own messages or the room they are reading.
 - **UI strings go through i18n.** Import `t()` from `web/js/i18n.js`; never hardcode

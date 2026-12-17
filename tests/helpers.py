@@ -134,11 +134,24 @@ def start_relay(*, port: int, data_dir: pathlib.Path, env: dict | None = None) -
     )
 
 
-def start_client(*, port: int, relay: str, token: str | None = None) -> Process:
+def start_client(
+    *, port: int, relay: str, token: str | None = None, data_dir: pathlib.Path | None = None
+) -> Process:
+    if data_dir is None:
+        import tempfile
+
+        data_dir = pathlib.Path(tempfile.mkdtemp(prefix="allchat-client-"))
     argv = [PYTHON, "-m", "client", "--relay", relay, "--port", str(port), "--host", "127.0.0.1"]
     if token:
         argv += ["--token", token]
-    return Process(argv, cwd=PROJECT_ROOT)
+    return Process(
+        argv,
+        cwd=PROJECT_ROOT,
+        env={
+            "CLIENT_DATA_DIR": str(data_dir),
+            "ALLCHAT_DISABLE_AUTODETECT": "1",
+        },
+    )
 
 
 def wait_health(base: str, headers: dict | None = None) -> None:
