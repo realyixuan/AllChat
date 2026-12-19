@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
+import ctypes
 import json
 import os
 import pathlib
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +22,39 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PYTHON = str(PROJECT_ROOT / ".venv" / "bin" / "python")
 if not pathlib.Path(PYTHON).exists():
     PYTHON = sys.executable
+
+_TEST_PARENT_PID = os.getpid()
+_LIVE_PROCESSES: set["Process"] = set()
+_LIVE_LOCK = threading.Lock()
+
+
+def _child_setup() -> None:
+    """Make test children die with the test runner.
+
+    The test runner may be killed with SIGKILL (timeout, cancelled agent session),
+    in which case teardown never runs. On Linux, PR_SET_PDEATHSIG asks the kernel
+    to send SIGTERM when the parent process disappears. Also check for the race
+    where the parent died before prctl() was called.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        except Exception:  # noqa: BLE001 - best effort; start_new_session still helps
+            pass
+    if os.getppid() != _TEST_PARENT_PID:
+        os._exit(1)
+
+
+@atexit.register
+def _stop_live_processes() -> None:
+    with _LIVE_LOCK:
+        live = list(_LIVE_PROCESSES)
+    for process in live:
+        try:
+            process.stop()
+        except Exception:  # noqa: BLE001 - cleanup must not mask the test result
+            pass
 
 
 def free_port() -> int:
@@ -73,10 +110,17 @@ def http_json(
 
 
 class Process:
-    """A child process with captured output."""
+    """A child process with captured output.
+
+    Each child runs in its own process group and receives PR_SET_PDEATHSIG on
+    Linux, so killing the test runner or cancelling a test run cannot leave
+    relay/client listeners behind. ``stop()`` also kills the whole group on
+    timeout so nested tool subprocesses are cleaned up.
+    """
 
     def __init__(self, argv: list[str], env: dict | None = None, cwd: pathlib.Path | None = None):
         self.output = ""
+        self._stopped = False
         self.process = subprocess.Popen(
             argv,
             cwd=str(cwd or PROJECT_ROOT),
@@ -85,9 +129,11 @@ class Process:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            start_new_session=True,
+            preexec_fn=_child_setup if os.name == "posix" else None,
         )
-        import threading
-
+        with _LIVE_LOCK:
+            _LIVE_PROCESSES.add(self)
         self._thread = threading.Thread(target=self._drain, daemon=True)
         self._thread.start()
 
@@ -99,14 +145,30 @@ class Process:
         except ValueError:
             pass
 
+    def _signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.process.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def stop(self) -> None:
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+        if not self._stopped:
+            self._stopped = True
+            with _LIVE_LOCK:
+                _LIVE_PROCESSES.discard(self)
+            if self.process.poll() is None:
+                self._signal_group(signal.SIGTERM)
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._signal_group(signal.SIGKILL)
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                # Even if the direct child exited, clean up any stragglers in its group.
+                self._signal_group(signal.SIGKILL)
         if self.process.stdout is not None:
             try:
                 self.process.stdout.close()
