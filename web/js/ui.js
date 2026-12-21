@@ -163,7 +163,18 @@ export function previewText(text, max = 64) {
   return out;
 }
 
-export function toast(message, level = 'info', timeout = 4200) {
+let toastTimer = null;
+export function toast(message, level = 'info', timeout = 3200) {
+  const single = document.getElementById('toast');
+  if (single) {
+    if (toastTimer) clearTimeout(toastTimer);
+    const iconName = level === 'error' ? 'close' : level === 'warn' ? 'info' : 'check';
+    single.innerHTML = `<span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16">${ICON_PATHS[iconName] || ICON_PATHS.check}</svg></span><span></span>`;
+    single.querySelector('span:last-child').textContent = message;
+    single.classList.add('show');
+    toastTimer = setTimeout(() => single.classList.remove('show'), timeout);
+    return;
+  }
   const root = document.getElementById('toast-root');
   if (!root) return;
   const node = el('div', { class: `toast ${level}`, role: 'status', text: message });

@@ -77,8 +77,9 @@ shared/config.py        paths, limits, LAN address discovery, CLIENT_DATA_DIR
 shared/util.py          ids, sanitisation, shell quote, SSRF guard, model refs
 shared/messaging.py     mention parsing, tool call-line extraction, stripping
 web/index.html          Shell markup
-web/css/styles.css      Theme: base layout + refined override block
-web/js/*.js             api, presentation/render, markdown, app (no runtime)
+web/css/styles.css      Weave design system tokens, shell, cards, modals, auth and extensions
+web/js/*.js             api, presentation/render, markdown, i18n, notify, app (no runtime)
+web/assets/fonts/       self-hosted Poppins / Open Sans / IBM Plex Mono
 web/vendor/             marked + DOMPurify
 tools/*.py              Demo tool scripts (redis, ops, ci, files)
 tests/*.py              unittest: router, tools, relay, client node, installers

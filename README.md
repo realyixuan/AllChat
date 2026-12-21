@@ -34,10 +34,13 @@ trusted certificate so the browser warning goes away). Unread counts stay in the
 The interface switches between **English and Simplified Chinese** in Settings; the
 choice is remembered per browser.
 
-Tools are users: open **Contacts** in the left rail to see people and tools in one
-list. Click a person to chat; click a tool's avatar/name (or right-click → **View
-profile**) to edit or test it. To add your own tool, see the custom tool guide:
-[`TOOLS.md`](./TOOLS.md).
+The UI uses a Weave-style shell: a dark navigation rail, a conversation sidebar
+(Groups / Direct messages), the chat column with a right-hand context panel, and
+modals for creating groups, browsing **Agents & tools**, searching (`Ctrl/Cmd+K`),
+group settings and tabbed **Settings** (profile, agent, preferences). Tools are
+users: open **Agents & tools** from the rail to find people, their agents and your
+tools; open a tool's **Profile → Edit** to edit or test it. To add your own tool,
+see the custom tool guide: [`TOOLS.md`](./TOOLS.md).
 
 OpenCode detection runs on the client node (`POST /api/opencode/detect`) and the
 client-node runtime drives agents and tools. The OpenCode URL, Basic auth, model,

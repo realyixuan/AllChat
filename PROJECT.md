@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 1.78 · **Status:** Implemented (v0.15.0, Python) · **Last updated:** 2026-12-17
+> **Version:** 1.90 · **Status:** Implemented (v0.17.7, Python) · **Last updated:** 2026-12-21
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -766,136 +766,34 @@ All other `/api/*` requests are proxied to the relay. Browser access to
 
 ## 8. UI specification
 
-- **Palette**: white surfaces (`#ffffff`), grey chrome (`#f6f8fa`), chat canvas
-  `#f2f2f3`, hairline borders (`#d8dee6`), one blue accent (`#2f6fed`), text
-  `#1f2328`, muted `#656d76`. Bubbles are flat: others white, self blue
-  `#b9d6ff` (border `#9ec3fb`), agents `#f7f4fd`; no tails or shadows. Radii stay between 6 and 8 px.
-- **Instant jump**: the log uses `scroll-behavior: auto`, so the newest message
-  appears immediately when sending instead of animating through the backlog.
-- **Incremental rendering**: the message list is appended to, not rebuilt. A send
-  inserts one row (typing rows and the failure card are the only transient nodes),
-  which removes the flash caused by re-creating every bubble and avatar.
-- **Returning to a chat** restores the exact offset where it was left, capped at the
-  read boundary (the last read message stays just above the fold), so messages that
-  arrived meanwhile wait below instead of being shown immediately. While scrolled
-  up, those messages still count as unread and a floating **“N new messages”** pill
-  jumps to the bottom. The read marker advances **per message** as each one is
-  scrolled past, so the badge counts down 3 → 2 → 1 rather than clearing all at
-  once; reaching the bottom clears the rest. Sending always jumps to the bottom.
-  `history.scrollRestoration = 'manual'` stops the browser restoring a stale offset
-  on reload.
-- **Scroll policy** (the model every mainstream chat client uses):
-  - Avatar presence dots use live WebSocket presence only; the stored profile
-    `status` is never used to paint someone online. Contacts re-render on every
-    `presence` event (and on `hello`), so an open Contacts pane flips to grey as
-    soon as the last tab disconnects.
-  - The view follows new messages **only while it is at the bottom**; a reader who
-    has scrolled up is never moved.
-  - Sending a message always jumps to the newest.
-  - Starting your own agent from a message action (or being @mentioned) also
-    jumps to the newest and follows the typing/streaming preview to the bottom.
-  - Opening a chat with unread lands on a **“New messages” divider** placed before
-    the first unread bubble. If the unread block is shorter than the viewport the
-    divider clamps to the bottom — content that fits on screen cannot be hidden, and
-    those messages count as read.
-  - Scrolling up surfaces a floating `N new messages` pill that jumps to the bottom.
-  - Late layout never re-pins: the position only changes through those actions.
-- **Read progress** advances per message, and only for messages the user can see:
-  a bubble that becomes (partly) visible counts as seen and decrements the badge by
-  one; messages outside the viewport stay unread, and reaching the bottom clears the
-  rest.
-- **Unread state**: computed by the relay from a per-user read marker
-  (`user.reads[roomId]`), so badges survive a refresh and follow the account across
-  devices. Opening a room, returning to the tab, or a message arriving in the room
-  you are reading advances the marker. Only messages from other authors count.
-- **Unread badges**: one neutral grey pill for every room. When the unread backlog
-  contains an agent reply, a small sparkle glyph is shown inside the pill and the
-  tooltip says so; colour is not used to carry that meaning. Opening the room clears
-  both the count and the marker.
-- **Sidebar (344 px)**: a 56 px left rail — avatar (profile), Conversations
-  (unread badge), Contacts, New conversation, and Settings at the bottom — next to
-  the list. Conversations use full-bleed rows with 38 px avatars, name,
-  relative timestamp, one-line preview (`Alice: …`), neutral grey unread pill and an
-  agent working dot. No search boxes. Settings carries the app icon and info (name,
-  tagline, version), language, notifications and sign out; it does not show user
-  identity or profile editing — the rail avatar opens your profile.
-- **Chat header**: the room avatar, display name and topic/member subtitle, with a
-  horizontal three-dot conversation config at the **right** (opens the room
-  info/members drawer). There are no separate members/info buttons. Shows agent
-  activity ("Alice's agent is working…").
-- **Messages**: 74 % max width, flat 8 px bubbles, 36 px avatars, name/role
-  line above others' bubbles, hover actions (reply, ask my agent, copy). Self
-  bubbles are right-aligned in WeChat green with **no name label** (WeChat does not
-  show "You" above your own messages); incoming messages are white, including
-  agent replies (the `via agent` chip marks them). A human reply carries a
-  WeChat-style quote of the original message in a separate small box **below the
-  reply bubble** (author + one-line text), for human and agent (`via agent`)
-  replies alike. The quote is capped to 70% of the **maximum message-bubble width** (not to
-  the current reply bubble, so a short reply does not force a tiny quote), and
-  the text ellipsises. Clicking the quote scrolls to
-  and flashes the original. In your own one-member chat, your
-  agent answers on the left like another participant (name + role + `via agent`),
-  while your messages stay right; the live typing/streaming preview uses the same
-  side, so nothing jumps when the final message lands. Tool bubbles are white cards
-  with a mono header `$ command` and output block.
-- **Composer**: one bordered field with a 48–160 px auto-growing textarea; Enter
-  sends, Shift+Enter adds a newline. `/agent <question>` asks your agent directly
-  (no message is posted), showing a pending card with the question and *Thinking…*;
-  the answer streams token-by-token into that card, then settles into one answer
-  card with the question in a tinted section above the answer. The tip line
-  carries the keyboard hint and the Stop button while your agent is replying; the
-  mention popup opens above the caret with avatar + role.
-- **Waiting zone**: an unaddressed group message that several agents are triaging
-  shows a transparent row directly above the composer (below the reply bar, no
-  card background): a sparkle + *Agents deciding* label, then compact
-  name-only pill chips with a state (*waiting* with a grey dot, *thinking* with
-  three animated accent dots). The row fades in and wraps on narrow screens. It never becomes a message, creates no typing
-  row, and disappears chip-by-chip as each agent decides; it is per-room, so
-  switching conversations shows the other room's batch.
-- **Modals**: profile, participant editor, new conversation. **Drawer**: room info.
-  The profile editor's avatar picker shows a 64 px live preview and offers
-  **Upload photo** (PNG/JPEG/WebP/GIF, max 2 MB), an image URL field, **Remove
-  photo**, and the emoji fallback. Uploads go to the relay as raw bytes, are
-  validated by magic bytes, stored under `data/avatars/`, and served through
-  `GET /api/avatars/:name`. An avatar photo fills the tile; if it fails to load,
-  the emoji/monogram is shown instead. The avatar tile does not clip its
-  content, so the presence dot on the bottom-right corner is a complete circle
-  (the photo and gloss layer are rounded individually).
-- **Settings**: the account menu carries the language picker (English / 中文) and
-  the desktop-notification control; a language change rebuilds the message rows
-  (not just the chrome), so labels such as `via agent` / `You` switch too, and is
-  stored per browser. The sign-in page keeps its own compact toggle.
-- **Responsive**: below 900 px the sidebar becomes a slide-over; chat is full-width.
-- **Notification onboarding**: when permission is still `default`, a dismissible strip
-  under the chat header offers *Enable*. Chrome only prompts from a gesture, and a
-  profile that has never answered is the most common reason "no notification appears"
-  even though everything else works.
-- **Notifications**: opt-in desktop notifications for messages in rooms the user is
-  not looking at (or while the tab is hidden). Permission is requested from the
-  account menu (a user gesture), stored per browser, and one notification per room is
-  replaced via `tag` rather than stacked. Clicking it focuses the window and opens the
-  room. When permission is denied or unsupported, the unread pill and the `(n)` window
-  title remain the fallback. Notifications require a **secure context**: the client
-  node can serve HTTPS with `--tls-cert/--tls-key`, and the account menu shows
-  "Needs HTTPS (or localhost)" instead of a broken switch when it is not available.
-- **Agent state**: agent/tool runtime is owned by the client node, not the browser;
-  failures arrive as `agent:error` runtime events and are kept in the conversation as
-  an inline card naming the reason with a **Retry** action, instead of a toast that
-  disappears. The composer shows a Stop button only while your own agent is replying.
-- **Header**: room topic and member counts. Presence lives on the avatar dots, so
-  no `live` pill is shown while connected; a `reconnecting…` pill appears only
-  when the WebSocket drops.
+The web client uses the **AllChat/Weave design system** (replaced the earlier WeChat-like bubble layout; where the new design and old UI conflicted, the new UI wins while all real product features remain).
 
-- **Languages**: the UI chrome is internationalised (`web/js/i18n.js`) with English
-  and Simplified Chinese dictionaries, switched from the Language picker in the
-  account menu (the sign-in page has its own toggle because there is no account yet).
-  The choice is stored in `localStorage` (`allchat.locale`), falls
-  back to `navigator.languages`, and is reflected on `<html lang>`. Dates and
-  relative labels use `Intl` with the active locale. Keys missing from a dictionary
-  fall back to English, so a partial translation never blanks the UI. Message
-  content, participant names, room topics and tool output are data and are never
-  translated. Server events that need a human phrase carry `code` + `params`
-  (e.g. `status.chainLimit`) and keep an English `message` as a fallback.
+- **Design tokens & fonts**: white surfaces `#ffffff`, blue-tinted page/sidebar `#f5f8ff`, warm accent `#eaf1ff`, ink `#101828`, secondary `#344054`, muted `#667085`, border `#d7e0ef` / `#edf2f8`, accent `#2563eb`, success `#16a34a`, warn `#f59e0b`, danger `#ef4444`. Poppins for display, Open Sans for body, IBM Plex Mono for meta/code (self-hosted under `web/assets/fonts/`). Radii 10–20 px, soft shadows and 150/240 ms motion with standard easing; `prefers-reduced-motion` and the manual Reduce motion preference are respected.
+- **Shell**: four-column desktop grid — 68 px dark **rail** (brand/home, Chats, Agents & tools, Notifications, Settings, avatar), 292 px **conversation sidebar**, flexible **chat** column, 308 px **context panel**. The context panel is open by default on ≥1280 px, a slide-over on 1024–1279 px, and below 1024 px the sidebar becomes a slide-over drawer; below 720 px the rail is hidden and mobile quick actions (Agents & tools / Settings) appear in the sidebar footer. No horizontal overflow from 360 px upward.
+- **Rail**: blue brand tile returns to the default room; Chats highlights; Agents & tools opens the modal; Notifications opens the popover and shows an unread dot; Settings/avatar open the settings modal with tooltips. Active rail buttons show a 3 px accent bar.
+- **Sidebar**: **Search** trigger (`Ctrl/Cmd+K` search modal) and **New group** button (no brand/wordmark row). Below, conversations are split into **Groups** and **Direct messages**, each sorted by last activity: 38 px square group avatar or circular DM avatar with live presence dot, name, relative time, one-line preview (`Author: …`), working dot while a participant is typing/running, and a blue unread pill. Agent replies in the unread backlog add a sparkle glyph inside the pill and update its title; colour is not the sole signal. The sidebar footer carries only the mobile quick actions (Agents & tools / Settings); the signed-in user profile entry point is the rail avatar.
+- **Chat header**: menu button on mobile, room/person avatar, name, and meta line with live online/offline status or member/agent/tool counts plus topic; a `reconnecting…` label appears only when the WebSocket drops. Actions: search, **Add agent** (opens Agents & tools modal) for groups, and an **Info** toggle that shows/hides the context panel. No separate connected pill.
+- **Pin bar**: when a group has a topic, a tinted strip below the header shows the pinned topic with a **View** button that opens the context panel. Hidden for DMs.
+- **Messages**: other participants' rows are left-aligned with avatar, author name, role/agent/tool pill, optional `You` pill, forwarded tag, timestamp and hover action strip (reply, copy, **Ask my agent** on other people's messages when your agent is enabled, and a more menu with copy/reply/mention/ask agent) at its original right-edge position in the header. Messages are flat (no message bubbles) and all left-aligned on the canvas — teammates, tools, groups and the signed-in user's own messages (human, streaming preview, `/agent` pending/exchange cards and agent replies posted under their account) use the original left layout with the avatar on the left; tool outputs are flat mono command header + Markdown output without an enclosing card. Message bodies render sanitised Markdown (`marked` + `DOMPurify`, fenced code, tables, quotes, links with `noopener`, copy buttons). Quote replies show a clickable reference to the parent message that scrolls to and flashes it. Tool messages use an Agent-style card with a mono `$ command` header, exit code/duration/timeout/truncated meta and Markdown output. Agent `/agent` exchanges render as one card with the question and answer; streaming previews use the same card with a cursor. Human `via agent` messages show an Agent pill. Day dividers separate days; system messages use a quiet system line.
+- **Empty state**: an illustrative avatar, room welcome title and short hint occupy the message pane when a room has no messages.
+- **Scroll/read model**: preserved from the previous client — `scroll-behavior: auto`, incremental append into `#msgList` rather than rebuilding, exact reading-position restore when returning to a room, per-message read-progress updates and server-stored read markers, an **unread divider** before the first unread message, a floating **`N new messages`** jump pill when scrolled up, and a follow-to-bottom only while the reader is at the bottom or sent/started their own agent. Sending always jumps to the bottom.
+- **Composer**: bordered rounded composer with auto-growing textarea, mention button, hint line (`Enter` sends, `Shift+Enter` newline, `/agent` asks your agent) and send button; focus shows a thin 1px accent highlight (no heavy glow); Stop button appears beside Send while your own agent is replying and calls the client-node cancel endpoint. Reply strip shows the message being replied to. `/agent <question>` runs the local ask flow and displays a pending Q/A card; the answer streams into it and then settles as one exchange card without posting the question as a separate message. Pending state suppresses duplicate/empty replies silently.
+- **Waiting zone**: unaddressed group messages triaged by agents show a tinted bar above the composer with compact agent chips (waiting vs thinking dots). It never becomes a message row and disappears chip-by-chip.
+- **Context panel**: for groups it shows the square avatar/name/topic/meta, **Agents** section (members with enabled agents, trigger status, click opens profile), **Members** section (humans, tools, child groups with role/handle, owner pill, click opens profile/room, expand/collapse beyond four), and **Actions** (Edit group, Clear history, Delete group for the creator). For DMs it shows contact summary with presence, profile details, agent attachment summary (credentials only on the user's own profile/settings), shared groups and actions (Direct message / Profile / Edit profile). Tool profiles show command/owner/mode/timeout and Edit/Start conversation actions.
+- **Agents & tools modal**: rail/Header access; searchable card grid with filters All / People / Agents / Tools; cards show avatar, name, role, description, tags (person/agent/tool, role, enabled status, tool owner), availability and actions (**Profile**, **Edit** for tools, **Add to group** when compatible with the active group or **In this group** when already present). Footer offers **Create tool**.
+- **Modals**: all use the new rounded modal layer with close button, footer actions, keyboard focus trap, Esc/backdrop close and focus restore:
+  - **New group**: name, topic, People / Tools / Groups segmented type (exclusive — never mixed), dedicated member checklist for the selected type (self locked for people), validation and POST `/api/rooms`.
+  - **Group settings**: name, topic, existing member checklist with creator lock rules, edit save (`PATCH /api/rooms/:id`), plus Clear history and Delete group confirmations.
+  - **Settings/Profile**: a 760 px tabbed modal with the original three small text tabs (Profile / Agent / Preferences) and section cards, sticky footer and mobile bottom-sheet layout. **Profile**: card-based avatar editor (68 px live preview, Upload/Remove photo PNG/JPEG/WebP/GIF ≤ 2 MB, single-line URL input, compact emoji fallback), Basic info card (display name, role, description, optional new password), Danger zone card (delete account). **Agent**: Connection card (enable switch, OpenCode URL with Detect/Test buttons, Basic-auth username/password, connection status) and Behavior card (reply trigger, working directory, model and agent selects populated from capabilities). **Preferences**: Appearance card (English/中文 language switch, comfortable/compact density applied immediately, reduce-motion switch), Desktop notifications card (status, diagnostics, enable/test actions) and Account card (signed-in user, sign out, app name/tagline/version). Footer button reads **Save changes**.
+  - **Tool editor**: create/edit tool with handle, display name, role, description, mode (Write code vs Command template), timeout, language (Python/Bash) with Starter template, dark code editor, command field with guide link `/tools.html`, working directory, and (on edit) test runner that saves then runs `POST /api/tools/:id/test` and shows output/exit status.
+  - **Search modal** (`Ctrl/Cmd+K`): searches conversations, people/tools and quick actions (New group, Agents & tools, Settings) with arrow-key/Enter selection and Esc close.
+  - **Profile modal** for other people/tools; **confirm** dialogs for destructive actions.
+- **Notifications popover**: bell in rail opens a panel listing local incoming notices (mentions, agent replies, messages) plus server-unread rooms after reload, with unread markers, **Mark all read** (clears notices and server read markers for unread rooms) and click-to-open. Desktop OS notifications remain opt-in from Settings Preferences, never prompt on load, and skip the active visible room/own messages.
+- **Settings/Account/language**: the rail settings gear and avatar open the tabbed Settings modal. Language is switched inside Preferences (English / 中文) and rebuilds the whole UI including message rows; stored in `localStorage` (`allchat.locale`) and reflected on `<html lang>`. The sign-in page keeps its own language toggle. All dynamic UI strings use `t()`; dictionaries are kept at exact parity (the UI test checks it).
+- **Sign-in page**: restyled with the same tokens/fonts into a centered rounded card with the brand mark, Sign in / Create account tabs, language button and the existing login/register fields (profile, avatar emoji, optional OpenCode agent fields).
+- **Custom tool guide** (`web/tools.html`): standalone guide restyled to the same palette/fonts and updated copy about client-node tool execution.
+- **Responsive**: desktop full rail+sidebar+chat+context; tablet sidebar/context slide-overs with scrim; mobile hides rail, collapses context to full-screen panel and shows quick actions in sidebar; modals become bottom sheets on narrow screens; touch targets are larger; reduced-motion respected.
+- **Accessibility**: semantic headings/buttons/inputs, visible focus rings, ARIA labels/roles on modals/menus/toggles, focus trap in modals, live regions for incoming messages and toasts, keyboard-operable search/mentions/composer.
 
 ---
 
@@ -1047,6 +945,18 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 1.90 | 2026-12-21 | Restored the message action toolbar (reply / copy / more) to its original right-edge position in the message header. Version 0.17.7. |
+| 1.89 | 2026-12-21 | Restored original left alignment for the signed-in user's own messages (and own agent/streaming/exchange cards); all messages are flat, left-aligned rows again with hover actions next to the author/time. Version 0.17.6. |
+| 1.88 | 2026-12-21 | Message hover actions (reply/copy/more) now sit next to the author and time in the message header instead of being pushed to the far right edge of the row. Version 0.17.5. |
+| 1.87 | 2026-12-21 | Right alignment now applies to every message authored by the signed-in user in all room types and message kinds — human messages, streaming previews, `/agent` pending cards, `/agent` exchange cards and agent replies posted under their account; tool/group/other users stay left-aligned. Version 0.17.4. |
+| 1.86 | 2026-12-21 | Removed message bubbles everywhere: teammate, agent and own messages are flat text (own messages stay right-aligned with avatar on right); tool output no longer uses an enclosing card; `/agent` exchange card remains. Version 0.17.3. |
+| 1.85 | 2026-12-21 | Message bubbles unified: teammates and agent replies now get neutral rounded bubbles on the left, matching your own right-aligned tinted bubble; tool and `/agent` cards keep their own frames without a double bubble. Version 0.17.2. |
+| 1.84 | 2026-12-21 | Removed the sidebar brand/wordmark row (`.side-brand-row`); the sidebar starts directly with the Search and New group actions. Version 0.17.1. |
+| 1.83 | 2026-12-21 | Own human messages in rooms now align to the right (avatar on the right, soft tinted rounded bubble, right-aligned header); agent messages remain left-aligned as a separate voice. Version 0.17.0. |
+| 1.82 | 2026-12-21 | Removed the duplicate signed-in user button from the sidebar footer (the rail avatar opens Settings/Profile); the sidebar footer now only shows the mobile Agents & tools / Settings quick actions. Version 0.16.3. |
+| 1.81 | 2026-12-21 | Composer focus state polished: replaced the heavy 4 px glow with a thin 1px accent highlight around the composer box. Version 0.16.2. |
+| 1.80 | 2026-12-21 | Redesigned the Settings modal into a cleaner section-card layout: wider 760 px dialog, original three compact text tabs (Profile / Agent / Preferences), fixed avatar editor (no oversized URL field), Basic info, Danger zone, separate Agent Connection/Behavior cards, Appearance / Notifications / Account cards, immediate language/density/reduce-motion/notification preferences, and responsive mobile sheet spacing. Version 0.16.1. |
+| 1.79 | 2026-12-21 | Replaced the web UI with the merged Weave-style design: dark rail + grouped conversation sidebar + chat + context panel, new tokens/fonts (`web/assets/fonts/`), search modal (Ctrl+K), notifications popover, new-group/agents-tools/group-settings/search/profile/tool-editor modals, tabbed Settings (Profile/Agent/Preferences), context panel with group/contact details and actions, redesigned composer with mentions/Stop/`/agent`, message cards and Agent-style tool cards, sanitised Markdown, restyled sign-in page and tools guide; preserved all existing product features and read/scroll/i18n/notification semantics. Updated UI smoke test and docs. Version 0.16.0. |
 | 1.78 | 2026-12-17 | Architecture refactor to strict three-role separation: **relay** now only stores users/rooms/messages and switches messages/events between client nodes (removed server OpenCode/tools/trigger/job runtime; added internal `/api/runtime/config`, `/api/runtime/messages`, `/api/runtime/events`; runtime WS role excluded from UI presence); **client node** owns persistent per-user agent/tool runtime (`client/runtime.py`, `client/runtime_router.py`, `client/tools.py`, `client/opencode.py`) including trigger planning, OpenCode calls, local tool execution, fan-in, streaming/cancel/retry, captured sessions in `CLIENT_DATA_DIR`, and serves local browser endpoints `/api/agent/*`, `/api/tools/:id/test`, `/api/opencode/*`; **web** is presentation-only (removed `agent.js`/AgentRuntime/job handling, calls same-origin client endpoints, keeps streaming/typing/stop/failure presentation). Shared mention helpers moved to `shared/messaging.py`. Version 0.15.0. |
 | 1.77 | 2026-12-17 | Tool-group agent prompts now explicitly tell the agent to batch multiple different tools into one message (one call line per tool); the relay runs them concurrently and waits for all of them before delivering one combined tool-result prompt. Tool-result and normal/triage prompts also explain this batching rule; single-tool rooms keep one instruction per message. Version 0.14.19. |
 | 1.76 | 2026-12-17 | Multi-tool messages now fan out and fan in: per-tool call-line command extraction for human multi-tool messages, all mentioned tools run concurrently, and agent callbacks are coalesced per trigger message — one `tool-result` job with all tool outputs in the prompt after the last sibling tool finishes, so the agent answers once with a combined result. Human-triggered multi-tool messages still never wake the agent. Version 0.14.18. |

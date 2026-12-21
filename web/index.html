@@ -1,76 +1,123 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#ffffff" />
-    <title>AllChat · humans, agents & tools</title>
-    <link rel="alternate icon" href="/icon-192.png" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6fed'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%232f6fed'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%232f6fed'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/css/styles.css?v=0.15.0" />
-  </head>
-  <body>
-    <div class="app" id="app">
-      <aside class="sidebar" id="sidebar">
-        <nav class="rail" id="rail" data-i18n-aria="sidebar.sections" aria-label="Sidebar sections">
-          <button class="rail-avatar" id="rail-avatar" type="button" title="Profile" aria-label="Profile"></button>
-          <div class="rail-group">
-            <button class="rail-btn" id="rail-chats" type="button" title="Chats" aria-label="Chats" data-i18n-title="sidebar.chats" data-i18n-aria="sidebar.chats"></button>
-            <button class="rail-btn" id="rail-contacts" type="button" title="Contacts" aria-label="Contacts" data-i18n-title="sidebar.contacts" data-i18n-aria="sidebar.contacts"></button>
-            <button class="rail-btn" id="new-room-btn" type="button" title="New conversation" aria-label="New conversation" data-i18n-title="sidebar.newConversation" data-i18n-aria="sidebar.newConversation"></button>
-          </div>
-          <button class="rail-btn rail-settings" id="rail-settings" type="button" title="Settings" aria-label="Settings" data-i18n-title="settings.title" data-i18n-aria="settings.title"></button>
-        </nav>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f8ff">
+  <meta name="description" content="AllChat — humans, their agents and tools in one clean team room.">
+  <title>AllChat · humans, agents & tools</title>
+  <link rel="alternate icon" href="/icon-192.png">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232563eb'/%3E%3Cpath d='M18 22h28a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H32l-9 7v-7h-5a6 6 0 0 1-6-6V28a6 6 0 0 1 6-6z' fill='white'/%3E%3Ccircle cx='26' cy='34' r='3' fill='%232563eb'/%3E%3Ccircle cx='38' cy='34' r='3' fill='%232563eb'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/css/styles.css?v=0.17.7">
+</head>
+<body>
+<svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.6 7.6 0 0 1-11.2 6.7L4 19.6l1.4-4.5A7.6 7.6 0 1 1 20 11.5Z"/><path d="M8.5 10h7M8.5 13.2h4.5"/></symbol>
+    <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="3.2"/><path d="M12 4.2V8"/><circle cx="12" cy="3.4" r="1"/><path d="M9 12.8v1.4M15 12.8v1.4M9.5 16.3h5"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9.2a6 6 0 0 0-12 0c0 4.6-2 5.8-2 5.8h16s-2-1.2-2-5.8Z"/><path d="M10 19a2.2 2.2 0 0 0 4 0"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5M12 14.5v2"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><ellipse cx="12" cy="12" rx="3.6" ry="8"/><path d="M4 12h16"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M15.5 20v-1.8a3.7 3.7 0 0 0-3.7-3.7H6.7A3.7 3.7 0 0 0 3 18.2V20"/><circle cx="9.2" cy="7.5" r="3.5"/><path d="M21 20v-1.8a3.7 3.7 0 0 0-2.8-3.6M15.6 4.2a3.5 3.5 0 0 1 0 6.7"/></symbol>
+    <symbol id="i-at" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.6"/><path d="M15.6 8.5v4.6a2.6 2.6 0 0 0 5.1.8A9 9 0 1 0 16.6 19"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9.5 7 5 11.5l4.5 4.5"/><path d="M5 11.5h8.2a5.8 5.8 0 0 1 5.8 5.8V19"/></symbol>
+    <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M8.6 14.2a4.3 4.3 0 0 0 6.8 0"/><path d="M9 9.6h.01M15 9.6h.01" stroke-width="2.2"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M20 4 3.8 10.6l6.5 2.8L13 19.8 20 4Z"/><path d="m10.3 13.4 4.2-4.2"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m20 11.5-7.8 7.8a4.6 4.6 0 0 1-6.5-6.5l8.2-8.2a3.1 3.1 0 0 1 4.4 4.4l-8 8a1.6 1.6 0 0 1-2.2-2.2l7.3-7.3"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4.5h6l-.8 5.1 3 3.1v1.8H6.8v-1.8l3-3.1L9 4.5Z"/><path d="M12 14.5v5"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.8h6.5L18 8.3v11.2a1.2 1.2 0 0 1-1.2 1.2H7a1.2 1.2 0 0 1-1.2-1.2V5A1.2 1.2 0 0 1 7 3.8Z"/><path d="M13.5 3.8v4.5H18M8.5 12h6M8.5 15.5h4"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.5 13.5a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.3 1.3"/><path d="M13.5 10.5a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1.3-1.3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 6.8"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="m8.2 12.3 2.6 2.6 5-5.4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7M6.5 7l.8 11.8A1.2 1.2 0 0 0 8.5 20h7a1.2 1.2 0 0 0 1.2-1.2L17.5 7M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6.5 4.5h11v15l-5.5-3.8-5.5 3.8v-15Z"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m11 3.5 1.6 4.9 4.9 1.6-4.9 1.6L11 16.5l-1.6-4.9L4.5 10l4.9-1.6L11 3.5Z"/><path d="m18.5 14 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><path d="m3.5 6.3.9.9 1.8-1.9M3.5 11.8l.9.9 1.8-1.9M3.5 17.3l.9.9 1.8-1.9"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.5 5.5l-3 13"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16"/><path d="M7 16.5v-4M12 16.5V7.5M17 16.5v-6.5" stroke-width="2.3"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M4 6h8M8 4v2c0 4-2 6.8-5 8.2M6 10.3c1.7 2.6 3.8 4.2 6 5"/><path d="m13 19 3.2-7.2L19.5 19M14.2 16.4h4"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="0.9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="4" y="4.5" width="16" height="4.5" rx="1.2"/><path d="M5.5 9v9.2a1.3 1.3 0 0 0 1.3 1.3h10.4a1.3 1.3 0 0 0 1.3-1.3V9M9.5 13h5"/></symbol>
+  </svg>
 
-        <div class="sidebar-main">
-          <div class="sidebar-body">
-            <nav class="room-list" id="room-list" data-i18n-aria="sidebar.conversations" aria-label="Conversations"></nav>
-            <div class="contacts-pane" id="contacts-pane" hidden>
-              <div class="contacts-head">
-                <span class="contacts-heading" data-i18n="sidebar.contacts">Contacts</span>
-                <div class="contacts-actions">
-                  <button class="btn small" id="add-tool-btn" type="button" data-i18n="sidebar.addTool">+ Tool</button>
-                </div>
-              </div>
-              <div class="contact-list" id="contact-list" data-i18n-aria="common.participants" aria-label="People and tools"></div>
+  <div class="app" id="app" data-od-id="app-shell">
+    <aside class="rail" id="rail" aria-label="Main navigation" data-od-id="nav-rail">
+      <button type="button" class="rail-brand" data-action="go-home" aria-label="AllChat · home" data-tip="AllChat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-6l-5 4v-4H5a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3Z" fill="currentColor"/><circle cx="8.6" cy="12.5" r="1.35" fill="var(--accent)"/><circle cx="12" cy="12.5" r="1.35" fill="var(--accent)"/><circle cx="15.4" cy="12.5" r="1.35" fill="var(--accent)"/></svg>
+      </button>
+      <nav class="rail-nav" aria-label="Sections">
+        <button type="button" class="rail-btn is-active" id="rail-chats" data-action="rail-chats" data-od-id="rail-chats" aria-label="Chats" aria-current="page" data-tip="Chats"><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg></button>
+        <button type="button" class="rail-btn" id="rail-agents" data-action="open-agents" data-od-id="rail-agents" aria-label="Agents &amp; tools" data-tip="Agents &amp; tools"><svg class="icon" aria-hidden="true"><use href="#i-bot"></use></svg></button>
+        <button type="button" class="rail-btn" id="rail-notices" data-action="toggle-notices" data-od-id="rail-notices" aria-label="Notifications" data-tip="Notifications"><svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg><span class="rail-dot" id="noticeDot" hidden></span></button>
+      </nav>
+      <div class="rail-foot">
+        <button type="button" class="rail-btn" id="rail-settings" data-action="open-settings" data-od-id="rail-settings" aria-label="Settings" data-tip="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg></button>
+        <button type="button" class="rail-avatar" id="railAvatar" data-action="open-settings" aria-label="Profile" data-tip="Profile"></button>
+      </div>
+    </aside>
+
+    <aside class="sidebar" id="sidebar" aria-label="Conversations" data-od-id="conversation-sidebar">
+      <div class="side-head">
+        <button type="button" class="search-trigger" id="open-search" data-action="open-search" data-od-id="open-search" aria-label="Search conversations and people">
+          <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span data-i18n="sidebar.search">Search conversations and people</span><kbd>Ctrl K</kbd>
+        </button>
+        <button type="button" class="new-group-btn" id="new-room-btn" data-action="open-create-group" data-od-id="create-group-button">
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span data-i18n="room.new">New group</span>
+        </button>
+      </div>
+      <div class="side-scroll" id="sideList"></div>
+      <div class="side-foot" id="sideFoot"></div>
+    </aside>
+
+    <main class="chat" id="chat" aria-label="Current conversation" data-od-id="chat-main">
+      <header class="chat-head" id="chatHead" data-od-id="chat-header"></header>
+      <div class="pin-bar" id="pinBar" data-od-id="pinned-bar" hidden></div>
+      <div class="msg-scroll" id="msgScroll">
+        <div class="msg-list" id="msgList" aria-live="off"></div>
+      </div>
+      <button class="jump-latest" id="jump-latest" type="button" hidden></button>
+      <div class="composer-wrap" data-od-id="message-composer">
+        <div class="triage-bar" id="triage-bar" hidden aria-live="polite"></div>
+        <div class="composer" id="composer">
+          <div class="reply-strip" id="replyStrip" hidden></div>
+          <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention a member or tool" hidden></div>
+          <textarea id="composerInput" rows="1" maxlength="20000" placeholder="Message…" aria-label="Message" data-od-id="composer-input"></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <button type="button" class="tool-btn has-tip" id="open-mention" data-action="open-mention" aria-label="Mention a member or tool" data-tip="Mention"><svg class="icon" aria-hidden="true"><use href="#i-at"></use></svg></button>
+              <span class="composer-hint" data-i18n-html="chat.enterToSend"><b>Enter</b> to send · <b>Shift+Enter</b> new line</span>
+            </div>
+            <div class="composer-actions">
+              <button id="agent-stop-btn" class="stop-btn" type="button" hidden data-i18n="agents.stop">Stop</button>
+              <button type="button" class="send-btn" id="sendBtn" data-action="send-message" aria-label="Send message" data-od-id="send-button" disabled><svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg></button>
             </div>
           </div>
         </div>
-      </aside>
+      </div>
+    </main>
 
-      <main class="chat" id="chat">
-        <section class="profile-pane" id="profile-pane" hidden></section>
-        <header class="chat-header" id="chat-header"></header>
-        <div class="message-scroll" id="message-scroll">
-          <div class="message-list" id="message-list"></div>
-        </div>
-        <button class="jump-latest" id="jump-latest" type="button" hidden></button>
-        <div class="composer-wrap">
-          <div class="triage-bar" id="triage-bar" hidden aria-live="polite" data-i18n-aria="triage.title"></div>
-          <div class="reply-bar" id="reply-bar" hidden></div>
-          <div class="mention-pop" id="mention-pop" hidden role="listbox"></div>
-          <div class="composer" id="composer-box">
-            <textarea id="composer" rows="1" data-i18n-placeholder="chat.messagePlaceholder" placeholder="Message…" maxlength="20000"></textarea>
-          </div>
-          <div class="composer-tip">
-            <span data-i18n-html="chat.enterToSend"><b>Enter</b> to send · <b>Shift+Enter</b> new line</span>
-            <div class="composer-tip-actions">
-              <button id="agent-stop-btn" class="agent-stop-btn" type="button" hidden data-i18n-title="agents.stopReply" data-i18n="agents.stop" title="Stop agent reply">Stop</button>
-            </div>
-          </div>
-        </div>
-      </main>
+    <aside class="context" id="context" aria-label="Context panel" data-od-id="context-panel"></aside>
+  </div>
 
-      <aside class="drawer" id="drawer" hidden data-i18n-aria="room.info" aria-label="Room info"></aside>
-    </div>
+  <div class="scrim" id="scrim" data-action="close-layers" aria-hidden="true"></div>
+  <div class="popover-root" id="popoverRoot"></div>
+  <div class="notice-popover" id="noticePopover" role="dialog" aria-label="Notifications" hidden></div>
+  <div id="modalRoot"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div id="live-region" class="sr-only" aria-live="polite"></div>
 
-    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
-    <div id="modal-root"></div>
-    <div id="toast-root" class="toast-root" aria-live="polite"></div>
-    <div id="live-region" class="sr-only" aria-live="polite"></div>
-
-    <script src="/vendor/marked.min.js"></script>
-    <script src="/vendor/purify.min.js"></script>
-    <script type="module" src="/js/app.js?v=0.15.0"></script>
-  </body>
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script type="module" src="/js/app.js?v=0.17.7"></script>
+</body>
 </html>
