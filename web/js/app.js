@@ -127,7 +127,7 @@ function toneFor(value) {
   const text = String(value || 'allchat');
   let hash = 0;
   for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-  return ['blue', 'sky', 'ink', 'green', 'amber', 'rose'][hash % 6];
+  return ['blue', 'sky', 'violet', 'green', 'amber', 'rose'][hash % 6];
 }
 
 function shortOf(name, kind = '') {
@@ -275,7 +275,7 @@ function newClientId() {
 }
 
 function avatarHtml(user, { size = '', square = false, extra = '' } = {}) {
-  if (!user) return `<span class="avatar ${size} tone-ink ${extra}" aria-hidden="true">?</span>`;
+  if (!user) return `<span class="avatar ${size} tone-violet ${extra}" aria-hidden="true">?</span>`;
   const classes = ['avatar', size, square || user.kind === 'tool' ? 'square' : '', `tone-${toneFor(user.id || user.displayName)}`, extra].filter(Boolean).join(' ');
   const imageUrl = typeof user.avatar?.imageUrl === 'string' ? user.avatar.imageUrl.trim() : '';
   const emoji = user.avatar?.emoji || '';
@@ -294,7 +294,7 @@ function avatarWrapHtml(user, opts = {}) {
 }
 
 function roomAvatarHtml(room, { size = '', square = true } = {}) {
-  if (!room) return `<span class="avatar ${size} square tone-ink" aria-hidden="true">?</span>`;
+  if (!room) return `<span class="avatar ${size} square tone-violet" aria-hidden="true">?</span>`;
   if (room.type === 'dm') {
     const user = roomOtherUser(room);
     return avatarHtml(user || { id: room.id, displayName: room.name }, { size });
@@ -911,6 +911,7 @@ function markRoomRead(roomId, { immediate = false, at = null } = {}) {
   const timers = markRoomRead.timers || (markRoomRead.timers = new Map());
   const send = () => {
     timers.delete(roomId);
+    if (!state.rooms.has(roomId)) return;
     api(`/api/rooms/${encodeURIComponent(roomId)}/read`, { method: 'POST', body: { at: stamp } }).catch(() => {});
   };
   if (immediate) {
@@ -1919,7 +1920,7 @@ async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
     state.unread.set(roomId, 0);
     state.unreadAgent.delete(roomId);
     readMarkers.set(roomId, Date.now());
-    markRoomRead(roomId, { immediate: true });
+    if ((state.messages.get(roomId) || []).length > 0) markRoomRead(roomId, { immediate: true });
     renderMessages();
     scrollToBottom();
   }
@@ -1964,6 +1965,11 @@ function removeRoomLocally(roomId) {
   state.triage.delete(roomId);
   state.agentFailure.delete(roomId);
   readMarkers.delete(roomId);
+  const pendingRead = markRoomRead.timers?.get(roomId);
+  if (pendingRead) {
+    clearTimeout(pendingRead);
+    markRoomRead.timers.delete(roomId);
+  }
   for (const key of [...state.pendingAsk.keys()]) if (key.startsWith(`${roomId}:`)) state.pendingAsk.delete(key);
   for (const [key, delta] of [...state.deltas]) if (delta.roomId === roomId) state.deltas.delete(key);
   if (wasActive) {

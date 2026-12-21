@@ -1274,3 +1274,58 @@ button.member-row:hover { background: color-mix(in oklab, var(--surface) 60%, tr
 /* Restore original right-edge location of the message action toolbar */
 .msg .msg-actions,
 .msg-row-self .msg-actions { margin-left: auto; }
+
+/* Slightly larger avatars in the chat message list */
+.msg .avatar.msg-av { width: 42px; height: 42px; font-size: 14px; }
+.msg .avatar.msg-av.square { border-radius: 13px; }
+
+/* Deeper default avatar backgrounds with light foreground for clearer contrast */
+.avatar.tone-blue { background: #2f63d9; color: #fff; }
+.avatar.tone-sky { background: #0e86b3; color: #fff; }
+.avatar.tone-ink { background: #3d4a5c; color: #fff; }
+.avatar.tone-green { background: #1a7f55; color: #fff; }
+.avatar.tone-amber { background: #a45c0a; color: #fff; }
+.avatar.tone-rose { background: #b23a5c; color: #fff; }
+
+/* Avatar tone: no dark/gray/white defaults — deep vivid colours only */
+.avatar.tone-violet { background: #6d4bd8; color: #fff; }
+.avatar.tone-blue { background: #2f63d9; color: #fff; }
+.avatar.tone-sky { background: #0e86b3; color: #fff; }
+.avatar.tone-green { background: #1a7f55; color: #fff; }
+.avatar.tone-amber { background: #a45c0a; color: #fff; }
+.avatar.tone-rose { background: #b23a5c; color: #fff; }
+
+/* Medium-rich avatar tones: deeper than pastel, lighter than dark fills */
+.avatar.tone-blue { background: #bcd4ff; color: #163a8a; }
+.avatar.tone-sky { background: #b8e4f4; color: #0a4f6a; }
+.avatar.tone-violet { background: #d6c9ff; color: #432a9c; }
+.avatar.tone-green { background: #bdebd3; color: #0d5c3d; }
+.avatar.tone-amber { background: #fbe0ac; color: #6f4300; }
+.avatar.tone-rose { background: #fbc7d5; color: #7d1c39; }
+
+/* Whisper-subtle gradient on avatar tone backgrounds (barely noticeable depth) */
+.avatar.tone-blue { background: linear-gradient(145deg, #c0d7ff 0%, #b8d1ff 100%); color: #163a8a; }
+.avatar.tone-sky { background: linear-gradient(145deg, #bce8f6 0%, #b1e0f3 100%); color: #0a4f6a; }
+.avatar.tone-violet { background: linear-gradient(145deg, #d9ceff 0%, #d1c3ff 100%); color: #432a9c; }
+.avatar.tone-green { background: linear-gradient(145deg, #c1eed8 0%, #b7e8d0 100%); color: #0d5c3d; }
+.avatar.tone-amber { background: linear-gradient(145deg, #fce5b6 0%, #f9dca5 100%); color: #6f4300; }
+.avatar.tone-rose { background: linear-gradient(145deg, #fed0dc 0%, #fac4d3 100%); color: #7d1c39; }
+
+/* Avatar gradient: soft diagonal depth, visible at small sizes but still understated */
+.avatar.tone-blue { background: linear-gradient(135deg, #d2e2ff 0%, #bcd4ff 48%, #a9c7ff 100%); color: #163a8a; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+.avatar.tone-sky { background: linear-gradient(135deg, #d2eff9 0%, #b9e5f4 48%, #a3dbee 100%); color: #0a4f6a; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+.avatar.tone-violet { background: linear-gradient(135deg, #e6deff 0%, #d6c9ff 48%, #c4b2ff 100%); color: #432a9c; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+.avatar.tone-green { background: linear-gradient(135deg, #d4f3e3 0%, #bdebd3 48%, #a9e0c7 100%); color: #0d5c3d; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+.avatar.tone-amber { background: linear-gradient(135deg, #feefd0 0%, #fbe0ac 48%, #f4d094 100%); color: #6f4300; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+.avatar.tone-rose { background: linear-gradient(135deg, #ffdde6 0%, #fbc7d5 48%, #f2b3c7 100%); color: #7d1c39; box-shadow: inset 0 1px 0 rgba(255,255,255,.34); }
+
+/* Avatar gradient: gently visible top-left highlight to deeper bottom-right */
+.avatar.tone-blue { background: linear-gradient(135deg, #e2edff 0%, #bfd6ff 50%, #a5c3ff 100%); color: #163a8a; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+.avatar.tone-sky { background: linear-gradient(135deg, #e1f5fc 0%, #b6e3f3 50%, #99d5ec 100%); color: #0a4f6a; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+.avatar.tone-violet { background: linear-gradient(135deg, #eee7ff 0%, #d2c3ff 50%, #bca8ff 100%); color: #432a9c; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+.avatar.tone-green { background: linear-gradient(135deg, #e0f8ea 0%, #b8e8d0 50%, #9edcc4 100%); color: #0d5c3d; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+.avatar.tone-amber { background: linear-gradient(135deg, #fff3d8 0%, #f8dca6 50%, #eec985 100%); color: #6f4300; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+.avatar.tone-rose { background: linear-gradient(135deg, #ffe4ec 0%, #f7c3d3 50%, #eba6bf 100%); color: #7d1c39; box-shadow: inset 0 1px 0 rgba(255,255,255,.45); }
+
+/* Author name slightly larger than the message body for clearer hierarchy */
+.msg .msg-author { font-size: 15px; line-height: 1.35; }

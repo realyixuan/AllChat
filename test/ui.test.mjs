@@ -115,6 +115,7 @@ async function main() {
     page.on('console', (message) => {
       if (message.type() === 'error') pageErrors.push(message.text());
     });
+    page.on('response', (res) => { if (res.status() === 404) console.log('  · 404 URL:', res.url()); });
     await browser.defaultBrowserContext().overridePermissions(base, ['notifications']);
 
     // --- auth landing ---------------------------------------------------
