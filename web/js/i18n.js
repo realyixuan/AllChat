@@ -558,6 +558,10 @@ const en = {
   'settings.agentEnableDesc': 'Let your personal agent answer mentions and triage group messages.',
   'settings.signedInAs': 'Signed in as {name}',
   'settings.close': 'Close',
+  'settings.theme': 'Night mode',
+  'settings.themeLight': 'Light',
+  'settings.themeNight': 'Night',
+  'settings.themeHint': 'Use the dark night appearance.',
 
 };
 
@@ -1102,6 +1106,10 @@ const zh = {
   'settings.agentEnableDesc': '允许你的个人智能体响应 @ 提及并对群消息分诊。',
   'settings.signedInAs': '当前登录：{name}',
   'settings.close': '关闭',
+  'settings.theme': '夜间模式',
+  'settings.themeLight': '浅色',
+  'settings.themeNight': '夜间',
+  'settings.themeHint': '使用深色夜间外观。',
 
 };
 

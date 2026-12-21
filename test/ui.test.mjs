@@ -384,6 +384,14 @@ async function main() {
     check(/Signed in on this relay|Language|Desktop notifications/i.test(settingsText), 'preferences tab holds language and notification controls');
     check(/AllChat/.test(settingsText) && /v\d/.test(settingsText), 'settings shows app info and version');
     check(/Sign out/i.test(settingsText), 'settings offers sign out');
+    await page.evaluate(() => document.querySelector('#settingsTheme')?.click());
+    await sleep(200);
+    const darkSnapshot = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, bg: getComputedStyle(document.body).backgroundColor, fg: getComputedStyle(document.body).color }));
+    check(darkSnapshot.theme === 'dark' && darkSnapshot.bg !== 'rgb(245, 248, 255)', `night mode applies a dark theme (${JSON.stringify(darkSnapshot)})`);
+    await page.screenshot({ path: path.join(ARTIFACTS, 'allchat-ui-dark.png') });
+    await page.evaluate(() => document.querySelector('#settingsTheme')?.click());
+    await sleep(150);
+    check(await page.evaluate(() => document.documentElement.dataset.theme === 'light'), 'light theme restores cleanly');
     await page.evaluate(() => { const tab = [...document.querySelectorAll('.settings-tab')].find((node) => /Profile/i.test(node.textContent)); tab?.click(); });
     await page.click('#settingsForm button[type="submit"]');
     await page.waitForFunction(() => !document.querySelector('#settingsForm'), { timeout: 8_000 });

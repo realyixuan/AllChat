@@ -1329,3 +1329,275 @@ button.member-row:hover { background: color-mix(in oklab, var(--surface) 60%, tr
 
 /* Author name slightly larger than the message body for clearer hierarchy */
 .msg .msg-author { font-size: 15px; line-height: 1.35; }
+
+/* Discord-like message rhythm: clean sender line, compact text, grouped follow-ups */
+.msg { padding: 8px 10px 9px; margin: 0 -10px; border-radius: 10px; background: transparent; box-shadow: none; }
+.msg + .msg { margin-top: 2px; }
+.msg:hover, .msg:focus-within { background: color-mix(in oklab, var(--bg) 62%, transparent); }
+.msg.msg-row-self, .msg.msg-row-agent, .msg.msg-row-tool, .msg.msg-row-group,
+.msg.msg-row-self:hover, .msg.msg-row-agent:hover, .msg.msg-row-tool:hover, .msg.msg-row-group:hover { background: transparent; box-shadow: none; }
+.msg:hover, .msg:focus-within { background: color-mix(in oklab, var(--bg) 62%, transparent); }
+.msg .msg-head { position: static; min-height: 21px; margin-bottom: 2px; gap: 2px 6px; }
+.msg .msg-author { font-size: 16px; font-weight: 700; line-height: 1.3; letter-spacing: -0.005em; }
+.msg .msg-time { font-size: 10.5px; }
+.msg .msg-actions { position: absolute; top: 5px; right: 8px; margin-left: 0 !important; z-index: 4; }
+.msg .msg-body { margin-top: 0; }
+.msg .role-pill { height: 18px; padding: 0 5px; font-size: 10px; }
+.msg .you-pill { display: none; }
+.msg .msg-text, .msg .msg-body .md { font-size: 14px; line-height: 1.62; color: var(--fg-2); }
+
+/* Consecutive messages from the same speaker: indented, no repeated avatar/name */
+.msg.msg-cont { padding-top: 3px; margin-top: 0; }
+.msg.msg-cont .avatar { visibility: hidden; }
+.msg.msg-cont .msg-head { height: 0; min-height: 0; margin: 0; overflow: visible; }
+.msg.msg-cont .msg-head > :not(.msg-actions) { display: none; }
+.msg.msg-cont .msg-actions { top: -1px; }
+.msg.msg-cont .msg-main { padding-top: 0; }
+.msg.msg-cont .msg-body { padding-top: 0; }
+.msg.msg-cont .agent-card { margin-top: 3px; }
+
+/* Keep the hover toolbar compact and non-overlapping; on touch devices keep it inline */
+.msg { padding: 9px 10px 10px; }
+.msg .msg-head { margin-bottom: 3px; }
+.msg .msg-actions { top: 4px; padding: 1px; gap: 0; }
+.msg .msg-actions .act-btn { width: 26px; height: 26px; }
+.msg .msg-actions .act-btn .icon { width: 14px; height: 14px; }
+.msg.msg-cont .msg-actions { top: 2px; }
+@media (hover: none) {
+  .msg .msg-actions { position: static; margin-left: auto !important; opacity: 1; transform: none; pointer-events: auto; }
+  .msg.msg-cont .msg-head { height: auto; min-height: 26px; margin-bottom: 2px; }
+  .msg.msg-cont .msg-head > .msg-actions { display: flex; }
+}
+
+/* Uploaded photo avatars: always fit their tile (fix rail avatar natural-size overflow) */
+.rail-avatar { overflow: hidden; }
+.rail-avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block; }
+.avatar { overflow: hidden; }
+.avatar-wrap .presence { z-index: 1; }
+
+/* Own messages slightly more compact */
+.msg.msg-row-self { padding: 5px 10px 6px; }
+.msg.msg-row-self .msg-head { min-height: 19px; margin-bottom: 1px; }
+.msg.msg-row-self .msg-text, .msg.msg-row-self .msg-body .md { line-height: 1.52; }
+.msg.msg-row-self + .msg { margin-top: 0; }
+
+/* Own messages even a touch more compact; separate distinct speakers' messages with more air */
+.msg.msg-row-self { padding: 4px 10px 5px; }
+.msg.msg-row-self .msg-head { min-height: 18px; }
+.msg + .msg { margin-top: 8px; }
+.msg.msg-cont { margin-top: 0; }
+
+/* Restore airy line spacing inside own messages (slightly wider than others) */
+.msg.msg-row-self .msg-text,
+.msg.msg-row-self .msg-body .md { line-height: 1.68; }
+
+/* Chat-room layout: keep generous vertical gap between distinct message rows, including after own messages */
+.msg + .msg { margin-top: 10px; }
+.msg.msg-row-self + .msg { margin-top: 10px; }
+.msg + .msg.msg-cont,
+.msg.msg-row-self + .msg.msg-cont { margin-top: 0; }
+
+/* Typography: own messages use the same normal line height as every other message */
+.msg.msg-row-self .msg-text,
+.msg.msg-row-self .msg-body .md { line-height: 1.62; }
+
+/* Own messages: continue tightening the block so each one takes less vertical room */
+.msg.msg-row-self { padding: 2px 10px 3px; }
+.msg.msg-row-self .msg-head { min-height: 17px; margin-bottom: 0; }
+.msg.msg-row-self.msg-cont { padding-top: 1px; padding-bottom: 2px; }
+
+/* Narrow line spacing inside the signed-in user's own message text */
+.msg.msg-row-self .msg-text,
+.msg.msg-row-self .msg-body .md { line-height: 1.45; }
+.msg.msg-row-self .msg-body .md p { margin-bottom: 6px; }
+
+/* Narrow line spacing in all chat message content (user, agent, tool cards, exchange cards) */
+.msg .msg-text,
+.msg .msg-body .md,
+.msg .tool-body .md,
+.msg .agent-card .md { line-height: 1.45; }
+.msg .msg-body .md p,
+.msg .tool-body .md p,
+.msg .agent-card .md p { margin-bottom: 6px; }
+.msg .msg-body .md li,
+.msg .tool-body .md li,
+.msg .agent-card .md li { margin: 2px 0; }
+
+/* Minimum comfortable line spacing for all message content */
+.msg .msg-text,
+.msg .msg-body .md,
+.msg .tool-body .md,
+.msg .agent-card .md { line-height: 1.2; }
+.msg .msg-body .md p,
+.msg .tool-body .md p,
+.msg .agent-card .md p { margin: 2px 0; }
+.msg .msg-body .md li,
+.msg .tool-body .md li,
+.msg .agent-card .md li { margin: 0; }
+.msg .msg-body .md h1,
+.msg .msg-body .md h2,
+.msg .msg-body .md h3,
+.msg .msg-body .md h4 { margin: 4px 0 2px; line-height: 1.2; }
+.msg .msg-body .md pre,
+.msg .tool-body .md pre,
+.msg .agent-card .md pre { line-height: 1.3; margin: 4px 0 6px; }
+
+/* Enforce identical minimum line spacing for every message kind (own text had a higher-specificity override) */
+.msg.msg-row-self .msg-text,
+.msg.msg-row-self .msg-body .md,
+.msg .msg-text,
+.msg .msg-body .md,
+.msg .tool-body .md,
+.msg .agent-card .md,
+.msg .agent-card .ac-intro,
+.msg .agent-card .point-list p,
+.msg .agent-card .task-text,
+.msg .agent-card .agent-question { line-height: 1.2; }
+
+/* Uniform, minimal vertical margin between participants' message blocks for everyone */
+.msg, .msg.msg-row-self { padding: 3px 10px 4px; }
+.msg + .msg,
+.msg.msg-row-self + .msg { margin-top: 2px; }
+.msg + .msg.msg-cont,
+.msg.msg-row-self + .msg.msg-cont { margin-top: 0; }
+.msg.msg-row-self .msg-head { min-height: 21px; margin-bottom: 3px; }
+.msg.msg-row-self.msg-cont { padding-top: 2px; padding-bottom: 3px; }
+.msg.msg-row-self.msg-cont .msg-head { height: 0; min-height: 0; margin: 0; }
+
+/* ==========================================================================
+   Night mode (theme toggle in Settings → Preferences)
+   ========================================================================== */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0d131d;
+  --surface: #151e2b;
+  --surface-warm: #1d2a3e;
+  --fg: #e8eef8;
+  --fg-2: #c3cddb;
+  --muted: #8a97aa;
+  --meta: #7aa2ff;
+  --border: #2a374b;
+  --border-soft: #202b3c;
+  --accent: #5b8def;
+  --accent-on: #ffffff;
+  --accent-hover: color-mix(in oklab, var(--accent), white 8%);
+  --accent-active: color-mix(in oklab, var(--accent), black 8%);
+  --success: #22c55e;
+  --warn: #f59e0b;
+  --danger: #f87171;
+  --rail-bg: #090e16;
+  --surface-tint: color-mix(in oklab, var(--bg) 52%, var(--surface));
+  --surface-soft: color-mix(in oklab, var(--bg) 34%, var(--surface));
+  --danger-strong: #c53030;
+  --danger-strong-hover: #a82626;
+  --focus-ring: 0 0 0 4px rgba(91, 141, 239, 0.3);
+  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 18px 44px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+:root[data-theme="dark"] body { background: var(--bg); color: var(--fg); }
+:root[data-theme="dark"] .scrim { background: rgba(3, 7, 14, 0.64); }
+:root[data-theme="dark"] .modal-layer { background: rgba(3, 7, 14, 0.66); }
+:root[data-theme="dark"] .composer { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28); }
+:root[data-theme="dark"] .composer:focus-within { box-shadow: 0 0 0 1px color-mix(in oklab, var(--accent) 55%, transparent); }
+:root[data-theme="dark"] .has-tip::after { background: #0b1220; color: var(--fg); border: 1px solid var(--border); }
+:root[data-theme="dark"] .toast { background: #e8eef8; color: #101828; }
+:root[data-theme="dark"] .toast .icon { color: #101828; }
+:root[data-theme="dark"] .md pre,
+:root[data-theme="dark"] .md pre code { background: #0b111b; color: #e6ebf5; }
+:root[data-theme="dark"] .md code { background: #1b2637; border-color: #28364a; color: #dce5f2; }
+:root[data-theme="dark"] .md blockquote { background: color-mix(in oklab, var(--surface-warm) 60%, var(--surface)); }
+:root[data-theme="dark"] .md th { background: #1a2434; }
+:root[data-theme="dark"] .msg .msg-text,
+:root[data-theme="dark"] .msg .msg-body .md,
+:root[data-theme="dark"] .msg .msg-body .md p { color: var(--fg-2); }
+:root[data-theme="dark"] .msg-head { color: var(--fg); }
+:root[data-theme="dark"] .msg-author { color: var(--fg); }
+:root[data-theme="dark"] .msg-time { color: var(--muted); }
+:root[data-theme="dark"] .day-divider { color: var(--muted); }
+:root[data-theme="dark"] .day-divider::before,
+:root[data-theme="dark"] .day-divider::after { background: var(--border-soft); }
+:root[data-theme="dark"] .msg:hover,
+:root[data-theme="dark"] .msg:focus-within { background: color-mix(in oklab, var(--surface-warm) 45%, transparent); }
+:root[data-theme="dark"] .quote-block { background: color-mix(in oklab, var(--bg) 55%, var(--surface)); }
+:root[data-theme="dark"] .tool-card .tool-head { background: color-mix(in oklab, var(--bg) 55%, var(--surface)); border-color: var(--border-soft); border-left-color: color-mix(in oklab, var(--success) 38%, var(--border)); }
+:root[data-theme="dark"] .agent-card { background: color-mix(in oklab, var(--surface-warm) 34%, var(--surface)); }
+:root[data-theme="dark"] .pin-bar { background: color-mix(in oklab, var(--surface-warm) 40%, var(--surface)); }
+:root[data-theme="dark"] .rail { background: var(--rail-bg); color: color-mix(in oklab, var(--surface) 64%, var(--rail-bg)); }
+:root[data-theme="dark"] .rail-btn:hover,
+:root[data-theme="dark"] .rail-btn.is-active { background: color-mix(in oklab, var(--surface) 12%, transparent); color: #fff; }
+:root[data-theme="dark"] .rail-avatar { background: color-mix(in oklab, var(--surface) 88%, var(--accent)); color: color-mix(in oklab, var(--accent) 82%, var(--fg)); }
+:root[data-theme="dark"] .side-foot { background: color-mix(in oklab, var(--surface) 62%, var(--surface-tint)); }
+:root[data-theme="dark"] .side-quick button,
+:root[data-theme="dark"] .soft-btn,
+:root[data-theme="dark"] .new-group-btn,
+:root[data-theme="dark"] .search-trigger { background: color-mix(in oklab, var(--surface) 86%, var(--surface-tint)); }
+:root[data-theme="dark"] .search-trigger:hover,
+:root[data-theme="dark"] .new-group-btn:hover,
+:root[data-theme="dark"] .soft-btn:hover { background: color-mix(in oklab, var(--surface) 70%, var(--surface-warm)); }
+:root[data-theme="dark"] .conv-row:hover { background: color-mix(in oklab, var(--surface) 62%, transparent); }
+:root[data-theme="dark"] .conv-row.is-active { background: var(--surface); border-color: var(--border); }
+:root[data-theme="dark"] .search-input input { background: var(--bg); }
+:root[data-theme="dark"] .search-input input:focus { background: var(--surface); }
+:root[data-theme="dark"] .agent-option,
+:root[data-theme="dark"] .agent-mini,
+:root[data-theme="dark"] .role,
+:root[data-theme="dark"] .settings-card,
+:root[data-theme="dark"] .file-row:hover { background: var(--surface); }
+:root[data-theme="dark"] .settings-body { background: color-mix(in oklab, var(--bg) 52%, var(--surface)); }
+:root[data-theme="dark"] .settings-tabs { background: var(--bg); border-color: var(--border-soft); }
+:root[data-theme="dark"] .settings-tab.is-active { background: var(--surface); border-color: var(--border); color: var(--accent-hover); }
+:root[data-theme="dark"] .check-row:hover,
+:root[data-theme="dark"] .pick-option:hover { background: color-mix(in oklab, var(--bg) 34%, var(--surface)); }
+:root[data-theme="dark"] .check-row:has(input:checked),
+:root[data-theme="dark"] .pick-option:has(input:checked) { background: color-mix(in oklab, var(--accent) 14%, var(--surface)); border-color: color-mix(in oklab, var(--accent) 52%, var(--border)); }
+:root[data-theme="dark"] .choice-option { background: var(--surface); }
+:root[data-theme="dark"] .choice-option:hover { background: color-mix(in oklab, var(--bg) 40%, var(--surface)); }
+:root[data-theme="dark"] .choice-option:has(input:checked) { background: color-mix(in oklab, var(--accent) 13%, var(--surface)); }
+:root[data-theme="dark"] input[type="text"],
+:root[data-theme="dark"] input[type="search"],
+:root[data-theme="dark"] input:not([type]),
+:root[data-theme="dark"] input[type="url"],
+:root[data-theme="dark"] input[type="password"],
+:root[data-theme="dark"] input[type="number"],
+:root[data-theme="dark"] textarea,
+:root[data-theme="dark"] select { background: color-mix(in oklab, var(--surface) 86%, var(--bg)); border-color: var(--border); color: var(--fg); }
+:root[data-theme="dark"] input:focus,
+:root[data-theme="dark"] textarea:focus,
+:root[data-theme="dark"] select:focus { border-color: var(--accent); }
+:root[data-theme="dark"] .avatar-settings .avatar-url-input { background: color-mix(in oklab, var(--surface) 86%, var(--bg)); border-color: var(--border); color: var(--fg); }
+:root[data-theme="dark"] .status-pill.done { background: color-mix(in oklab, var(--success) 18%, var(--surface)); color: color-mix(in oklab, var(--success) 55%, var(--fg)); }
+:root[data-theme="dark"] .status-pill.pending { background: color-mix(in oklab, var(--warn) 18%, var(--surface)); color: color-mix(in oklab, var(--warn) 60%, var(--fg)); }
+:root[data-theme="dark"] .auth-body { background: radial-gradient(circle at 12% 10%, color-mix(in oklab, var(--accent) 16%, var(--bg)) 0, transparent 36%), radial-gradient(circle at 90% 90%, color-mix(in oklab, var(--accent) 12%, var(--bg)) 0, transparent 34%), var(--bg); }
+:root[data-theme="dark"] .auth-card { background: var(--surface); border-color: var(--border); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4); }
+:root[data-theme="dark"] .auth-tabs { background: var(--bg); border-color: var(--border-soft); }
+:root[data-theme="dark"] .auth-tab.is-active { background: var(--surface); color: var(--fg); }
+:root[data-theme="dark"] .auth-section { background: color-mix(in oklab, var(--bg) 45%, var(--surface)); border-color: var(--border-soft); }
+:root[data-theme="dark"] .auth-form input[type="text"],
+:root[data-theme="dark"] .auth-form input[type="password"],
+:root[data-theme="dark"] .auth-form input[type="url"] { background: color-mix(in oklab, var(--surface) 86%, var(--bg)); border-color: var(--border); color: var(--fg); }
+:root[data-theme="dark"] .seg-options { background: var(--bg); border-color: var(--border-soft); }
+:root[data-theme="dark"] .seg-option input:checked + span { background: var(--surface); color: var(--fg); }
+:root[data-theme="dark"] .agent-card.exchange-card .agent-question { background: color-mix(in oklab, var(--surface-warm) 50%, var(--surface)); border-color: var(--border-soft); color: var(--fg-2); }
+:root[data-theme="dark"] .tool-head .exit { color: color-mix(in oklab, var(--success) 60%, var(--fg)); }
+:root[data-theme="dark"] .tool-head .exit.fail { color: var(--danger); }
+:root[data-theme="dark"] .notice-item.is-unread { background: color-mix(in oklab, var(--accent) 12%, var(--surface)); }
+:root[data-theme="dark"] .notice-item.is-unread:hover { background: color-mix(in oklab, var(--accent) 16%, var(--surface)); }
+:root[data-theme="dark"] .notice-popover,
+:root[data-theme="dark"] .modal { background: var(--surface); border-color: var(--border); }
+:root[data-theme="dark"] .file-ico,
+:root[data-theme="dark"] .search-item-icon { background: var(--bg); border-color: var(--border-soft); }
+:root[data-theme="dark"] .search-item.is-selected { background: color-mix(in oklab, var(--accent) 16%, var(--surface)); }
+:root[data-theme="dark"] .ctx-tag { background: var(--bg); border-color: var(--border-soft); }
+:root[data-theme="dark"] .owner-pill,
+:root[data-theme="dark"] .you-pill { background: color-mix(in oklab, var(--accent) 16%, var(--surface)); border-color: color-mix(in oklab, var(--accent) 28%, var(--border)); color: var(--accent-hover); }
+:root[data-theme="dark"] .you-pill { display: none; }
+:root[data-theme="dark"] .btn-secondary { background: var(--surface); border-color: var(--border); color: var(--fg); }
+:root[data-theme="dark"] .btn-secondary:hover { background: color-mix(in oklab, var(--surface) 68%, var(--surface-warm)); border-color: var(--border); color: var(--fg); }
+:root[data-theme="dark"] .btn-soft,
+:root[data-theme="dark"] .add-agent-btn { background: color-mix(in oklab, var(--accent) 18%, var(--surface)); border-color: color-mix(in oklab, var(--accent) 30%, var(--border)); color: var(--accent-hover); }
+:root[data-theme="dark"] .btn-soft:hover,
+:root[data-theme="dark"] .add-agent-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 25%, var(--surface)); }
+:root[data-theme="dark"] .add-agent-btn:disabled { background: var(--bg); color: var(--muted); border-color: var(--border-soft); }
+:root[data-theme="dark"] .modal-foot { background: color-mix(in oklab, var(--bg) 45%, var(--surface)); }
+:root[data-theme="dark"] .jump-latest { background: var(--surface); border-color: color-mix(in oklab, var(--accent) 30%, var(--border)); color: var(--accent-hover); }
+:root[data-theme="dark"] .jump-latest:hover { background: color-mix(in oklab, var(--accent) 14%, var(--surface)); }

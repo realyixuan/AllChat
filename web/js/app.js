@@ -27,6 +27,7 @@ import { copyText, fmtDay, fmtRelative, fmtTime, previewText, startOfDay, toast 
 const LS_ROOM = 'allchat.room';
 const LS_DENSITY = 'allchat.density';
 const LS_REDUCE_MOTION = 'allchat.reduceMotion';
+const LS_THEME = 'allchat.theme';
 
 const state = {
   meId: null,
@@ -77,6 +78,11 @@ const ui = {
   previewBlob: null,
   density: localStorage.getItem(LS_DENSITY) === 'compact' ? 'compact' : 'comfortable',
   reduceMotion: localStorage.getItem(LS_REDUCE_MOTION) === '1',
+  theme: (() => {
+    const stored = localStorage.getItem(LS_THEME);
+    if (stored === 'dark' || stored === 'light') return stored;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  })(),
 };
 
 let socket = null;
@@ -339,6 +345,9 @@ function applyPreferences() {
   const app = $('#app');
   if (app) app.dataset.density = ui.density;
   document.documentElement.classList.toggle('reduce-motion', !!ui.reduceMotion);
+  document.documentElement.dataset.theme = ui.theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.style.colorScheme = ui.theme === 'dark' ? 'dark' : 'light';
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', ui.theme === 'dark' ? '#0d131d' : '#f5f8ff');
 }
 
 function syncLayout() {
@@ -543,7 +552,7 @@ function messageRowById(id) {
   return list.querySelector(`[data-id="${CSS.escape(id)}"]`);
 }
 
-function buildMessageRow(message) {
+function buildMessageRow(message, previous = null) {
   const groupAuthor = message.kind === 'group' ? resolveGroup(message.authorId) : null;
   const author = groupAuthor
     ? groupParticipant(groupAuthor)
@@ -555,8 +564,16 @@ function buildMessageRow(message) {
   const isTool = message.kind === 'tool';
   const isGroup = message.kind === 'group';
 
+  const grouped = Boolean(
+    previous &&
+    previous.authorId === message.authorId &&
+    previous.kind === message.kind &&
+    (previous.parentId || null) === (message.parentId || null) &&
+    startOfDay(previous.createdAt) === startOfDay(message.createdAt) &&
+    message.createdAt - previous.createdAt < 5 * 60 * 1000,
+  );
   const row = document.createElement('article');
-  row.className = `msg msg-row${self ? ' msg-row-self self' : ''}${isAgent ? ' dev' : ''}${selfChat && isAgent ? ' selfchat-agent' : ''}`;
+  row.className = `msg msg-row${self ? ' msg-row-self self' : ''}${isAgent ? ' dev' : ''}${selfChat && isAgent ? ' selfchat-agent' : ''}${grouped ? ' msg-cont' : ''}`;
   row.dataset.id = message.id;
   row.dataset.msgId = message.id;
 
@@ -569,15 +586,13 @@ function buildMessageRow(message) {
     : '';
 
   const rolePill = isAgent
-    ? `<span class="role-pill" title="${esc(message.meta?.agentName || t('chat.replyByAgent'))}">${esc(t('common.agent'))}${message.meta?.agentName ? ` · ${esc(message.meta.agentName)}` : ''}</span>`
+    ? `<span class="role-pill" title="${esc(message.meta?.agentName || t('chat.replyByAgent'))}">${esc(t('common.agent'))}</span>`
     : isTool
       ? `<span class="role-pill">${esc(t('common.tool'))}</span>`
       : isGroup
         ? `<span class="role-pill">${esc(t('common.group'))}</span>`
-        : !self && author.role
-          ? `<span class="role-pill">${esc(author.role)}</span>`
-          : '';
-  const youPill = self ? `<span class="you-pill">${esc(t('common.you'))}</span>` : '';
+        : '';
+  const youPill = '';
   const badges = isAgent ? `<span class="badge agent" style="display:none">${esc(t('chat.viaAgent'))}</span>` : '';
 
   let quoteHtml = '';
@@ -756,7 +771,7 @@ function appendMessageRows(fragment, messages, start, currentDay) {
     if (message.kind === 'system') {
       fragment.append(htmlToEl(`<div class="system-line">${icon('bot')}<span>${esc(message.text)}</span></div>`));
     } else {
-      fragment.append(buildMessageRow(message));
+      fragment.append(buildMessageRow(message, i > 0 ? messages[i - 1] : null));
     }
   }
   return day;
@@ -3042,6 +3057,10 @@ function settingsModal() {
               <div class="field"><label>${esc(t('settings.density'))}</label><div class="seg-options two"><label class="seg-option"><input type="radio" name="density" value="comfortable" ${ui.density === 'comfortable' ? 'checked' : ''}><span>${esc(t('settings.densityComfortable'))}</span></label><label class="seg-option"><input type="radio" name="density" value="compact" ${ui.density === 'compact' ? 'checked' : ''}><span>${esc(t('settings.densityCompact'))}</span></label></div><p class="field-hint">${esc(t('settings.densityHint'))}</p></div>
             </div>
             <div class="switch-row">
+              <div class="switch-copy"><strong>${esc(t('settings.theme'))}</strong><small>${esc(t('settings.themeHint'))}</small></div>
+              <label class="switch"><input type="checkbox" id="settingsTheme" ${ui.theme === 'dark' ? 'checked' : ''} aria-label="${esc(t('settings.theme'))}"><span class="switch-track"></span></label>
+            </div>
+            <div class="switch-row">
               <div class="switch-copy"><strong>${esc(t('settings.reduceMotion'))}</strong><small>${esc(t('settings.reduceMotionDesc'))}</small></div>
               <label class="switch"><input type="checkbox" id="settingsReduceMotion" ${ui.reduceMotion ? 'checked' : ''} aria-label="${esc(t('settings.reduceMotion'))}"><span class="switch-track"></span></label>
             </div>
@@ -3968,6 +3987,10 @@ function handleChange(event) {
   } else if (target.name === 'density') {
     ui.density = target.value === 'compact' ? 'compact' : 'comfortable';
     localStorage.setItem(LS_DENSITY, ui.density);
+    applyPreferences();
+  } else if (target.id === 'settingsTheme') {
+    ui.theme = target.checked ? 'dark' : 'light';
+    localStorage.setItem(LS_THEME, ui.theme);
     applyPreferences();
   }
 }
