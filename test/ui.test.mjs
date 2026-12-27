@@ -154,6 +154,7 @@ async function main() {
     // --- new shell layout ------------------------------------------------
     check((await page.$$('.conv-row')).length >= 3, 'seeded conversations are listed in the sidebar');
     check(await page.evaluate(() => Boolean(document.querySelector('#msgList') && document.querySelector('#context') && document.querySelector('#composerInput'))), 'new shell regions are present (sidebar, messages, composer, context)');
+    check(await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('16px "Inter"') && getComputedStyle(document.body).fontFamily.includes('Inter'); }), 'self-hosted Inter font is loaded');
     check(await page.evaluate(() => Boolean(document.querySelector('#context')?.innerText.trim())), 'context panel renders for the active conversation');
     check((await page.$$('.rail-btn')).length >= 3, 'left rail carries navigation');
     check(await page.evaluate(() => Boolean(document.querySelector('#pinBar') && !document.querySelector('#pinBar').hidden || document.querySelector('#pinBar').hidden)), 'pin bar is wired to the active room');
