@@ -197,7 +197,12 @@ def start_relay(*, port: int, data_dir: pathlib.Path, env: dict | None = None) -
 
 
 def start_client(
-    *, port: int, relay: str, token: str | None = None, data_dir: pathlib.Path | None = None
+    *,
+    port: int,
+    relay: str,
+    token: str | None = None,
+    data_dir: pathlib.Path | None = None,
+    env: dict | None = None,
 ) -> Process:
     if data_dir is None:
         import tempfile
@@ -212,6 +217,7 @@ def start_client(
         env={
             "CLIENT_DATA_DIR": str(data_dir),
             "ALLCHAT_DISABLE_AUTODETECT": "1",
+            **(env or {}),
         },
     )
 

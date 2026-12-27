@@ -19,8 +19,9 @@ main() {
   parse_common_args "$@"
 
   RELAY_URL="${RELAY_URL:-${ALLCHAT_RELAY:-http://127.0.0.1:8899}}"
+  CLIENT_DATA_DIR="${CLIENT_DATA_DIR:-/var/lib/allchat/client}"
   EXEC_START="${PREFIX}/.venv/bin/python -m client"
-  EXTRA_ENV=("ALLCHAT_RELAY=${RELAY_URL}")
+  EXTRA_ENV=("ALLCHAT_RELAY=${RELAY_URL}" "CLIENT_DATA_DIR=${CLIENT_DATA_DIR}")
   if [[ -n "$CLIENT_TOKEN" ]]; then
     EXTRA_ENV+=("ALLCHAT_CLIENT_TOKEN=${CLIENT_TOKEN}")
   fi
@@ -40,6 +41,8 @@ main() {
   fi
 
   ensure_service_user
+  step "Preparing client data directory ${CLIENT_DATA_DIR}"
+  install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CLIENT_DATA_DIR"
   copy_project "$SOURCE_DIR"
   install_dependencies
 

@@ -318,34 +318,42 @@ def grep_command(args: list[str]) -> None:
         raise ToolError(f"No such path: {args[1] if len(args) > 1 else '.'}")
     matches = 0
     files_seen = 0
+
+    def scan(candidate: Path) -> None:
+        nonlocal matches, files_seen
+        files_seen += 1
+        try:
+            if candidate.stat().st_size > MAX_GREP_BYTES:
+                return
+            raw = candidate.read_bytes()
+            if b"\x00" in raw:
+                return
+            text = raw.decode("utf-8", "replace")
+        except OSError:
+            return
+        for number, line in enumerate(text.splitlines(), 1):
+            if pattern.search(line):
+                print(f"{rel(candidate)}:{number}: {line[:300]}")
+                matches += 1
+                if matches >= MAX_GREP_MATCHES:
+                    return
+
     print(f"### `/{pattern_text}/`")
     print("````text")
-    for root, dirs, names in os.walk(target):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(root) / d).is_symlink())
-        for name in sorted(names):
-            candidate = Path(root) / name
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            files_seen += 1
-            if files_seen > MAX_GREP_FILES or matches >= MAX_GREP_MATCHES:
+    if target.is_file():
+        scan(target)
+    else:
+        for root, dirs, names in os.walk(target):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(root) / d).is_symlink())
+            for name in sorted(names):
+                candidate = Path(root) / name
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                if files_seen >= MAX_GREP_FILES or matches >= MAX_GREP_MATCHES:
+                    break
+                scan(candidate)
+            if files_seen >= MAX_GREP_FILES or matches >= MAX_GREP_MATCHES:
                 break
-            try:
-                if candidate.stat().st_size > MAX_GREP_BYTES:
-                    continue
-                raw = candidate.read_bytes()
-                if b"\x00" in raw:
-                    continue
-                text = raw.decode("utf-8", "replace")
-            except OSError:
-                continue
-            for number, line in enumerate(text.splitlines(), 1):
-                if pattern.search(line):
-                    print(f"{rel(candidate)}:{number}: {line[:300]}")
-                    matches += 1
-                    if matches >= MAX_GREP_MATCHES:
-                        break
-        if files_seen > MAX_GREP_FILES or matches >= MAX_GREP_MATCHES:
-            break
     if not matches:
         print("No matches.")
     print("````")

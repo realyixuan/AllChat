@@ -157,6 +157,13 @@ class FilesToolTest(unittest.TestCase):
         result = self.run_tool("grep nomatch src")
         self.assertIn("No matches", result.stdout)
 
+    def test_grep_on_a_single_file(self):
+        (self.root / "one.txt").write_text("first\nsecond TODO\n", encoding="utf-8")
+        result = self.run_tool("grep TODO one.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("one.txt:2: second TODO", result.stdout)
+        self.assertNotIn("No matches", result.stdout)
+
     def test_unknown_command(self):
         result = self.run_tool("frobnicate")
         self.assertEqual(result.returncode, 1)

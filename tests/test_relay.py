@@ -2259,5 +2259,188 @@ class ReadStateTest(unittest.TestCase):
         status, _, _ = self.alice.post("/api/rooms/r_missing/read", json={"at": 1})
         self.assertEqual(status, 404)
 
+
+class BugfixRegressionTest(unittest.TestCase):
+    """Regression coverage for privacy, validation and lifecycle fixes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.relay = start_relay(port=cls.port, data_dir=pathlib.Path(cls.tmp.name))
+        wait_health(cls.base)
+        cls.alice = Api(cls.base)
+        cls.alice.register(handle="fixalice")
+        cls.bob = Api(cls.base)
+        cls.bob.register(handle="fixbob")
+        cls.carol = Api(cls.base)
+        cls.carol.register(handle="fixcarol")
+
+    @classmethod
+    def tearDownClass(cls):
+        for api in (cls.alice, cls.bob, cls.carol):
+            api.close()
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def test_dm_members_cannot_be_swapped(self):
+        status, body, _ = self.alice.post(
+            "/api/rooms",
+            json={"type": "dm", "memberIds": [self.alice.user["id"], self.bob.user["id"]]},
+        )
+        self.assertIn(status, (200, 201), body)
+        room_id = body["room"]["id"]
+        self.alice.post(f"/api/rooms/{room_id}/messages", json={"text": "private detail"})
+
+        status, error, _ = self.alice.patch(
+            f"/api/rooms/{room_id}",
+            json={"memberIds": [self.alice.user["id"], self.carol.user["id"]]},
+        )
+        self.assertEqual(status, 400, error)
+        self.assertIn("DM", error["error"]["message"])
+        self.assertEqual(self.carol.get(f"/api/rooms/{room_id}/messages")[0], 404)
+        self.assertEqual(self.bob.get(f"/api/rooms/{room_id}/messages")[0], 200)
+
+    def test_avatar_is_kept_while_another_user_references_it(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        status, uploaded, _ = self.alice.post(
+            "/api/avatars", content=png, headers={"content-type": "image/png"}
+        )
+        self.assertEqual(status, 201, uploaded)
+        url = uploaded["url"]
+
+        self.assertEqual(self.alice.patch(f"/api/users/{self.alice.user['id']}", json={"avatar": {"imageUrl": url}})[0], 200)
+        self.assertEqual(self.bob.patch(f"/api/users/{self.bob.user['id']}", json={"avatar": {"imageUrl": url}})[0], 200)
+        self.assertEqual(self.bob.patch(f"/api/users/{self.bob.user['id']}", json={"avatar": {"imageUrl": ""}})[0], 200)
+        # Alice still uses the file, so Bob clearing his avatar must not delete it.
+        self.assertEqual(self.alice.get(url)[0], 200)
+        self.assertEqual(self.alice.patch(f"/api/users/{self.alice.user['id']}", json={"avatar": {"imageUrl": ""}})[0], 200)
+        self.assertEqual(self.alice.get(url)[0], 404)
+
+    def test_group_handle_cannot_be_reused_as_user_or_tool_handle(self):
+        tag = f"gh{time.time_ns() % 10_000_000}"
+        status, body, _ = self.alice.post(
+            "/api/rooms",
+            json={
+                "name": tag,
+                "memberIds": [self.alice.user["id"], self.bob.user["id"]],
+            },
+        )
+        self.assertEqual(status, 201, body)
+        handle = body["room"]["handle"]
+        self.assertTrue(handle)
+
+        newcomer = Api(self.base)
+        try:
+            status, error, _ = newcomer.post(
+                "/api/auth/register",
+                json={"handle": handle, "password": DEMO_PASSWORD},
+            )
+            self.assertEqual(status, 409, error)
+        finally:
+            newcomer.close()
+        status, error, _ = self.alice.post(
+            "/api/users",
+            json={"kind": "tool", "handle": handle, "tool": {"command": "true"}},
+        )
+        self.assertEqual(status, 409, error)
+
+    def test_malformed_field_types_are_rejected_with_400(self):
+        status, body, _ = self.alice.post(
+            "/api/rooms",
+            json={"name": f"shape-{time.time_ns()}", "memberIds": [self.alice.user["id"], self.bob.user["id"]]},
+        )
+        self.assertEqual(status, 201, body)
+        room_id = body["room"]["id"]
+
+        self.assertEqual(
+            self.alice.post(f"/api/rooms/{room_id}/messages", json={"text": "hi", "meta": "x"})[0], 400
+        )
+        self.assertEqual(
+            self.alice.patch(f"/api/users/{self.alice.user['id']}", json={"avatar": "x"})[0], 400
+        )
+        self.assertEqual(
+            self.alice.patch(f"/api/users/{self.alice.user['id']}", json={"agent": "x"})[0], 400
+        )
+        self.assertEqual(
+            self.alice.patch(f"/api/users/{self.alice.user['id']}", json={"tool": "x"})[0], 400
+        )
+        self.assertEqual(
+            self.alice.post(
+                "/api/users",
+                json={"kind": "tool", "handle": f"to{time.time_ns() % 10_000_000}", "tool": {"command": "true", "timeoutMs": "abc"}},
+            )[0],
+            400,
+        )
+        newcomer = Api(self.base)
+        try:
+            self.assertEqual(
+                newcomer.post(
+                    "/api/auth/register",
+                    json={"handle": f"reg{time.time_ns() % 10_000_000}", "password": DEMO_PASSWORD, "avatar": "x"},
+                )[0],
+                400,
+            )
+        finally:
+            newcomer.close()
+
+    def test_read_markers_are_not_exposed_to_other_users(self):
+        status, body, _ = self.alice.post(
+            "/api/rooms",
+            json={"name": f"reads-{time.time_ns()}", "memberIds": [self.alice.user["id"], self.bob.user["id"]]},
+        )
+        self.assertEqual(status, 201, body)
+        self.bob.post(f"/api/rooms/{body['room']['id']}/read", json={"at": int(time.time() * 1000)})
+        _, boot, _ = self.alice.get("/api/bootstrap")
+        bob_view = next(user for user in boot["users"] if user["id"] == self.bob.user["id"])
+        self.assertNotIn("reads", bob_view)
+        _, listing, _ = self.alice.get("/api/users")
+        self.assertTrue(all("reads" not in user for user in listing["users"]))
+
+    def test_deleting_an_account_hands_groups_to_a_remaining_member(self):
+        owner = Api(self.base)
+        try:
+            owner.register(handle=f"own{time.time_ns() % 10_000_000}")
+            status, body, _ = owner.post(
+                "/api/rooms",
+                json={
+                    "name": f"handoff-{time.time_ns()}",
+                    "memberIds": [owner.user["id"], self.bob.user["id"]],
+                },
+            )
+            self.assertEqual(status, 201, body)
+            room_id = body["room"]["id"]
+            self.assertEqual(owner.delete(f"/api/users/{owner.user['id']}")[0], 200)
+            _, rooms, _ = self.bob.get("/api/rooms")
+            room = next(room for room in rooms["rooms"] if room["id"] == room_id)
+            self.assertEqual(room["createdBy"], self.bob.user["id"])
+            self.assertEqual(self.bob.delete(f"/api/rooms/{room_id}")[0], 200)
+        finally:
+            owner.close()
+
+    def test_model_and_agent_id_can_be_cleared(self):
+        user = Api(self.base)
+        try:
+            user.register(handle=f"mod{time.time_ns() % 10_000_000}")
+            status, body, _ = user.patch(
+                f"/api/users/{user.user['id']}",
+                json={"agent": {"model": "openai/gpt-4o", "agentID": "build"}},
+            )
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["user"]["agent"]["model"], {"providerID": "openai", "id": "gpt-4o"})
+            self.assertEqual(body["user"]["agent"]["agentID"], "build")
+
+            status, body, _ = user.patch(
+                f"/api/users/{user.user['id']}",
+                json={"agent": {"model": "", "agentID": ""}},
+            )
+            self.assertEqual(status, 200, body)
+            self.assertIsNone(body["user"]["agent"]["model"])
+            self.assertIsNone(body["user"]["agent"]["agentID"])
+        finally:
+            user.close()
+
+
 if __name__ == "__main__":
     unittest.main()

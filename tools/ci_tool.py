@@ -130,14 +130,18 @@ def run_command(tokens: list[str], command: str, arg: str | None) -> int:
         if not re.fullmatch(r"[a-zA-Z0-9._/-]+", branch):
             print("Invalid branch name.", file=__import__("sys").stderr)
             return 1
+        next_id = state.get("nextBuild")
+        if not isinstance(next_id, int) or next_id < 1:
+            builds = state.get("builds") or []
+            next_id = max((b.get("id") or 0 for b in builds if isinstance(b, dict)), default=0) + 1
         build = {
-            "id": state["nextBuild"],
+            "id": next_id,
             "branch": branch,
             "status": "passed",
             "duration": f"{4 + random.randint(0, 3)}m{random.randint(0, 59):02d}s",
             "finishedAt": int(time.time() * 1000),
         }
-        state["nextBuild"] += 1
+        state["nextBuild"] = next_id + 1
         state["builds"] = [build, *state.get("builds", [])][:20]
         save_state(state)
         print(
@@ -152,7 +156,11 @@ def run_command(tokens: list[str], command: str, arg: str | None) -> int:
         if env == "production":
             print("⛔ Production deploys need a human approval. Ask @dave to approve the release.")
             return 0
-        build = state["builds"][0]
+        builds = state.get("builds") or []
+        if not builds:
+            print("No build is available to deploy. Run `@ci build <branch>` first.", file=__import__("sys").stderr)
+            return 1
+        build = builds[0]
         state.setdefault("deployments", []).insert(
             0, {"env": env, "build": build["id"], "status": "success", "at": int(time.time() * 1000)}
         )
@@ -160,8 +168,9 @@ def run_command(tokens: list[str], command: str, arg: str | None) -> int:
         print(f"🚀 Deployed **#{build['id']}** (`{build['branch']}`) to **{env}** · health check passed.")
     elif command == "logs":
         which = arg or "last"
-        build = state["builds"][0] if which == "last" else next(
-            (b for b in state.get("builds", []) if str(b["id"]) == which), None
+        builds = state.get("builds") or []
+        build = (builds[0] if builds else None) if which == "last" else next(
+            (b for b in builds if str(b["id"]) == which), None
         )
         if not build:
             print(f'No build "{which}". Try @ci status.', file=__import__("sys").stderr)

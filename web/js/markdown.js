@@ -118,18 +118,17 @@ export function renderMarkdown(text, { users = [], meId = null } = {}) {
   } catch {
     html = '';
   }
-  if (!html) {
+  if (!html || !window.DOMPurify) {
+    // Fail closed: never render Markdown HTML without DOMPurify.
     root.textContent = source;
     return root;
   }
 
-  const clean = window.DOMPurify
-    ? window.DOMPurify.sanitize(html, {
-        USE_PROFILES: { html: true },
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
-        FORBID_ATTR: ['style'],
-      })
-    : html;
+  const clean = window.DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
+    FORBID_ATTR: ['style'],
+  });
 
   root.innerHTML = clean;
   decorateLinks(root);

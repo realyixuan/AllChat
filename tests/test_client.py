@@ -104,6 +104,19 @@ class ClientNodeTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
 
+    def test_second_login_reuses_the_same_runtime(self):
+        before = http_json(f"{self.client_base}/__client")[1]["runtimes"]
+        second = Api(self.client_base)
+        try:
+            second.login("erin")
+            after = http_json(f"{self.client_base}/__client")[1]["runtimes"]
+            self.assertEqual(before, after)
+            self.assertEqual(second.post("/api/auth/logout")[0], 200)
+            still = http_json(f"{self.client_base}/__client")[1]["runtimes"]
+            self.assertEqual(still, before)
+        finally:
+            second.close()
+
     def test_proxies_api_writes_to_the_relay(self):
         _, rooms, _ = self.api.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]
@@ -146,6 +159,32 @@ class ClientNodeTest(unittest.TestCase):
                         return True
 
         self.assertTrue(asyncio.run(scenario()))
+
+    def test_websocket_rejects_a_cross_origin_browser(self):
+        token = self.api.session_token()
+
+        async def scenario():
+            try:
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{self.client_port}/ws",
+                    additional_headers={
+                        "Cookie": f"allchat_session={token}",
+                        "Origin": "http://evil.example",
+                    },
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello"}))
+                    await asyncio.wait_for(ws.recv(), 2)
+                return False
+            except Exception:
+                return True
+
+        self.assertTrue(asyncio.run(scenario()))
+
+    def test_static_path_escape_serves_index_not_other_files(self):
+        status, body, headers = http_json(f"{self.client_base}/%2e%2e/server/app.py")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("content-type", ""))
+        self.assertNotIn("create_app", str(body))
 
     def test_reports_502_and_still_serves_ui_when_relay_is_down(self):
         self.relay.stop()
@@ -226,6 +265,81 @@ class ClientTokenTest(unittest.TestCase):
         self.assertEqual(asyncio.run(scenario()), "hello")
 
 
+class DetectCredentialsTest(unittest.TestCase):
+    """The detected OpenCode password stays on the client node."""
+
+    SECRET = "detected-secret-xyz"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.relay_port = free_port()
+        cls.client_port = free_port()
+        cls.relay_base = f"http://127.0.0.1:{cls.relay_port}"
+        cls.client_base = f"http://127.0.0.1:{cls.client_port}"
+        cls.opencode_url = f"http://127.0.0.1:{free_port()}"
+        cls.relay = start_relay(port=cls.relay_port, data_dir=pathlib.Path(cls.tmp.name))
+        wait_health(cls.relay_base)
+        cls.client = start_client(
+            port=cls.client_port,
+            relay=cls.relay_base,
+            env={
+                "ALLCHAT_DISABLE_AUTODETECT": "0",
+                "OPENCODE_URL": cls.opencode_url,
+                "OPENCODE_PASSWORD": cls.SECRET,
+            },
+        )
+        wait_for(lambda: http_json(f"{cls.client_base}/__client")[1].get("ok"), label="detect client")
+        cls.api = Api(cls.client_base)
+        cls.api.register(handle="detector")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.api.close()
+        cls.client.stop()
+        cls.relay.stop()
+        cls.tmp.cleanup()
+
+    def test_detect_returns_metadata_but_never_the_password(self):
+        status, body, _ = self.api.post("/api/opencode/detect", json={})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["url"], self.opencode_url)
+        self.assertTrue(body["hasPassword"])
+        self.assertNotIn("password", body)
+        self.assertNotIn(self.SECRET, json.dumps(body))
+
+    def test_saving_detected_credentials_uses_them_server_side(self):
+        # A mismatched URL cannot borrow the detected password.
+        status, body, _ = self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={
+                "agent": {
+                    "url": "http://127.0.0.1:1",
+                    "username": "opencode",
+                    "useDetectedCredentials": True,
+                }
+            },
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"]["tag"], "detect-missing")
+
+        status, body, _ = self.api.patch(
+            f"/api/users/{self.api.user['id']}",
+            json={
+                "agent": {
+                    "enabled": True,
+                    "url": self.opencode_url,
+                    "username": "opencode",
+                    "useDetectedCredentials": True,
+                }
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["user"]["agent"]["hasPassword"])
+        self.assertNotIn("useDetectedCredentials", body["user"]["agent"])
+        self.assertNotIn(self.SECRET, json.dumps(body))
+
+
 class InstallerTest(unittest.TestCase):
     def run_installer(self, script: str, *args: str):
         return subprocess.run(
@@ -254,6 +368,7 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("Description=AllChat client node", result.stdout)
         self.assertIn("Environment=ALLCHAT_RELAY=http://10.0.0.5:8899", result.stdout)
         self.assertIn("Environment=PORT=9912", result.stdout)
+        self.assertIn("Environment=CLIENT_DATA_DIR=/var/lib/allchat/client", result.stdout)
 
     def test_invalid_port_is_rejected(self):
         result = self.run_installer("install-server.sh", "--dry-run", "--port", "abc")

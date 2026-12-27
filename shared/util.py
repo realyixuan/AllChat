@@ -116,7 +116,7 @@ def sanitize_user(user: dict | None) -> dict | None:
     out = {
         key: value
         for key, value in user.items()
-        if key not in ("agent", "tool", "passwordHash")
+        if key not in ("agent", "tool", "passwordHash", "reads")
     }
     agent = user.get("agent")
     if agent:

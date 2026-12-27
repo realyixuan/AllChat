@@ -70,6 +70,8 @@ class RuntimeManager:
         self.state_file = self.data_dir / "runtime-sessions.json"
         self.state: dict = {"sessions": {}}
         self.runtimes: dict[str, UserRuntime] = {}
+        self._by_user: dict[str, UserRuntime] = {}
+        self._tokens_by_user: dict[str, list[str]] = {}
         self._loading_lock = asyncio.Lock()
 
     def load_state(self) -> None:
@@ -123,24 +125,36 @@ class RuntimeManager:
             await self._start_runtime(token, user_id, entry.get("handle") or "")
 
     async def stop(self) -> None:
-        for runtime in list(self.runtimes.values()):
+        for runtime in list(self._by_user.values()):
             await runtime.stop()
         self.runtimes.clear()
+        self._by_user.clear()
+        self._tokens_by_user.clear()
 
     async def _start_runtime(self, token: str, user_id: str, handle: str = "") -> UserRuntime:
-        runtime = self.runtimes.get(token)
-        if runtime:
+        tokens = self._tokens_by_user.setdefault(user_id, [])
+        if token not in tokens:
+            tokens.append(token)
+        runtime = self._by_user.get(user_id)
+        if runtime is None:
+            runtime = UserRuntime(
+                manager=self,
+                relay=self.relay,
+                token=token,
+                user_id=user_id,
+                handle=handle,
+                client_token=self.client_token,
+            )
+            self._by_user[user_id] = runtime
+            self.runtimes[token] = runtime
+            runtime.start()
             return runtime
-        runtime = UserRuntime(
-            manager=self,
-            relay=self.relay,
-            token=token,
-            user_id=user_id,
-            handle=handle,
-            client_token=self.client_token,
-        )
+        # One runtime per person: extra session tokens share it instead of
+        # duplicating agent turns and tool executions.
+        runtime.token = token
+        if handle:
+            runtime.handle = handle
         self.runtimes[token] = runtime
-        runtime.start()
         return runtime
 
     async def add_session(self, token: str, user_id: str, handle: str = "") -> UserRuntime:
@@ -157,9 +171,20 @@ class RuntimeManager:
         return runtime
 
     def remove_session(self, token: str) -> None:
+        entry = (self.state.get("sessions") or {}).get(token) or {}
+        user_id = entry.get("userId") or ""
         runtime = self.runtimes.pop(token, None)
-        if runtime:
-            runtime.start_stop()
+        if user_id:
+            tokens = self._tokens_by_user.get(user_id, [])
+            if token in tokens:
+                tokens.remove(token)
+            if not tokens:
+                self._tokens_by_user.pop(user_id, None)
+                if runtime is not None and self._by_user.get(user_id) is runtime:
+                    self._by_user.pop(user_id, None)
+                    runtime.start_stop()
+            elif runtime is not None and runtime.token == token:
+                runtime.token = tokens[0]
         self.state.get("sessions", {}).pop(token, None)
         self.save_state()
 
@@ -187,13 +212,20 @@ class RuntimeManager:
             runtime = self.runtimes.get(token)
             if runtime:
                 return runtime
-            entry = (self.state.get("sessions") or {}).get(token)
-            if entry and entry.get("userId"):
-                return await self._start_runtime(token, entry["userId"], entry.get("handle") or "")
+            # Identity always comes from the relay, never from local state: a
+            # captured session that has since expired or been revoked must not
+            # revive an agent runtime. (Boot-time start() still tolerates a
+            # briefly-down relay and reconnects via the WS loop.)
             user = await self.probe_token(token)
+            entry = (self.state.get("sessions") or {}).get(token)
             if not user or user.get("kind") != "human":
+                if entry:
+                    self.state.get("sessions", {}).pop(token, None)
+                    self.save_state()
                 return None
-            return await self.add_session(token, user["id"], user.get("handle") or "")
+            return await self.add_session(
+                token, user["id"], entry.get("handle") if entry else (user.get("handle") or "")
+            )
 
     async def ensure_from_cookie(self, cookie_header: str | None) -> UserRuntime | None:
         if not cookie_header:
@@ -477,6 +509,16 @@ class UserRuntime:
                     targets.append({"id": group["id"], "handle": group["handle"]})
         return targets
 
+    def _release_tool_batch(self, message_id: str | None) -> None:
+        if not message_id:
+            return
+        batch = self.tool_batches.get(message_id)
+        if batch is None:
+            return
+        batch["pending"] -= 1
+        if batch["pending"] <= 0:
+            self.tool_batches.pop(message_id, None)
+
     async def _handle_message_event(self, message: dict) -> None:
         if not isinstance(message, dict):
             return
@@ -498,10 +540,10 @@ class UserRuntime:
         batch_key = message.get("parentId")
         if message.get("kind") == "tool" and batch_key in self.tool_batches:
             batch = self.tool_batches[batch_key]
-            batch["pending"] -= 1
-            if batch["pending"] > 0:
+            if batch["pending"] > 1:
+                self._release_tool_batch(batch_key)
                 return
-            self.tool_batches.pop(batch_key, None)
+            self._release_tool_batch(batch_key)
 
         parent = await self.find_message(room_id, message.get("parentId")) if message.get("parentId") else None
         plan = plan_dispatch(
@@ -587,76 +629,77 @@ class UserRuntime:
         return {**tool, "tool": config}
 
     async def _execute_tool_job(self, *, tool: dict, room: dict, message: dict, split_lines: bool) -> None:
-        tool = self._prepare_tool(tool)
-        key = f"{message['id']}:{tool['id']}"
-        if key in self.executed_tools:
-            return
-        self.executed_tools[key] = now_ms()
-        if len(self.executed_tools) > 2000:
-            for old_key in list(self.executed_tools.keys())[:1000]:
-                self.executed_tools.pop(old_key, None)
-        owner = tool.get("ownerId")
-        if owner and owner != self.user_id:
-            return
-        room_id = room["id"]
-        author = self.users.get(message.get("authorId"))
-        viewer_id = author["id"] if author and author.get("kind") == "human" else self.user_id
-        targets = self._mention_targets(room)
-        if message.get("kind") == "agent" or split_lines:
-            command_text = tool_command_line(message.get("text"), tool.get("handle") or "")
-            if command_text is None:
-                command_text = strip_mentions(message.get("text"), targets)
-            elif split_lines:
-                command_text = strip_mentions(command_text, targets)
-        else:
-            command_text = strip_mentions(message.get("text"), targets)
-        await self.emit_event(
-            room_id,
-            {"type": "agent:typing", "userId": tool["id"], "state": "start", "kind": "tool"},
-        )
-        result = await run_tool_script(
-            tool_user=tool,
-            command_text=command_text,
-            full_message=message.get("text") or "",
-            room=room,
-            from_user=author or {},
-            project_root=str(PROJECT_ROOT),
-        )
-        await self.emit_event(
-            room_id,
-            {"type": "agent:typing", "userId": tool["id"], "state": "stop", "kind": "tool"},
-        )
-        output = format_tool_output(result)
-        text = truncate(output, MAX_TEXT)[0]
-        meta = {
-            "tool": {
-                "command": command_text,
-                "exitCode": result["exitCode"],
-                "durationMs": result["durationMs"],
-                "timedOut": result["timedOut"],
-                "truncated": len(output) > MAX_TEXT,
-            }
-        }
+        batch_key = message.get("id") if split_lines else None
+        posted = False
         try:
-            await self.request(
-                "POST",
-                "/api/runtime/messages",
-                body={
-                    "roomId": room_id,
-                    "authorId": tool["id"],
-                    "kind": "tool",
-                    "text": text,
-                    "parentId": message.get("id"),
-                    "meta": meta,
-                },
+            tool = self._prepare_tool(tool)
+            key = f"{message['id']}:{tool['id']}"
+            if key in self.executed_tools:
+                return
+            self.executed_tools[key] = now_ms()
+            if len(self.executed_tools) > 2000:
+                for old_key in list(self.executed_tools.keys())[:1000]:
+                    self.executed_tools.pop(old_key, None)
+            owner = tool.get("ownerId")
+            if owner and owner != self.user_id:
+                return
+            room_id = room["id"]
+            author = self.users.get(message.get("authorId"))
+            targets = self._mention_targets(room)
+            if message.get("kind") == "agent" or split_lines:
+                command_text = tool_command_line(message.get("text"), tool.get("handle") or "")
+                if command_text is None:
+                    command_text = strip_mentions(message.get("text"), targets)
+                elif split_lines:
+                    command_text = strip_mentions(command_text, targets)
+            else:
+                command_text = strip_mentions(message.get("text"), targets)
+            await self.emit_event(
+                room_id,
+                {"type": "agent:typing", "userId": tool["id"], "state": "start", "kind": "tool"},
             )
-        except RuntimeApiError as error:
-            log.warning("tool reply post failed: %s", error.message)
-            batch = self.tool_batches.get(message.get("id"))
-            if batch is not None:
-                batch["pending"] -= 1
-                if batch["pending"] <= 0:
-                    self.tool_batches.pop(message.get("id"), None)
+            result = await run_tool_script(
+                tool_user=tool,
+                command_text=command_text,
+                full_message=message.get("text") or "",
+                room=room,
+                from_user=author or {},
+                project_root=str(PROJECT_ROOT),
+            )
+            await self.emit_event(
+                room_id,
+                {"type": "agent:typing", "userId": tool["id"], "state": "stop", "kind": "tool"},
+            )
+            output = format_tool_output(result)
+            text = truncate(output, MAX_TEXT)[0]
+            meta = {
+                "tool": {
+                    "command": command_text,
+                    "exitCode": result["exitCode"],
+                    "durationMs": result["durationMs"],
+                    "timedOut": result["timedOut"],
+                    "truncated": len(output) > MAX_TEXT,
+                }
+            }
+            try:
+                await self.request(
+                    "POST",
+                    "/api/runtime/messages",
+                    body={
+                        "roomId": room_id,
+                        "authorId": tool["id"],
+                        "kind": "tool",
+                        "text": text,
+                        "parentId": message.get("id"),
+                        "meta": meta,
+                    },
+                )
+                posted = True
+            except RuntimeApiError as error:
+                log.warning("tool reply post failed: %s", error.message)
+        finally:
+            if batch_key and not posted:
+                self._release_tool_batch(batch_key)
 
     # -- agent runtime -----------------------------------------------------
     async def _agent_worker(self) -> None:

@@ -13,7 +13,8 @@ AllChat can run as one process (laptop demo) or as two roles:
 - **Client node** — one per user host. Serves the web UI, forwards `/api/*` and `/ws`
   to the relay, and hosts the persistent per-user agent/tool runtime + OpenCode calls.
   It keeps only local runtime state (captured sessions + OpenCode session map under
-  `CLIENT_DATA_DIR`, default `./data/client`).
+  `CLIENT_DATA_DIR`, default `./data/client`; packaged installs use
+  `/var/lib/allchat/client`, created for the `allchat` service user).
 
 Users open `http://<their-own-host>:8900`. The relay does not need to be reachable
 from their browser, and it deliberately serves no web UI: opening the relay port in a
@@ -380,5 +381,5 @@ curl -s http://127.0.0.1:8900/__client
 /etc/systemd/system/allchat-server.service
 /etc/systemd/system/allchat-client.service
 /var/lib/allchat/store.json           relay data (mode 0600), relay only
-~allchat/data/client/runtime-sessions.json  client runtime local state (or CLIENT_DATA_DIR)
+/var/lib/allchat/client/runtime-sessions.json  client runtime local state (mode 0600)
 ```

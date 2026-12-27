@@ -14,6 +14,7 @@ if ! getent passwd "$SERVICE_USER" >/dev/null; then
 fi
 
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" /var/lib/allchat/client
 chown -R root:root /opt/allchat
 
 if command -v systemctl >/dev/null 2>&1; then

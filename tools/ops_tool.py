@@ -124,7 +124,7 @@ def main() -> int:
     elif command == "ping":
         import re
 
-        if not arg or not re.fullmatch(r"[a-zA-Z0-9.-]+", arg):
+        if not arg or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", arg):
             print("Usage: @ops ping <hostname-or-ip>", file=__import__("sys").stderr)
             return 1
         out = run(["ping", "-c", "2", "-W", "2", arg], timeout=9)

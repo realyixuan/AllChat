@@ -220,7 +220,13 @@ def create_app(
             except OpencodeError as error:
                 reachable = False
                 info = {"error": error.message}
-        return JSONResponse({**found, "found": bool(found["url"]), "reachable": reachable, "info": info})
+        # Never send the local OpenCode password to the browser. The client
+        # node can apply it server-side when the user saves detected settings.
+        public = {key: value for key, value in found.items() if key != "password"}
+        public["hasPassword"] = bool(found["password"])
+        return JSONResponse(
+            {**public, "found": bool(found["url"]), "reachable": reachable, "info": info}
+        )
 
     @app.get("/__client")
     async def identity() -> dict:
@@ -232,7 +238,7 @@ def create_app(
             "port": port,
             "scheme": scheme,
             "uptime": round(time.monotonic() - started_at),
-            "runtimes": len(runtime_manager.runtimes),
+            "runtimes": len({id(runtime) for runtime in runtime_manager.runtimes.values()}),
         }
 
     @app.api_route(
@@ -252,8 +258,42 @@ def create_app(
         if request.url.query:
             target = f"{target}?{request.url.query}"
         body = await request.body()
+        if request.method == "PATCH" and path.startswith("users/") and body:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                payload = None
+            agent_in = payload.get("agent") if isinstance(payload, dict) else None
+            if isinstance(agent_in, dict) and agent_in.pop("useDetectedCredentials", False):
+                found = await detect_local_opencode()
+                wanted_url = str(agent_in.get("url") or "").strip()
+                wanted_user = str(agent_in.get("username") or "").strip()
+                matches = (
+                    bool(found["url"])
+                    and bool(found["password"])
+                    and (not wanted_url or wanted_url == found["url"])
+                    and (not wanted_user or wanted_user == found["username"])
+                )
+                if not matches:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "status": 400,
+                                "message": "No matching local OpenCode credentials were detected.",
+                                "tag": "detect-missing",
+                            }
+                        },
+                    )
+                # Fill the local credential server-side so it never reaches the browser.
+                agent_in["url"] = found["url"]
+                agent_in["username"] = found["username"]
+                agent_in["password"] = found["password"]
+                body = json.dumps(payload).encode("utf-8")
         headers = {
-            key: value for key, value in request.headers.items() if key.lower() not in HOP_BY_HOP
+            key: value
+            for key, value in request.headers.items()
+            if key.lower() not in HOP_BY_HOP and key.lower() != "content-length"
         }
         if client_token:
             headers[CLIENT_TOKEN_HEADER] = client_token
@@ -294,6 +334,16 @@ def create_app(
 
     @app.websocket("/ws")
     async def ws_bridge(ws: WebSocket) -> None:
+        origin = ws.headers.get("origin")
+        if origin:
+            host = ws.headers.get("host") or ""
+            try:
+                origin_host = urllib.parse.urlsplit(origin).netloc
+            except ValueError:
+                origin_host = ""
+            if not host or origin_host.lower() != host.lower():
+                await ws.close(code=1008)
+                return
         await ws.accept()
         try:
             headers: dict[str, str] = {}
@@ -342,8 +392,9 @@ def create_app(
                     }
                 },
             )
-        candidate = (WEB_ROOT / full_path).resolve()
-        if full_path and str(candidate).startswith(str(WEB_ROOT.resolve())) and candidate.is_file():
+        web_root = WEB_ROOT.resolve()
+        candidate = (web_root / full_path).resolve()
+        if full_path and candidate.is_relative_to(web_root) and candidate.is_file():
             return FileResponse(candidate, headers=NO_CACHE)
         return FileResponse(WEB_ROOT / "index.html", headers=NO_CACHE)
 

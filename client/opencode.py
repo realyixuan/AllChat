@@ -48,6 +48,9 @@ def normalize_url(raw: Any) -> str:
 
 async def detect_local_opencode() -> dict:
     """Discover the local OpenCode service URL and Basic-auth password."""
+    username = os.environ.get("OPENCODE_USERNAME") or "opencode"
+    if os.environ.get("ALLCHAT_DISABLE_AUTODETECT") == "1":
+        return {"url": "", "username": username, "password": "", "source": "disabled"}
     env_url = os.environ.get("OPENCODE_URL")
     if env_url:
         return {

@@ -173,6 +173,22 @@ async function main() {
     check(scrollGap < 8, `sending scrolls to the bottom (gap ${Math.round(scrollGap)}px)`);
     const scrollBehavior = await page.evaluate(() => getComputedStyle(document.getElementById('msgScroll')).scrollBehavior);
     check(scrollBehavior === 'auto', `the log jumps to the bottom instead of animating (${scrollBehavior})`);
+    const doubleProbe = `double-enter-probe-${Date.now()}`;
+    await page.evaluate((text) => {
+      const ta = document.getElementById('composerInput');
+      ta.value = text;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const enter = () => new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true });
+      ta.dispatchEvent(enter());
+      ta.dispatchEvent(enter());
+    }, doubleProbe);
+    await page.waitForFunction((text) => document.body.innerText.includes(text), { timeout: 8_000 }, doubleProbe);
+    await sleep(500);
+    const doubleCount = await page.evaluate(
+      (text) => [...document.querySelectorAll('.msg-row .msg-text')].filter((el) => el.textContent.includes(text)).length,
+      doubleProbe,
+    );
+    check(doubleCount === 1, `rapid double Enter sends once (${doubleCount} rows)`);
     const bubbleWidths = await page.evaluate(() => {
       const list = document.getElementById('msgList');
       const main = document.querySelector('.msg-row .msg-main');
@@ -239,6 +255,31 @@ async function main() {
     const backTop = await page.evaluate(() => Math.round(document.getElementById('msgScroll').scrollTop));
     check(Math.abs(backTop - leftTop) <= 8, `re-entering restores the reading position (${leftTop} -> ${backTop})`);
 
+    // --- per-room composer drafts ---------------------------------------
+    const clearComposer = () => page.evaluate(() => {
+      const ta = document.getElementById('composerInput');
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const composerValue = () => page.evaluate(() => document.getElementById('composerInput').value);
+    await clickRoomByName(activeName);
+    await clearComposer();
+    await page.click('#composerInput');
+    await page.type('#composerInput', 'draft-one');
+    await clickRoomByName(otherName);
+    const otherDraft = await composerValue();
+    check(otherDraft === '', `switching rooms does not carry the composer text (got "${otherDraft}")`);
+    await page.click('#composerInput');
+    await page.type('#composerInput', 'draft-two');
+    await clickRoomByName(activeName);
+    const restoredDraft = await composerValue();
+    check(restoredDraft === 'draft-one', `returning to a room restores its own draft (got "${restoredDraft}")`);
+    await clearComposer();
+    await clickRoomByName(otherName);
+    check((await composerValue()) === 'draft-two', 'the other room keeps its draft while switching back and forth');
+    await clearComposer();
+    await clickRoomByName(activeName);
+
     // --- markdown + tool execution + sanitisation -------------------------
     const allchatDev = names.find((name) => name === 'allchat-dev');
     await clickRoomByName(allchatDev || activeName);
@@ -280,12 +321,13 @@ async function main() {
     await page.click('#context [data-action="open-group-settings"]');
     await page.waitForSelector('#groupSettingsForm', { timeout: 5_000 });
     check(await page.evaluate(() => Boolean(document.querySelector('#groupSettingsForm #gsName')) && Boolean(document.querySelector('#groupSettingsForm #gsTopic')) && document.querySelectorAll('#groupSettingsForm .member-checks input[type="checkbox"]').length >= 2), 'group settings modal edits name, topic and members');
-    await page.keyboard.press('Escape');
-    await sleep(150);
-    await page.click('#context [data-action="clear-history"]');
+    check(await page.evaluate(() => !document.querySelector('#context [data-action="clear-history"]') && !document.querySelector('#context [data-action="delete-group"]')), 'context panel no longer renders the Actions section');
+    await page.click('#groupSettingsForm [data-action="clear-history"]');
     await page.waitForSelector('.modal-sm', { timeout: 5_000 });
     check(await page.evaluate(() => /Clear history/i.test(document.querySelector('.modal-head h2')?.textContent || '')), 'clear history asks for confirmation');
     await page.evaluate(() => document.querySelector('.modal-foot [data-action="close-modal"]')?.click());
+    await sleep(150);
+    await page.keyboard.press('Escape');
     await sleep(150);
 
     // --- create group + delete group ------------------------------------
@@ -307,8 +349,10 @@ async function main() {
     await page.waitForFunction((name) => document.querySelector('.chat-title')?.textContent.trim() === name, { timeout: 8_000 }, newGroupName);
     check(true, 'creating a group opens the new room');
     check(await page.evaluate(() => document.querySelector('#context .ctx-hero h3')?.textContent.includes('ui-group-')), 'new group appears in the context panel');
-    await page.waitForSelector('#context [data-action="delete-group"]', { timeout: 5_000 });
-    await page.evaluate(() => document.querySelector('#context [data-action="delete-group"]')?.click());
+    await page.evaluate(() => document.querySelector('#context [data-action="open-group-settings"]')?.click());
+    await page.waitForSelector('#groupSettingsForm', { timeout: 5_000 });
+    await page.waitForSelector('#groupSettingsForm [data-action="delete-group"]', { timeout: 5_000 });
+    await page.evaluate(() => document.querySelector('#groupSettingsForm [data-action="delete-group"]')?.click());
     await page.waitForSelector('.modal-sm [data-action="confirm-modal"]', { timeout: 5_000 });
     await page.click('.modal-sm [data-action="confirm-modal"]');
     await page.waitForFunction((name) => ![...document.querySelectorAll('.conv-name')].some((node) => node.textContent.trim() === name), { timeout: 8_000 }, newGroupName);

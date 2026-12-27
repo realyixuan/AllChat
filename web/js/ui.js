@@ -219,7 +219,8 @@ export function openModal({
   headExtra = null,
   icon = null,
 } = {}) {
-  const root = document.getElementById('modal-root');
+  const root = document.getElementById('modal-root') || document.getElementById('modalRoot');
+  if (!root) return { overlay: null, dialog: null, body: null, footer: null, close() {}, subtitle: null };
   root.innerHTML = '';
   const bodyEl = el('div', { class: 'modal-body' });
   if (body instanceof Node) bodyEl.append(body);

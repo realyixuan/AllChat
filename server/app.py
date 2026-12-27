@@ -38,6 +38,14 @@ from shared.config import (
     listen_hosts,
 )
 from shared.messaging import extract_mentions
+from server.access import (
+    can_delete_room,
+    can_remove_members,
+    effective_membership,
+    owns_tool,
+    room_for_member,
+    visible_users,
+)
 from server.store import Store
 from shared.util import (
     AVATAR_NAME_RE,
@@ -83,6 +91,33 @@ def tool_interpreter(language: str) -> str:
 
 def tool_auto_command(language: str, path: str) -> str:
     return f"{tool_interpreter(language)} {shell_quote(path)}"
+
+
+def _object_field(body: dict, key: str) -> dict:
+    """Return ``body[key]`` when it is a JSON object, rejecting other types."""
+    value = body.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ApiError(f"{key} must be an object.")
+    return value
+
+
+def _timeout_ms(value: Any, default: int = 20_000) -> int:
+    if not value:
+        return default
+    try:
+        ms = int(value)
+    except (TypeError, ValueError):
+        raise ApiError("timeoutMs must be a number.") from None
+    return min(max(ms, 1_000), 120_000)
+
+
+def _handle_taken(store: Store, handle: str) -> bool:
+    """Handles are shared between people, tools and mentionable groups."""
+    if store.user_by_handle(handle):
+        return True
+    return any((room.get("handle") or "").lower() == handle for room in store.rooms)
 
 
 def validate_tool_code(value: Any) -> str:
@@ -144,31 +179,6 @@ def _group_summaries(store: Store, room: dict) -> list[dict]:
     return summaries
 
 
-def room_allows_user(store: Store, room: dict | None, user_id: str, seen: set[str] | None = None) -> bool:
-    """Effective membership: direct member, creator, or in a child group.
-
-    Groups that contain groups have no direct human members; people reach them
-    through the groups they belong to.
-    """
-    if not room:
-        return False
-    if user_id in (room.get("memberIds") or []):
-        return True
-    if room.get("createdBy") == user_id:
-        return True
-    if room.get("type") != "group":
-        return False
-    seen = set() if seen is None else seen
-    if room["id"] in seen:
-        return False
-    seen.add(room["id"])
-    for member_id in room.get("memberIds") or []:
-        member = store.room_by_id(member_id)
-        if member and member.get("type") == "group" and room_allows_user(store, member, user_id, seen):
-            return True
-    return False
-
-
 def room_audience(store: Store, room: dict | None, seen: set[str] | None = None) -> list[str]:
     """Every user id that should receive events for this room."""
     if not room:
@@ -193,15 +203,6 @@ def room_audience(store: Store, room: dict | None, seen: set[str] | None = None)
             for uid in room_audience(store, member, seen):
                 add(uid)
     return audience
-
-
-def visible_users_for(store: Store, user_id: str) -> list[dict]:
-    """People plus the tools this human owns; other tools stay private."""
-    return [
-        user
-        for user in store.users
-        if user.get("kind") != "tool" or user.get("ownerId") == user_id
-    ]
 
 
 def split_room_members(store: Store, raw_members: list) -> tuple[list[str], list[str], list[str]]:
@@ -262,14 +263,6 @@ def make_room_handle(store: Store, name: str, room_id: str | None = None) -> str
         candidate = f"{base[:26]}-{suffix}"
         suffix += 1
     return candidate
-
-
-def _room_for_member(store: Store, room_id: str, user: dict) -> dict:
-    """Rooms are private to their members; outsiders get the same 404 as a typo."""
-    room = store.room_by_id(room_id)
-    if not room or not room_allows_user(store, room, user["id"]):
-        raise ApiError("Unknown room.", 404)
-    return room
 
 
 def _room_payload_for(store: Store, room: dict, user: dict) -> dict:
@@ -415,12 +408,14 @@ def create_app(
             with contextlib.suppress(OSError):
                 (tool_script_dir / f"{tool_id}.{ext}").unlink()
 
-    def remove_local_avatar(image_url: str) -> None:
-        """Delete an uploaded avatar file when a profile stops using it."""
+    def remove_local_avatar(store: Store, image_url: str) -> None:
+        """Delete an uploaded avatar file once no profile references it."""
         if not isinstance(image_url, str) or not image_url.startswith(AVATAR_PREFIX):
             return
         name = image_url[len(AVATAR_PREFIX):]
         if not AVATAR_NAME_RE.match(name):
+            return
+        if any((user.get("avatar") or {}).get("imageUrl") == image_url for user in store.users):
             return
         with contextlib.suppress(OSError):
             (avatar_dir / name).unlink()
@@ -495,9 +490,10 @@ def create_app(
     @app.exception_handler(Exception)
     async def unhandled_handler(_request: Request, error: Exception) -> JSONResponse:
         log.exception("unhandled error: %s", error)
+        # Never echo exception text to clients: it can contain paths or secrets.
         return JSONResponse(
             status_code=500,
-            content={"error": {"status": 500, "message": str(error) or "Internal error", "tag": None}},
+            content={"error": {"status": 500, "message": "Internal server error.", "tag": None}},
         )
 
     def store_of(app_or_request) -> Store:
@@ -649,7 +645,7 @@ def create_app(
                 named_groups = [group for group in group_members if group["id"] in mentioned]
                 targets = named_groups or group_members
                 for target in targets:
-                    if not room_allows_user(store, target, author_id):
+                    if not effective_membership(store, target, author_id):
                         continue
                     parent_copy = None
                     if message.get("parentId"):
@@ -713,14 +709,14 @@ def create_app(
         handle = as_string(body.get("handle"), 40).strip().lower()
         if not is_valid_handle(handle):
             raise ApiError("Handle must be 2–32 chars: lowercase letters, digits, _ or -.")
-        if store.user_by_handle(handle):
+        if _handle_taken(store, handle):
             raise ApiError("That handle is already taken.", 409)
 
         password_error = validate_password(body.get("password"))
         if password_error:
             raise ApiError(password_error)
 
-        avatar = body.get("avatar") or {}
+        avatar = _object_field(body, "avatar")
         registered_image = as_string(avatar.get("imageUrl"), 1200).strip()
         if registered_image and not is_safe_avatar_image_url(registered_image):
             raise ApiError("Avatar image must be an http(s) URL or an uploaded avatar.")
@@ -742,7 +738,7 @@ def create_app(
             "passwordHash": hash_password(body["password"]),
         }
 
-        incoming_agent = body.get("agent") or {}
+        incoming_agent = _object_field(body, "agent")
         detected = request.app.state.detected
         agent_url = as_string(incoming_agent.get("url"), 300).strip() or (detected["url"] or "")
         if agent_url and not is_safe_agent_url(agent_url):
@@ -856,7 +852,7 @@ def create_app(
         store = store_of(request)
         detected = request.app.state.detected
         me = actor(request)
-        my_rooms = [room for room in store.rooms if room_allows_user(store, room, me["id"])]
+        my_rooms = [room for room in store.rooms if effective_membership(store, room, me["id"])]
         directory_ids: set[str] = set()
         for room in my_rooms:
             for member in room.get("memberIds") or []:
@@ -877,7 +873,7 @@ def create_app(
         ]
         return {
             "me": sanitize_user(me),
-            "users": sanitize_users(visible_users_for(store, me["id"])),
+            "users": sanitize_users(visible_users(store, me["id"])),
             "rooms": [_room_payload_for(store, room, me) for room in my_rooms],
             "groupDirectory": group_directory,
             "online": hub.online_user_ids(),
@@ -897,7 +893,7 @@ def create_app(
     async def list_users(request: Request) -> dict:
         store = store_of(request)
         me = actor(request)
-        return {"users": sanitize_users(visible_users_for(store, me["id"]))}
+        return {"users": sanitize_users(visible_users(store, me["id"]))}
 
     @app.post("/api/users", status_code=201)
     async def create_user(request: Request) -> dict:
@@ -912,10 +908,10 @@ def create_app(
         handle = as_string(body.get("handle"), 40).strip().lower()
         if not is_valid_handle(handle):
             raise ApiError("Handle must be 2–32 chars: lowercase letters, digits, _ or -.")
-        if store.user_by_handle(handle):
+        if _handle_taken(store, handle):
             raise ApiError("That handle is already taken.", 409)
 
-        avatar = body.get("avatar") or {}
+        avatar = _object_field(body, "avatar")
         user_id = new_id("t" if kind == "tool" else "u")
         user = {
             "id": user_id,
@@ -933,7 +929,7 @@ def create_app(
             "createdAt": now_ms(),
         }
 
-        tool = body.get("tool") or {}
+        tool = _object_field(body, "tool")
         mode_in = tool.get("mode")
         if mode_in is not None and mode_in not in ("code", "command"):
             raise ApiError("Tool mode must be code or command.")
@@ -947,7 +943,7 @@ def create_app(
         tool_config = {
             "mode": mode,
             "cwd": as_string(tool.get("cwd"), 500).strip() or str(project_root),
-            "timeoutMs": min(max(int(tool.get("timeoutMs") or 20_000), 1_000), 120_000),
+            "timeoutMs": _timeout_ms(tool.get("timeoutMs")),
             "description": as_string(tool.get("description"), 400),
         }
         if mode == "code":
@@ -989,6 +985,10 @@ def create_app(
         elif user["id"] != me["id"]:
             raise ApiError("You can only edit your own profile.", 403)
         body = await _read_json(request)
+        for key in ("avatar", "agent", "tool"):
+            value = body.get(key)
+            if value is not None and not isinstance(value, dict):
+                raise ApiError(f"{key} must be an object.")
 
         if body.get("displayName") is not None:
             user["displayName"] = as_string(body.get("displayName"), 80).strip() or user["displayName"]
@@ -1015,7 +1015,7 @@ def create_app(
             if image_url:
                 user["avatar"]["imageUrl"] = image_url
             if image_url != old_image:
-                remove_local_avatar(old_image)
+                remove_local_avatar(store, old_image)
 
         if user.get("kind") == "human" and body.get("agent"):
             incoming = body["agent"]
@@ -1097,7 +1097,7 @@ def create_app(
                 "mode": mode,
                 "cwd": as_string(incoming["cwd"], 500) if incoming.get("cwd") is not None else current.get("cwd"),
                 "timeoutMs": (
-                    min(max(int(incoming.get("timeoutMs") or 20_000), 1_000), 120_000)
+                    _timeout_ms(incoming.get("timeoutMs"))
                     if incoming.get("timeoutMs") is not None
                     else current.get("timeoutMs")
                 ),
@@ -1179,10 +1179,31 @@ def create_app(
             for tool in owned_tools:
                 tool_image = (tool.get("avatar") or {}).get("imageUrl") or ""
                 store.remove_user(tool["id"])
-                remove_local_avatar(tool_image)
+                remove_local_avatar(store, tool_image)
                 remove_tool_script(tool["id"])
         store.remove_user(user_id)
-        remove_local_avatar(old_image)
+        remove_local_avatar(store, old_image)
+        if user.get("kind") == "human":
+            # Hand group ownership to a remaining member so it stays manageable.
+            for room in store.rooms:
+                if room.get("createdBy") != user_id:
+                    continue
+                successors = [
+                    uid
+                    for uid in room_audience(store, room)
+                    if (store.user_by_id(uid) or {}).get("kind") == "human"
+                ]
+                if successors:
+                    room["createdBy"] = successors[0]
+                    store.update_room(room["id"], {})
+                    await hub.broadcast(
+                        {
+                            "type": "room",
+                            "room": _room_payload(store, room),
+                            "groups": _group_summaries(store, room),
+                        },
+                        user_ids=room_audience(store, room),
+                    )
         if user.get("kind") == "tool":
             remove_tool_script(user_id)
         if user.get("kind") == "tool":
@@ -1243,7 +1264,7 @@ def create_app(
             "rooms": [
                 _room_payload_for(store, room, user)
                 for room in store.rooms
-                if room_allows_user(store, room, user["id"])
+                if effective_membership(store, room, user["id"])
             ]
         }
 
@@ -1278,15 +1299,14 @@ def create_app(
                 raise ApiError("A group can contain only people, only tools, or only groups — never a mix.", 400)
             if group_ids:
                 for group_id in group_ids:
-                    if not room_allows_user(store, store.room_by_id(group_id), created_by):
+                    if not effective_membership(store, store.room_by_id(group_id), created_by):
                         raise ApiError("You must be a member of a group to add it.", 403)
                 member_ids = list(group_ids)
                 if not member_ids:
                     raise ApiError("A group needs at least one group.")
             elif tool_ids:
                 for tool_id in tool_ids:
-                    tool = store.user_by_id(tool_id)
-                    if not tool or tool.get("ownerId") != me_id:
+                    if not owns_tool(me_id, store.user_by_id(tool_id)):
                         raise ApiError("You can only add your own tools.", 403)
                 member_ids = list(tool_ids)
                 if not member_ids:
@@ -1351,7 +1371,7 @@ def create_app(
     async def patch_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
         user = actor(request)
-        room = _room_for_member(store, room_id, user)
+        room = room_for_member(store, room_id, user["id"])
         old_audience = set(room_audience(store, room))
         body = await _read_json(request)
         new_name = None
@@ -1378,6 +1398,8 @@ def create_app(
                     raise ApiError("A DM can only contain people.", 400)
                 members = human_members
                 room_kind = "dm"
+                if set(members) != set(previous):
+                    raise ApiError("A DM cannot change its members.", 400)
             else:
                 if prev_groups:
                     room_kind = "groups"
@@ -1401,7 +1423,7 @@ def create_app(
                     members = human_members
             removed_ids = [member for member in previous if member not in members]
             if room.get("type") == "group" and removed_ids:
-                if room.get("createdBy") != user["id"]:
+                if not can_remove_members(store, room, user["id"]):
                     raise ApiError("Only the creator can remove members from this group.", 403)
                 if room.get("createdBy") in removed_ids:
                     raise ApiError("The creator cannot be removed from the group.")
@@ -1409,14 +1431,13 @@ def create_app(
             if room_kind == "groups":
                 for group_id in added_ids:
                     subgroup = store.room_by_id(group_id)
-                    if not room_allows_user(store, subgroup, user["id"]):
+                    if not effective_membership(store, subgroup, user["id"]):
                         raise ApiError("You must be a member of a group to add it.", 403)
                     if group_contains(store, group_id, room_id):
                         raise ApiError("Adding this group would create a cycle.")
             elif room_kind == "tools":
                 for tool_id in added_ids:
-                    tool = store.user_by_id(tool_id)
-                    if not tool or tool.get("ownerId") != user["id"]:
+                    if not owns_tool(user["id"], store.user_by_id(tool_id)):
                         raise ApiError("You can only add your own tools.", 403)
             if room_kind == "dm" and len(members) != 2:
                 raise ApiError("A DM keeps exactly two members.")
@@ -1457,10 +1478,10 @@ def create_app(
     async def delete_room(room_id: str, request: Request) -> dict:
         store = store_of(request)
         user = actor(request)
-        room = _room_for_member(store, room_id, user)
+        room = room_for_member(store, room_id, user["id"])
         if room.get("type") != "group":
             raise ApiError("Only group conversations can be deleted.", 400)
-        if room.get("createdBy") != user["id"]:
+        if not can_delete_room(store, room, user["id"]):
             raise ApiError("Only the creator can delete this group.", 403)
         audience = room_audience(store, room)
         parents = [
@@ -1495,7 +1516,7 @@ def create_app(
         """Clear the conversation history for everyone in the room."""
         store = store_of(request)
         user = actor(request)
-        room = _room_for_member(store, room_id, user)
+        room = room_for_member(store, room_id, user["id"])
         store.clear_messages(room_id)
         # Drop per-room agent sessions so the next turn starts with a clean
         # context instead of remembering the cleared transcript.
@@ -1513,7 +1534,7 @@ def create_app(
     @app.get("/api/rooms/{room_id}/messages")
     async def list_messages(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        _room_for_member(store, room_id, actor(request))
+        room_for_member(store, room_id, actor(request)["id"])
         try:
             limit = int(request.query_params.get("limit") or 80)
         except ValueError:
@@ -1530,7 +1551,7 @@ def create_app(
     @app.post("/api/rooms/{room_id}/read")
     async def mark_read(room_id: str, request: Request) -> dict:
         store = store_of(request)
-        _room_for_member(store, room_id, actor(request))
+        room_for_member(store, room_id, actor(request)["id"])
         body = await _read_json(request)
         try:
             at = int(body.get("at") or now_ms())
@@ -1552,7 +1573,7 @@ def create_app(
         # The author is the signed-in user. A body-supplied authorId would let a
         # client impersonate anyone in the team.
         author = actor(request)
-        room = _room_for_member(store, room_id, author)
+        room = room_for_member(store, room_id, author["id"])
         if author.get("kind") != "human":
             raise ApiError("Only people can post messages.", 403)
 
@@ -1577,7 +1598,11 @@ def create_app(
             if not parent:
                 raise ApiError("Parent message not found.", 404)
 
-        meta_in = body.get("meta") or {}
+        meta_in = body.get("meta")
+        if meta_in is None:
+            meta_in = {}
+        elif not isinstance(meta_in, dict):
+            raise ApiError("meta must be an object.")
         via_agent = bool(meta_in.get("viaAgent"))
         if not text:
             # An empty reply is a no-op, never an error. Older clients could POST
@@ -1632,7 +1657,7 @@ def create_app(
         user = actor(request)
         body = await _read_json(request)
         room_id = as_string(body.get("roomId"), 80)
-        room = _room_for_member(store, room_id, user)
+        room = room_for_member(store, room_id, user["id"])
         event = body.get("event")
         if not isinstance(event, dict):
             raise ApiError("event must be an object.", 400)
@@ -1651,8 +1676,7 @@ def create_app(
         if etype in ("agent:typing", "agent:delta", "agent:cancelled", "agent:error"):
             uid = as_string(event.get("userId"), 80)
             if uid != user["id"]:
-                tool = store.user_by_id(uid)
-                if not tool or tool.get("kind") != "tool" or tool.get("ownerId") != user["id"]:
+                if not owns_tool(user["id"], store.user_by_id(uid)):
                     raise ApiError("Not your participant.", 403)
         payload = dict(event)
         payload["roomId"] = room_id
@@ -1679,17 +1703,12 @@ def create_app(
         user = actor(request)
         body = await _read_json(request)
         room_id = as_string(body.get("roomId"), 80)
-        room = _room_for_member(store, room_id, user)
+        room = room_for_member(store, room_id, user["id"])
         kind = body.get("kind")
         if kind != "tool":
             raise ApiError("Runtime may only post tool replies here.", 400)
         tool = store.user_by_id(as_string(body.get("authorId"), 80))
-        if (
-            not tool
-            or tool.get("kind") != "tool"
-            or tool.get("ownerId") != user["id"]
-            or room.get("createdBy") != user["id"]
-        ):
+        if not owns_tool(user["id"], tool) or room.get("createdBy") != user["id"]:
             raise ApiError("Unknown tool.", 404)
         text = as_string(body.get("text"), MAX_TEXT)
         if not text.strip():
@@ -1720,7 +1739,7 @@ def create_app(
         store = store_of(request)
         body = await _read_json(request)
         user = actor(request)
-        room = _room_for_member(store, as_string(body.get("roomId"), 80), user)
+        room = room_for_member(store, as_string(body.get("roomId"), 80), user["id"])
         await hub.broadcast(
             {
                 "type": "typing",

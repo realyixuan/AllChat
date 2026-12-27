@@ -47,6 +47,7 @@ const state = {
   pendingAsk: new Map(), // `${roomId}:${userId}` -> { userId, question }
   notices: [], // local notification feed derived from incoming events
   settings: {},
+  drafts: new Map(), // roomId -> { text, replyTo } composer draft per room
   replyTo: null,
   connected: false,
   booted: false,
@@ -76,6 +77,7 @@ const ui = {
   settingsTab: 'profile',
   pendingAvatar: null,
   previewBlob: null,
+  detectedAgent: null,
   density: localStorage.getItem(LS_DENSITY) === 'compact' ? 'compact' : 'comfortable',
   reduceMotion: localStorage.getItem(LS_REDUCE_MOTION) === '1',
   theme: (() => {
@@ -96,6 +98,7 @@ let observedRoomId = null;
 let ignoreReadSyncUntil = 0;
 let imeComposing = false;
 let compositionEndedAt = 0;
+let sendingMessage = false;
 let lastDesktop = mqDesktop.matches;
 let lastWide = mqWide.matches;
 
@@ -1033,7 +1036,7 @@ function renderGroupPanel(ctx, room) {
       <span class="ai-status" title="${esc(isOnline(user) ? t('common.online') : t('status.offline'))}"></span>
     </button>`)
     .join('');
-  const agentsBlock = agentRows || `<div class="ctx-empty"><p>${esc(t('context.noAgentsHint'))}</p><button type="button" class="soft-btn sm" data-action="open-agents">${icon('plus')}${esc(t('context.add'))}</button></div>`;
+  const agentsBlock = agentRows || `<div class="ctx-empty"><p>${esc(t('context.noAgentsHint'))}</p></div>`;
 
   const allMembers = [
     ...humans.map((user) => ({ kind: 'user', entity: user, id: user.id, name: user.displayName, sub: `${roleLabelFor(user)} · @${user.handle}` })),
@@ -1057,7 +1060,6 @@ function renderGroupPanel(ctx, room) {
     })
     .join('');
 
-  const canDelete = room.createdBy === state.meId;
   ctx.innerHTML = `
     <header class="ctx-head">
       <h2>${esc(t('context.groupInfo'))}</h2>
@@ -1081,14 +1083,6 @@ function renderGroupPanel(ctx, room) {
         <div class="ctx-section-head"><h4>${esc(t('context.memberCount'))}</h4><span class="ctx-count">${allMembers.length}</span></div>
         <div class="member-list">${memberRows}</div>
         ${allMembers.length > 4 ? `<button type="button" class="text-btn wide ${ui.showAllMembers ? 'is-open' : ''}" data-action="expand-members" aria-expanded="${ui.showAllMembers}">${esc(ui.showAllMembers ? t('context.collapseMembers') : t('context.expandMembers', { count: allMembers.length }))}${icon('chevron-down')}</button>` : ''}
-      </section>
-      <section class="ctx-section">
-        <div class="ctx-section-head"><h4>${esc(t('context.actions'))}</h4></div>
-        <div class="ctx-actions-row">
-          <button type="button" class="btn btn-secondary" data-action="open-group-settings">${icon('settings')}${esc(t('room.edit'))}</button>
-          <button type="button" class="btn btn-secondary" data-action="clear-history">${icon('trash')}${esc(t('room.clearHistory'))}</button>
-          ${canDelete ? `<button type="button" class="btn btn-danger" data-action="delete-group">${icon('trash')}${esc(t('room.delete'))}</button>` : ''}
-        </div>
       </section>
     </div>`;
 }
@@ -1115,7 +1109,7 @@ function renderContactPanel(ctx, room) {
     ? `<div class="profile-info">
         <div class="profile-info-row"><span class="profile-info-label">${esc(t('agent.enable'))}</span><span class="profile-info-value">${esc(agent.enabled ? t('common.yes') : t('common.no'))}</span></div>
         <div class="profile-info-row"><span class="profile-info-label">${esc(t('agent.trigger'))}</span><span class="profile-info-value">${esc(agentTriggerText(user))}</span></div>
-        <div class="profile-info-row"><span class="profile-info-label">${esc(t('agent.model'))}</span><span class="profile-info-value">${esc(agent.model ? `${agent.model.providerID}/${agent.model.modelID}` : t('agent.modelDefault'))}</span></div>
+        <div class="profile-info-row"><span class="profile-info-label">${esc(t('agent.model'))}</span><span class="profile-info-value">${esc(agent.model ? `${agent.model.providerID}/${agent.model.id || agent.model.modelID}` : t('agent.modelDefault'))}</span></div>
         <div class="profile-info-row"><span class="profile-info-label">${esc(t('common.agent'))}</span><span class="profile-info-value">${esc(agent.agentID || t('agent.agentDefault'))}</span></div>
       </div>`
     : '';
@@ -1175,7 +1169,22 @@ function autoGrow(el, max = 132) {
 function updateSendButton() {
   const ta = $('#composerInput');
   const btn = $('#sendBtn');
-  if (ta && btn) btn.disabled = !ta.value.trim();
+  if (ta && btn) btn.disabled = sendingMessage || !ta.value.trim();
+}
+
+function saveDraft(roomId = state.activeRoomId) {
+  if (!roomId) return;
+  const ta = $('#composerInput');
+  if (!ta) return;
+  if (ta.value) state.drafts.set(roomId, { text: ta.value, replyTo: state.replyTo || null });
+  else state.drafts.delete(roomId);
+}
+
+function restoreDraft(roomId) {
+  const draft = state.drafts.get(roomId);
+  const ta = $('#composerInput');
+  state.replyTo = draft?.replyTo || null;
+  if (ta) ta.value = draft?.text || '';
 }
 
 function renderComposer() {
@@ -1402,6 +1411,7 @@ function parseAgentCommand(text) {
 }
 
 async function sendMessage() {
+  if (sendingMessage) return;
   const room = activeRoom();
   const user = me();
   const ta = $('#composerInput');
@@ -1409,12 +1419,14 @@ async function sendMessage() {
   const raw = ta.value.trim();
   if (!raw) return;
   const command = parseAgentCommand(raw);
-  if (command) {
-    await askAgent(room, user, raw, command.question);
-    return;
-  }
-  if (notify.usable() && notify.permission() === 'default') void notify.maybeAskOnGesture();
+  sendingMessage = true;
+  updateSendButton();
   try {
+    if (command) {
+      await askAgent(room, user, raw, command.question);
+      return;
+    }
+    if (notify.usable() && notify.permission() === 'default') void notify.maybeAskOnGesture();
     const data = await api(`/api/rooms/${encodeURIComponent(room.id)}/messages`, {
       method: 'POST',
       body: { authorId: user.id, text: raw, clientId: newClientId(), parentId: state.replyTo || undefined },
@@ -1422,6 +1434,7 @@ async function sendMessage() {
     onIncomingMessage(data.message);
     ta.value = '';
     state.replyTo = null;
+    state.drafts.delete(room.id);
     autoGrow(ta, 132);
     renderComposer();
     pendingForceScroll = true;
@@ -1429,6 +1442,9 @@ async function sendMessage() {
     notifyTypingStop();
   } catch (error) {
     showToast(t('status.messageFailed', { error: error.message }), 'error');
+  } finally {
+    sendingMessage = false;
+    updateSendButton();
   }
 }
 
@@ -1446,6 +1462,7 @@ async function askAgent(room, user, raw, question) {
   const ta = $('#composerInput');
   if (ta) ta.value = '';
   state.replyTo = null;
+  state.drafts.delete(room.id);
   autoGrow(ta, 132);
   renderComposer();
   pendingForceScroll = true;
@@ -1876,11 +1893,15 @@ async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
   if (!room) return;
   const previousRoomId = state.activeRoomId;
   const scrollerEl = scroller();
-  if (previousRoomId && previousRoomId !== roomId && scrollerEl) {
-    scrollMemory.set(previousRoomId, { top: scrollerEl.scrollTop });
+  if (previousRoomId && previousRoomId !== roomId) {
+    saveDraft(previousRoomId);
+    if ($('#composerInput')?.value.trim()) notifyTypingStop();
+    hideMentionPop();
+    if (scrollerEl) scrollMemory.set(previousRoomId, { top: scrollerEl.scrollTop });
   }
   const saved = scrollMemory.get(roomId);
   state.activeRoomId = roomId;
+  restoreDraft(roomId);
   ignoreReadSyncUntil = performance.now() + 500;
   setTimeout(() => {
     if (state.activeRoomId !== roomId) return;
@@ -1889,7 +1910,6 @@ async function openRoom(roomId, { load = true, forceScroll = false } = {}) {
   }, 550);
   observedRoomId = null;
   localStorage.setItem(LS_ROOM, roomId);
-  state.replyTo = null;
   ui.showAllMembers = false;
   ui.panelView = 'info';
   closeSidebarOverlay();
@@ -1978,6 +1998,7 @@ function removeRoomLocally(roomId) {
   state.unreadAgent.delete(roomId);
   state.typing.delete(roomId);
   state.triage.delete(roomId);
+  state.drafts.delete(roomId);
   state.agentFailure.delete(roomId);
   readMarkers.delete(roomId);
   const pendingRead = markRoomRead.timers?.get(roomId);
@@ -2274,6 +2295,7 @@ function closeModal(restoreFocus = true) {
     ui.previewBlob = null;
   }
   ui.pendingAvatar = null;
+  ui.detectedAgent = null;
   ui.modal = null;
   const root = $('#modalRoot');
   if (root) root.innerHTML = '';
@@ -2850,7 +2872,7 @@ function profileModal(modal) {
     const rows = [
       [t('agent.enable'), agent.enabled ? t('common.yes') : t('common.no')],
       [t('agent.trigger'), agentTriggerText(user)],
-      [t('agent.model'), agent.model ? `${agent.model.providerID}/${agent.model.modelID}` : t('agent.modelDefault')],
+      [t('agent.model'), agent.model ? `${agent.model.providerID}/${agent.model.id || agent.model.modelID}` : t('agent.modelDefault')],
       [t('common.agent'), agent.agentID || t('agent.agentDefault')],
     ];
     if (isSelf) {
@@ -2938,7 +2960,7 @@ async function hydrateSettingsCapabilities() {
     if (model) populateModels(model, data.models || []);
     if (agentID) populateAgents(agentID, data.agents || []);
     if (model && user.agent.model) {
-      const value = `${user.agent.model.providerID}/${user.agent.model.modelID}`;
+      const value = `${user.agent.model.providerID}/${user.agent.model.id || user.agent.model.modelID}`;
       if (![...model.options].some((option) => option.value === value)) model.insertAdjacentHTML('beforeend', `<option value="${esc(value)}">${esc(value)}</option>`);
       model.value = value;
     }
@@ -3173,12 +3195,20 @@ async function handleSaveSettings(form) {
         url: ($('#settingsAgentUrl')?.value || '').trim(),
         username: ($('#settingsUsername')?.value || '').trim() || 'opencode',
         directory: ($('#settingsDirectory')?.value || '').trim(),
-        model: $('#settingsModel')?.value || null,
-        agentID: $('#settingsAgentId')?.value || null,
+        model: $('#settingsModel')?.value || '',
+        agentID: $('#settingsAgentId')?.value || '',
       },
     };
     const agentPassword = $('#settingsAgentPassword')?.value || '';
-    if (agentPassword) body.agent.password = agentPassword;
+    if (agentPassword) {
+      body.agent.password = agentPassword;
+    } else if (
+      ui.detectedAgent &&
+      body.agent.url === ui.detectedAgent.url &&
+      body.agent.username === ui.detectedAgent.username
+    ) {
+      body.agent.useDetectedCredentials = true;
+    }
     const password = $('#settingsPassword')?.value || '';
     if (password) body.password = password;
     const data = await api(`/api/users/${encodeURIComponent(user.id)}`, { method: 'PATCH', body });
@@ -3216,7 +3246,13 @@ async function detectOpencode() {
     const password = $('#settingsAgentPassword');
     if (url) url.value = data.url;
     if (username) username.value = data.username || 'opencode';
-    if (password && data.password) password.value = data.password;
+    ui.detectedAgent = data.hasPassword
+      ? { url: data.url, username: data.username || 'opencode' }
+      : null;
+    if (password && data.hasPassword) {
+      password.value = '';
+      password.placeholder = t('agent.passwordDetected');
+    }
     if (status) {
       status.className = `status-line ${data.reachable ? 'ok' : 'err'}`;
       status.textContent = data.reachable
@@ -3909,6 +3945,7 @@ function handleInput(event) {
     updateSendButton();
     updateMentionPop();
     notifyTyping();
+    saveDraft();
   } else if (target.id === 'agentSearch') {
     ui.agentQuery = target.value;
     renderAgentResults();

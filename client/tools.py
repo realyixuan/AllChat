@@ -88,13 +88,30 @@ async def run_tool_script(
             "timedOut": False,
         }
 
+    output_cap = MAX_TOOL_OUTPUT * 4 + 1
+
+    async def drain(stream: asyncio.StreamReader) -> bytes:
+        """Read a stream, keeping only a bounded prefix so huge output cannot OOM us."""
+        kept = bytearray()
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                break
+            if len(kept) < output_cap:
+                kept.extend(chunk[: output_cap - len(kept)])
+        return bytes(kept)
+
     timed_out = False
+    stdout_task = asyncio.create_task(drain(process.stdout))
+    stderr_task = asyncio.create_task(drain(process.stderr))
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_ms / 1000)
+        await asyncio.wait_for(process.wait(), timeout=timeout_ms / 1000)
     except asyncio.TimeoutError:
         timed_out = True
         _kill_group(process)
-        stdout, stderr = await process.communicate()
+        await process.wait()
+    stdout = await stdout_task
+    stderr = await stderr_task
 
     duration_ms = int((time.monotonic() - started) * 1000)
     out = truncate(strip_ansi(stdout.decode("utf-8", "replace")).strip(), MAX_TOOL_OUTPUT)[0]

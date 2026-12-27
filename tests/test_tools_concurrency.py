@@ -65,6 +65,30 @@ class ToolConcurrencyTest(unittest.TestCase):
                     f"content-{index}",
                 )
 
+    def test_ci_tool_handles_empty_or_partial_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = pathlib.Path(tmp) / "ci-state.json"
+            for state in (
+                {"builds": [], "deployments": [], "queue": []},
+                {"nextBuild": 7, "builds": [], "deployments": [], "queue": []},
+            ):
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "tools" / "ci_tool.py")],
+                    env={
+                        **os.environ,
+                        "ALLCHAT_DATA_DIR": tmp,
+                        "ALLCHAT_COMMAND": "deploy staging",
+                        "ALLCHAT_MESSAGE": "@ci deploy staging",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("No build is available", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 2.13 · **Status:** Implemented (v0.19.1, Python) · **Last updated:** 2026-12-21
+> **Version:** 2.18 · **Status:** Implemented (v0.20.4, Python) · **Last updated:** 2026-12-27
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -139,10 +139,17 @@ AllChat closes that gap by making agents and tools first-class room participants
   quiet); agent replies do not chain into another turn.
 - A room has a name, topic, members, creator, timestamps, and (for groups) a
   unique `handle` generated from the name so the group can be `@mentioned`.
+  Handles are unique across people, tools and groups; registration and tool creation
+  reject a handle that already belongs to a group (409).
 - DM rooms are idempotent: opening a DM with the same person reuses the room.
+  A DM's member list is immutable: `PATCH /api/rooms/:id` rejects any membership
+  change on a DM (400), so one participant can never swap the other out or expose
+  DM history to a third person.
 - A group can be deleted by its creator; deletion also removes its messages, agent
   sessions for that room, read markers, and notifies the members live. Deleting a
-  group also detaches it from any parent group that used it as a member.
+  group also detaches it from any parent group that used it as a member. Deleting
+  an account hands ownership of groups it created to a remaining human member so
+  the group stays manageable.
 - **Clear history.** Any effective member can clear a conversation's stored
   messages for everyone (`DELETE /api/rooms/:id/messages`); the room itself,
   members and tool/groups settings stay, per-room agent sessions are reset, and a
@@ -669,13 +676,13 @@ User {
   createdAt,
   agent?: {                       // humans only
     enabled, url, username, password,            // password never serialized to clients
-    model: { providerID, modelID } | null,
+    model: { providerID, id } | null,            // set via parse_model_ref
     agentID: string | null,
     directory: string | null,
     trigger: "mention"|"off",             // legacy "all" is read as mention
     sessions: { [roomId]: sessionId }
   },
-  reads?: { [roomId]: timestamp } // how far this user has read each room
+  reads?: { [roomId]: timestamp } // how far this user has read each room (internal only; never serialized)
   tool?: {                        // tools only
     command, cwd, timeoutMs, description,
     mode?: "code"|"command",
@@ -723,18 +730,18 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | GET | `/api/auth/me` | the signed-in user |
 | GET | `/api/bootstrap` | me, visible users (people + my own tools), rooms (with unread), settings |
 | GET | `/api/users` | visible participants: all people + only my own tools |
-| POST | `/api/users` | create a **tool** owned by the signed-in human (people register instead) |
+| POST | `/api/users` | create a **tool** owned by the signed-in human (people register instead); handle must not collide with a user or group handle |
 | POST | `/api/avatars` | upload a raw image body (PNG/JPEG/WebP/GIF, max 2 MB); returns `{url}` |
 | GET | `/api/avatars/:name` | serve an uploaded avatar (session-protected, immutable cache) |
-| PATCH | `/api/users/:id` | edit my profile/agent, or one of my own tools (404 for another user's tool); `password` changes mine |
-| DELETE | `/api/users/:id` | delete my account (and my tools), or one of my own tools |
+| PATCH | `/api/users/:id` | edit my profile/agent, or one of my own tools (404 for another user's tool); `password` changes mine; object fields (`avatar`, `agent`, `tool`) are type-checked (400); empty `model`/`agentID` clears them |
+| DELETE | `/api/users/:id` | delete my account (and my tools), or one of my own tools; deleting a human transfers groups they created to a remaining human member |
 | GET | `/api/rooms` | rooms you effectively belong to (direct, creator, or through a child group) + last message |
 | POST | `/api/rooms` | create group/DM or one-member self-chat; a group is only people, only my tools, or only groups I belong to (never a mix); returns `handle` |
-| PATCH | `/api/rooms/:id` | rename, add members (same exclusive kind; groups require actor effective membership + no cycles; tools must be mine); only the group creator can remove members |
+| PATCH | `/api/rooms/:id` | rename, add members (same exclusive kind; groups require actor effective membership + no cycles; tools must be mine); only the group creator can remove members; DMs cannot change members |
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | DELETE | `/api/rooms/:id/messages` | clear all messages in the room for everyone (effective members only); resets stored per-room sessions, broadcasts `room:cleared` |
-| POST | `/api/rooms/:id/messages` | send a human/agent message; stored/switched/forwarded only (no runtime dispatch) |
+| POST | `/api/rooms/:id/messages` | send a human/agent message; stored/switched/forwarded only (no runtime dispatch); `meta` must be an object (400 otherwise) |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/typing` | optional typing presentation signal |
 | GET | `/api/runtime/config` | internal: raw agent config for the signed-in user's client runtime (browser proxy blocks this) |
@@ -756,11 +763,15 @@ presence). Client → server: `{ "type": "hello" }`. Server → client events: `
 | POST | `/api/agent/ask` | run my agent on an ad-hoc question (runtime posts the result) |
 | POST | `/api/agent/cancel` | cancel my active agent turn in a room (`{roomId}`) |
 | GET | `/api/opencode/capabilities?userId=` | proxy local OpenCode models/agents for my config |
-| POST | `/api/opencode/detect` | detect local OpenCode on the client host |
+| POST | `/api/opencode/detect` | detect local OpenCode on the client host; returns `{url, username, hasPassword, source, found, reachable, info}` and never the raw password |
 | POST | `/api/tools/:id/test` | execute my own tool locally without posting |
 
 All other `/api/*` requests are proxied to the relay. Browser access to
-`/api/runtime/*` is blocked by the client node.
+`/api/runtime/*` is blocked by the client node. For `PATCH /api/users/:id`, the proxy
+accepts `agent.useDetectedCredentials: true` (only when the URL/username match the local
+detection) and injects the detected password server-side before forwarding. Only one
+runtime runs per user account even when the same person has multiple session tokens;
+WebSocket upgrades with an `Origin` header must match the request host.
 
 ---
 
@@ -778,9 +789,9 @@ The web client uses the **AllChat/Weave design system** (replaced the earlier We
 - **Messages**: other participants' rows are left-aligned with avatar, author name, role/agent/tool pill, optional `You` pill, forwarded tag, timestamp and hover action strip (reply, copy, **Ask my agent** on other people's messages when your agent is enabled, and a more menu with copy/reply/mention/ask agent) at its original right-edge position in the header. Messages are flat (no message bubbles) and all left-aligned on the canvas with 42 px avatars in medium-rich gradient default tones (blue, sky, violet, green, amber, rose with a soft 135° top-left-to-bottom-right gradient and matching deep coloured foreground; no gray/white defaults) — teammates, tools, groups and the signed-in user's own messages (human, streaming preview, `/agent` pending/exchange cards and agent replies posted under their account) use the original left layout with the avatar on the left; tool outputs are flat mono command header + Markdown output without an enclosing card. Message bodies render sanitised Markdown (`marked` + `DOMPurify`, fenced code, tables, quotes, links with `noopener`, copy buttons). Quote replies show a clickable reference to the parent message that scrolls to and flashes it. Tool messages use an Agent-style card with a mono `$ command` header, exit code/duration/timeout/truncated meta and Markdown output. Agent `/agent` exchanges render as one card with the question and answer; streaming previews use the same card with a cursor. Human `via agent` messages show an Agent pill. Day dividers separate days; system messages use a quiet system line.
 - **Empty state**: an illustrative avatar, room welcome title and short hint occupy the message pane when a room has no messages.
 - **Scroll/read model**: preserved from the previous client — `scroll-behavior: auto`, incremental append into `#msgList` rather than rebuilding, exact reading-position restore when returning to a room, per-message read-progress updates and server-stored read markers, an **unread divider** before the first unread message, a floating **`N new messages`** jump pill when scrolled up, and a follow-to-bottom only while the reader is at the bottom or sent/started their own agent. Sending always jumps to the bottom.
-- **Composer**: bordered rounded composer with auto-growing textarea, mention button, hint line (`Enter` sends, `Shift+Enter` newline, `/agent` asks your agent) and send button; focus shows a thin 1px accent highlight (no heavy glow); Stop button appears beside Send while your own agent is replying and calls the client-node cancel endpoint. Reply strip shows the message being replied to. `/agent <question>` runs the local ask flow and displays a pending Q/A card; the answer streams into it and then settles as one exchange card without posting the question as a separate message. Pending state suppresses duplicate/empty replies silently.
+- **Composer**: bordered rounded composer with auto-growing textarea, mention button, hint line (`Enter` sends, `Shift+Enter` newline, `/agent` asks your agent) and send button; focus shows a thin 1px accent highlight (no heavy glow); Stop button appears beside Send while your own agent is replying and calls the client-node cancel endpoint. Reply strip shows the message being replied to. Drafts (text + reply target) are kept per room in memory: switching rooms saves the current draft, shows the target room's own draft (empty if none) and stops typing in the room you left; sending or `/agent` clears that room's draft. `/agent <question>` runs the local ask flow and displays a pending Q/A card; the answer streams into it and then settles as one exchange card without posting the question as a separate message. Pending state suppresses duplicate/empty replies silently.
 - **Waiting zone**: unaddressed group messages triaged by agents show a tinted bar above the composer with compact agent chips (waiting vs thinking dots). It never becomes a message row and disappears chip-by-chip.
-- **Context panel**: for groups it shows the square avatar/name/topic/meta, **Agents** section (members with enabled agents, trigger status, click opens profile), **Members** section (humans, tools, child groups with role/handle, owner pill, click opens profile/room, expand/collapse beyond four), and **Actions** (Edit group, Clear history, Delete group for the creator). For DMs it shows contact summary with presence, profile details, agent attachment summary (credentials only on the user's own profile/settings), shared groups and actions (Direct message / Profile / Edit profile). Tool profiles show command/owner/mode/timeout and Edit/Start conversation actions.
+- **Context panel**: for groups it shows the square avatar/name/topic/meta, **Agents** section (members with enabled agents, trigger status, click opens profile; when none are present it shows only the empty hint, no Add button), and **Members** section (humans, tools, child groups with role/handle, owner pill, click opens profile/room, expand/collapse beyond four). Group settings (header gear), including Clear history and Delete group (creator only), live in the group settings modal. For DMs it shows contact summary with presence, profile details, agent attachment summary (credentials only on the user's own profile/settings), shared groups and actions (Direct message / Profile / Edit profile). Tool profiles show command/owner/mode/timeout and Edit/Start conversation actions.
 - **Agents & tools modal**: rail/Header access; searchable card grid with filters All / People / Agents / Tools; cards show avatar, name, role, description, tags (person/agent/tool, role, enabled status, tool owner), availability and actions (**Profile**, **Edit** for tools, **Add to group** when compatible with the active group or **In this group** when already present). Footer offers **Create tool**.
 - **Modals**: all use the new rounded modal layer with close button, footer actions, keyboard focus trap, Esc/backdrop close and focus restore:
   - **New group**: name, topic, People / Tools / Groups segmented type (exclusive — never mixed), dedicated member checklist for the selected type (self locked for people), validation and POST `/api/rooms`.
@@ -826,7 +837,14 @@ AllChat is designed for a trusted network, but it now has real accounts.
   Tool creation is limited to your own tools/owner.
 - **OpenCode credentials** live in the relay store (mode 0600) and are redacted from
   participant APIs; the signed-in user's client runtime fetches its own config through
-  the internal runtime endpoint (browser proxy blocks `/api/runtime/*`).
+  the internal runtime endpoint (browser proxy blocks `/api/runtime/*`). Local OpenCode
+  detection (`POST /api/opencode/detect`) returns only metadata (`url`, `username`,
+  `hasPassword`, `reachable`) — never the raw password; the client node applies detected
+  credentials server-side when saving settings marked `useDetectedCredentials: true`.
+- Per-user read markers (`reads`) are internal state and are never serialized to other
+  participants. Uploaded avatar files are only deleted once no profile references them.
+  Unexpected server errors return a generic `Internal server error.` message (details
+  stay in the server log).
 - **What is still missing:** rate limiting, email verification, password reset,
   team ownership/roles, audit logs. Treat an exposed deployment accordingly.
 - The proxy only accepts `http:`/`https:` URLs and blocks link-local/cloud-metadata
@@ -842,8 +860,10 @@ AllChat is designed for a trusted network, but it now has real accounts.
 ## 10. Persistence and configuration
 
 - Relay `DATA_DIR` (default `./data`) contains `store.json`, `avatars/` and
-  `tools/` scripts/settings; client `CLIENT_DATA_DIR` (default `./data/client`)
-  contains captured sessions and the OpenCode session map (`runtime-sessions.json`).
+  `tools/` scripts/settings; client `CLIENT_DATA_DIR` (default `./data/client`,
+  packaged installs `/var/lib/allchat/client`, created by the installer/deb for the
+  service user) contains captured sessions and the OpenCode session map
+  (`runtime-sessions.json`).
 - Environment: `PORT` (default relay 8899 / client 8900), `HOST` (default
   `0.0.0.0`), `OPENCODE_URL`, `OPENCODE_USERNAME` (default `opencode`),
   `OPENCODE_PASSWORD`, `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`,
@@ -946,6 +966,11 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 2.18 | 2026-12-27 | Removed the group **Actions** section (Edit group / Clear history / Delete group) from the context panel; those actions remain in the group settings modal opened from the header gear. Updated UI smoke coverage. Version 0.20.4. |
+| 2.17 | 2026-12-27 | Removed the **Add** button from the context panel's empty Agents section (the empty-state hint remains; adding agents is still available from the section header and rail). Version 0.20.3. |
+| 2.16 | 2026-12-27 | Composer drafts are per room: switching rooms saves the draft (text + reply target), restores that room's own draft, stops typing in the previous room and clears the mention menu; send/`/agent` and room deletion clear the draft. Added UI smoke coverage. Version 0.20.2. |
+| 2.15 | 2026-12-22 | Composer send guard: while a message or `/agent` request is in flight, rapid double Enter/click sends once (send button disabled, duplicate POST prevented). Added UI smoke coverage. Version 0.20.1. |
+| 2.14 | 2026-12-22 | Bug-fix sweep: DMs reject membership changes (stops history exposure); `/api/opencode/detect` never returns the local OpenCode password (PATCH via client proxy supports `agent.useDetectedCredentials` to apply it server-side); client installs/deb create and configure `/var/lib/allchat/client`; avatar files are deleted only when unreferenced; handles are unique across people, tools and groups; malformed object fields and `timeoutMs` return 400 and unexpected errors return a generic message; `reads` is no longer serialized; deleting an account transfers group ownership; one runtime per user across multiple session tokens; client proxy/serve fixes (ws Origin check, `is_relative_to`, Content-Length); UI model display/clear fixes and detected-password placeholder; `files_tool grep <file>`, `ci_tool` empty-state guards, bounded tool output, `ops` ping option guard, DOMPurify fail-closed, `ui.js` modal root, `ALLCHAT_DISABLE_AUTODETECT` honored. Version 0.20.0. |
 | 2.13 | 2026-12-21 | Restyled Night mode control in Settings → Preferences → Appearance to match Reduce motion (switch row with title + hint + toggle) instead of segmented Light/Night buttons. Version 0.19.1. |
 | 2.12 | 2026-12-21 | Added Night mode: Light / Night theme switch in Settings → Preferences → Appearance, persisted per browser (`allchat.theme`), defaults to OS colour scheme, applied pre-paint on chat and sign-in pages; full dark token palette plus dark rail, overlays, inputs, cards, cards/modals, code blocks, tool headers and auth page. Version 0.19.0. |
 | 2.11 | 2026-12-21 | Unified and minimized the vertical margin between participants: every message block (own, other human, agent, tool) now uses the same 3 px/4 px padding and a 2 px gap between distinct speakers; same-speaker follow-ups stay at 0 margin. Version 0.18.11. |
