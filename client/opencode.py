@@ -486,6 +486,15 @@ def build_agent_prompt(
             "- When your task is complete, reply with the final answer and NO @ tool mention; that ends the loop.\n\n"
         )
     multi_tool_group = is_tool_room and len(room_tools) > 1
+    has_tool = any(tool and tool.get("kind") == "tool" for tool in room_tools)
+    tool_call_rule = (
+        "Tool call rule: each tool runs at most ONCE per message — only the first "
+        "\"@tool <command>\" line for that tool executes; repeating @tool later in the same "
+        "message does NOT run it again. Put each call on its own line. If you need another "
+        "command for the same tool, wait for its reply and send it in a new message.\n\n"
+        if has_tool
+        else ""
+    )
 
     header = (
         f'[AllChat] You are the personal agent of @{owner["handle"]} '
@@ -493,6 +502,7 @@ def build_agent_prompt(
         f"You speak on {owner['displayName']}'s behalf. Be concise, practical and format the answer as Markdown.\n\n"
         f"Participants in this room:\n{participants}\n\n"
         f"{tool_room_rules}"
+        f"{tool_call_rule}"
         f"Recent conversation (oldest first, for context):\n{transcript or '(no earlier messages)'}"
     )
 
@@ -551,13 +561,15 @@ def build_agent_prompt(
             "@redis GET deploy:version). You may include MULTIPLE DIFFERENT tools in one message "
             "(one call line per tool); the relay runs them concurrently, waits for all to finish, "
             "and returns one combined tool-result turn. For the same tool only one call line per "
-            "message runs. Never write a tool's @handle in prose — use `@tool` in backticks when discussing it."
+            "message runs (only the first call line executes; repeating @tool later in the same "
+            "message does NOT run it again). Never write a tool's @handle in prose — use `@tool` in backticks when discussing it."
         )
     else:
         tool_call_guidance = (
             "If you need live data or an action, put exactly ONE tool call on its own line, "
-            "for example: @redis GET deploy:version. If you need several instructions, send one "
-            "and wait for its reply before sending the next. Never write a tool's @handle in prose "
+            "for example: @redis GET deploy:version. Multiple call lines for the same tool in one "
+            "message do NOT all run — only the first executes; if you need several instructions, "
+            "send one and wait for its reply before sending the next. Never write a tool's @handle in prose "
             "— use `@tool` in backticks when discussing it."
         )
 

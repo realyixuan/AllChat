@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import pathlib
@@ -32,7 +33,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from shared.config import (
     DATA_DIR,
     MAX_HOPS,
-    MAX_TEXT,
+    MAX_JSON_BODY_BYTES,
+    MAX_MESSAGE_BYTES,
     PROJECT_ROOT,
     VERSION,
     listen_hosts,
@@ -343,14 +345,43 @@ class Hub:
                 self._clients.pop(id(ws), None)
 
 
+async def _read_capped_body(request: Request, limit: int) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            if int(declared) > limit:
+                raise ApiError("Request body is too large.", 413, tag="body-too-large")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise ApiError("Request body is too large.", 413, tag="body-too-large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _read_json(request: Request) -> dict:
     try:
-        data = await request.json()
+        data = json.loads((await _read_capped_body(request, MAX_JSON_BODY_BYTES)).decode("utf-8"))
+    except ApiError:
+        raise
     except Exception:
         raise ApiError("Invalid JSON body.", 400) from None
     if not isinstance(data, dict):
         raise ApiError("Invalid JSON body.", 400)
     return data
+
+
+def _message_text(value: Any) -> str:
+    """Validate a message's text against the 1 MB UTF-8 limit."""
+    if not isinstance(value, str):
+        return ""
+    if len(value.encode("utf-8")) > MAX_MESSAGE_BYTES:
+        raise ApiError("Message is too long (1 MB max).", 413, tag="message-too-long")
+    return value
 
 
 CLIENT_TOKEN_HEADER = "x-allchat-client"
@@ -1577,7 +1608,7 @@ def create_app(
         if author.get("kind") != "human":
             raise ApiError("Only people can post messages.", 403)
 
-        text = as_string(body.get("text"), MAX_TEXT).strip()
+        text = _message_text(body.get("text")).strip()
 
         client_id = as_string(body.get("clientId"), 80)
         if client_id:
@@ -1710,7 +1741,7 @@ def create_app(
         tool = store.user_by_id(as_string(body.get("authorId"), 80))
         if not owns_tool(user["id"], tool) or room.get("createdBy") != user["id"]:
             raise ApiError("Unknown tool.", 404)
-        text = as_string(body.get("text"), MAX_TEXT)
+        text = _message_text(body.get("text"))
         if not text.strip():
             raise ApiError("Message text is required.", 400)
         parent = None

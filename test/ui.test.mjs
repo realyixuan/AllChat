@@ -154,6 +154,43 @@ async function main() {
     // --- new shell layout ------------------------------------------------
     check((await page.$$('.conv-row')).length >= 3, 'seeded conversations are listed in the sidebar');
     check(await page.evaluate(() => Boolean(document.querySelector('#msgList') && document.querySelector('#context') && document.querySelector('#composerInput'))), 'new shell regions are present (sidebar, messages, composer, context)');
+    check(await page.evaluate(() => document.getElementById('composerInput').maxLength === 1048576), 'composer allows messages up to 1 MB');
+    const composerBase = await page.evaluate(() => ({
+      ta: document.getElementById('composerInput').getBoundingClientRect().height,
+      box: document.getElementById('composer').getBoundingClientRect().height,
+    }));
+    await page.evaluate(() => {
+      const ta = document.getElementById('composerInput');
+      ta.value = 'line 1';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const composerOneLine = await page.evaluate(() => ({
+      ta: document.getElementById('composerInput').getBoundingClientRect().height,
+      box: document.getElementById('composer').getBoundingClientRect().height,
+      sendVisible: !document.getElementById('sendBtn').hidden,
+    }));
+    check(composerBase.ta <= 32, `composer starts at one-line height (${composerBase.ta.toFixed(1)})`);
+    check(composerOneLine.sendVisible && Math.abs(composerOneLine.box - composerBase.box) < 1 && Math.abs(composerOneLine.ta - composerBase.ta) < 1, `composer height does not jump when the send button appears (${composerBase.box.toFixed(1)} -> ${composerOneLine.box.toFixed(1)})`);
+    await page.evaluate(() => {
+      const ta = document.getElementById('composerInput');
+      ta.value = 'line 1\nline 2';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const composerTwoLines = await page.evaluate(() => document.getElementById('composerInput').getBoundingClientRect().height);
+    check(composerTwoLines > composerBase.ta + 5, `composer grows when text wraps to a second line (${composerBase.ta.toFixed(1)} -> ${composerTwoLines.toFixed(1)})`);
+    await page.evaluate(() => {
+      const ta = document.getElementById('composerInput');
+      ta.value = 'line 1\nline 2\nline 3\nline 4\nline 5';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const composerGrown = await page.evaluate(() => document.getElementById('composerInput').getBoundingClientRect().height);
+    check(composerGrown > composerTwoLines && composerGrown <= 132, `composer keeps growing for more lines (${composerTwoLines.toFixed(1)} -> ${composerGrown.toFixed(1)})`);
+    await page.evaluate(() => {
+      const ta = document.getElementById('composerInput');
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    check(Math.abs((await page.evaluate(() => document.getElementById('composerInput').getBoundingClientRect().height)) - composerBase.ta) < 1, 'composer shrinks back to base height when cleared');
     check(await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('16px "Inter"') && getComputedStyle(document.body).fontFamily.includes('Inter'); }), 'self-hosted Inter font is loaded');
     check(await page.evaluate(() => Boolean(document.querySelector('#context')?.innerText.trim())), 'context panel renders for the active conversation');
     check((await page.$$('.rail-btn')).length >= 3, 'left rail carries navigation');
@@ -267,6 +304,7 @@ async function main() {
     await clearComposer();
     await page.click('#composerInput');
     await page.type('#composerInput', 'draft-one');
+    check(await page.evaluate(() => !document.getElementById('sendBtn').hidden), 'send button appears when the composer has text');
     await clickRoomByName(otherName);
     const otherDraft = await composerValue();
     check(otherDraft === '', `switching rooms does not carry the composer text (got "${otherDraft}")`);
@@ -276,6 +314,7 @@ async function main() {
     const restoredDraft = await composerValue();
     check(restoredDraft === 'draft-one', `returning to a room restores its own draft (got "${restoredDraft}")`);
     await clearComposer();
+    check(await page.evaluate(() => document.getElementById('sendBtn').hidden), 'send button hides again when the composer is cleared');
     await clickRoomByName(otherName);
     check((await composerValue()) === 'draft-two', 'the other room keeps its draft while switching back and forth');
     await clearComposer();
@@ -297,6 +336,27 @@ async function main() {
     await page.waitForFunction(() => [...document.querySelectorAll('.tool-bubble')].some((node) => /uptime/i.test(node.innerText)), { timeout: 25_000 });
     check(await page.evaluate(() => [...document.querySelectorAll('.tool-bubble')].some((node) => /uptime/i.test(node.innerText))), 'mentioning @ops executes the tool and posts its output');
     check(await page.evaluate(() => [...document.querySelectorAll('.tool-bubble')].some((node) => /exit 0/.test(node.innerText))), 'tool card shows the exit status');
+    const longPath = `/tmp/${'very-long-directory-name/'.repeat(6)}`;
+    await page.click('#composerInput');
+    await page.type('#composerInput', `@ops disk ${longPath}`);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction((p) => [...document.querySelectorAll('.tool-bubble')].some((node) => node.innerText.includes(p)), { timeout: 25_000 }, longPath);
+    const expandState = await page.evaluate((p) => {
+      const card = [...document.querySelectorAll('.tool-card')].reverse().find((node) => node.querySelector('.tool-command')?.textContent.includes(p));
+      if (!card) return null;
+      const toggle = card.querySelector('.tool-toggle');
+      const cmd = card.querySelector('.tool-command');
+      const before = getComputedStyle(cmd);
+      const collapsed = { toggleHidden: toggle.hidden, whiteSpace: before.whiteSpace, textOverflow: before.textOverflow, height: cmd.getBoundingClientRect().height };
+      toggle.click();
+      const after = getComputedStyle(cmd);
+      const expanded = { cls: card.classList.contains('is-expanded'), whiteSpace: after.whiteSpace, height: cmd.getBoundingClientRect().height, aria: toggle.getAttribute('aria-expanded'), full: cmd.textContent.includes(p) };
+      toggle.click();
+      return { collapsed, expanded, recollapsed: !card.classList.contains('is-expanded') };
+    }, longPath);
+    check(expandState && !expandState.collapsed.toggleHidden && expandState.collapsed.whiteSpace === 'nowrap' && expandState.collapsed.textOverflow === 'ellipsis', `long tool command is collapsed with a toggle (${JSON.stringify(expandState?.collapsed)})`);
+    check(expandState && expandState.expanded.cls && expandState.expanded.whiteSpace === 'pre-wrap' && expandState.expanded.height > expandState.collapsed.height && expandState.expanded.aria === 'true' && expandState.expanded.full, `tool command expands to show the complete command (${JSON.stringify(expandState?.expanded)})`);
+    check(expandState && expandState.recollapsed, 'tool command collapses again');
     const toolWidths = await page.evaluate(() => {
       const chat = document.getElementById('chat').getBoundingClientRect().width;
       const cards = [...document.querySelectorAll('.tool-card')];
@@ -733,6 +793,16 @@ async function main() {
       }, { timeout: 8_000 }, { name: target.name, count: countBeforeReload });
       check(true, `unread count survives a page reload (${countBeforeReload})`);
       check(await page.evaluate(() => Boolean(document.querySelector('.unread.has-agent .icon'))), 'agent marker survives a page reload');
+      // Context panel closed/open state survives reload.
+      await page.evaluate(() => document.querySelector('#context [data-action="close-panel"]')?.click());
+      check(await page.evaluate(() => document.getElementById('app').classList.contains('panel-closed')), 'closing the context panel hides it');
+      await page.reload({ waitUntil: 'networkidle0' });
+      await page.waitForSelector('.conv-row');
+      await sleep(300);
+      check(await page.evaluate(() => document.getElementById('app').classList.contains('panel-closed')), 'closed context panel stays closed after reload');
+      await page.evaluate(() => document.querySelector('[data-action="toggle-info"]')?.click());
+      await sleep(100);
+      check(await page.evaluate(() => !document.getElementById('app').classList.contains('panel-closed')), 'info toggle reopens the context panel');
       // Notifications popover lists the incoming activity.
       await page.click('#rail-notices');
       await page.waitForSelector('#noticePopover:not([hidden])', { timeout: 5_000 });

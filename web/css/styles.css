@@ -426,9 +426,9 @@ a { color: var(--accent-hover); }
 .composer-wrap { flex: none; position: relative; z-index: 5; padding: 8px 24px 15px; background: var(--surface); }
 .composer { position: relative; max-width: 900px; margin: 0 auto; padding: 9px 9px 7px 13px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: 0 6px 20px color-mix(in oklab, var(--fg) 6%, transparent); transition: border-color var(--motion-fast), box-shadow var(--motion-fast); }
 .composer:focus-within { border-color: color-mix(in oklab, var(--accent) 58%, var(--border)); box-shadow: var(--focus-ring), 0 8px 22px color-mix(in oklab, var(--fg) 6%, transparent); }
-#composerInput { display: block; width: 100%; min-height: 29px; max-height: 132px; padding: 2px 2px 6px; border: 0; outline: 0; resize: none; background: transparent; color: var(--fg); font: 400 14px/1.6 var(--font-body); caret-color: var(--accent); }
+#composerInput { display: block; width: 100%; height: 30px; min-height: 30px; max-height: 132px; padding: 2px 2px 6px; overflow-y: auto; border: 0; outline: 0; resize: none; background: transparent; color: var(--fg); font: 400 14px/1.6 var(--font-body); caret-color: var(--accent); }
 #composerInput::placeholder, #threadInput::placeholder, input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
-.composer-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
+.composer-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; min-height: 40px; }
 .composer-tools { display: flex; align-items: center; gap: 1px; min-width: 0; }
 .tool-btn { position: relative; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; color: var(--fg-2); transition: background-color var(--motion-fast), color var(--motion-fast); }
 .tool-btn:hover { background: var(--bg); color: var(--fg); }
@@ -905,7 +905,13 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .tool-card .ac-head { padding-bottom: 2px; }
 .tool-head { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; margin: 8px 14px 0; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 9px; background: color-mix(in oklab, var(--surface) 70%, var(--bg)); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.4; color: var(--fg-2); }
 .prompt-sign { flex: none; color: var(--accent-hover); font-weight: 700; }
-.tool-head .tool-command { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-head .tool-command { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-card.is-expanded .tool-head .tool-command { overflow: visible; text-overflow: clip; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-head .tool-toggle { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--border-soft); border-radius: 6px; background: color-mix(in oklab, var(--surface) 70%, var(--bg)); color: var(--fg-2); cursor: pointer; transition: background-color var(--motion-fast), border-color var(--motion-fast); }
+.tool-head .tool-toggle[hidden] { display: none; }
+.tool-head .tool-toggle:hover { background: var(--surface); border-color: var(--border); }
+.tool-head .tool-toggle .icon { width: 13px; height: 13px; transition: transform var(--motion-fast); }
+.tool-card.is-expanded .tool-head .tool-toggle .icon { transform: rotate(180deg); }
 .tool-head .exit { flex: none; display: inline-flex; align-items: center; gap: 6px; color: var(--success-ink); font-size: 10.5px; font-weight: 600; }
 .tool-head .exit.fail { color: var(--danger-ink); }
 .tool-body { margin: 8px 14px 12px; }
@@ -951,7 +957,7 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .triage-dots i:nth-child(3) { animation-delay: .3s; }
 
 /* Composer extras: stop button */
-.composer-actions { display: flex; align-items: center; gap: 6px; }
+.composer-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .stop-btn { min-height: 36px; padding: 0 12px; border: 1px solid color-mix(in oklab, var(--danger) 28%, var(--border)); border-radius: 10px; background: color-mix(in oklab, var(--danger) 7%, var(--surface)); color: var(--danger-ink); font-size: 12px; font-weight: 700; transition: background-color var(--motion-fast); }
 .stop-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--danger) 12%, var(--surface)); }
 .stop-btn:disabled { opacity: .55; cursor: default; }

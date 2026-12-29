@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 2.19 · **Status:** Implemented (v0.20.5, Python) · **Last updated:** 2026-12-27
+> **Version:** 2.30 · **Status:** Implemented (v0.21.6, Python) · **Last updated:** 2026-12-28
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -352,6 +352,29 @@ Safety rules:
   combined result; it also tells the agent that only the first call line per tool
   in a message runs, so a second command for the same tool needs a later message.
   Single-tool rooms keep the one-instruction-per-message rule.
+- **Why one call per tool per message.** This is a deliberate design trade-off,
+  and agents are told the rule in the prompt:
+  1. **One tool = one command string.** Tools read `ALLCHAT_COMMAND` as a single
+     value, and `tool_command_line()` takes the first line starting with
+     `@handle`. A second `@sameTool` line has no batch protocol to execute, so it
+     would either be concatenated into one malformed command (human messages) or
+     silently ignored (agent messages).
+  2. **Reply correlation and dedupe.** Tool jobs are keyed by
+     `messageId:toolId` in `executed_tools`, and fan-in counts `toolJobs` per
+     trigger message; two calls to the same tool in one message would collide on
+     that key and on the single `parentId` link, making results impossible to
+     match to calls without per-call IDs.
+  3. **Ordering and statefulness.** Same-tool calls can be order-dependent
+     (Redis commands, file writes, SQL writes); running them concurrently would
+     race. One call → wait for the result → decide the next call keeps behavior
+     deterministic and lets the agent react to failures first.
+  4. **Loop control / termination.** The agent loop ends on a reply with no
+     `@mention`; each agent message produces at most one `tool-result` turn.
+     Allowing N same-tool calls per message would amplify tool messages (tools
+     have no hop budget) and make it ambiguous when the combined result returns.
+  Different tools are safe to batch because each has its own handle line and
+  the fan-in explicitly waits for all of them before producing one combined
+  `tool-result` turn.
 - Tool execution is client-node side (the script runs on the client-node host).
 - Config: command template, working directory, timeout (default 20 s).
 - Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
@@ -440,7 +463,7 @@ intended.
 - Message bubbles (including tool cards, whose 720px cap is removed) can stretch
   to the full chat-room width: the old 74% / 680px max-width cap is removed;
   `.msg-main` fills the row beside the avatar, with bubbles capped at 100%.
-- Composer: one auto-growing textarea; Enter sends, Shift+Enter adds a newline,
+- Composer: one-line-high auto-growing textarea (~30 px) that grows as text wraps onto new lines (max 132 px, scrolls internally); Enter sends, Shift+Enter adds a newline,
   and typing `@` opens the mention autocomplete. `@` is the routing syntax. A
   leading `/agent <question>` speaks the question **directly to your own agent**:
   no chat message is posted and nothing is dispatched, so other agents and tools
@@ -607,15 +630,18 @@ New message for you:
 @carol: ...
 Rules:
 - Need live data? Put the tool call on its own line: @redis GET deploy:version
+- Tool call rule: each tool runs at most ONCE per message — only the first
+  "@tool <command>" line for that tool executes; repeating @tool in one message
+  does NOT run it again. Wait for the reply, then send the next command.
 - Do not invent tool output; wait for the tool reply.
 - Mention teammates only when they must act. Do not prefix replies with your name.
 ```
 
 When a tool answers one of the agent's messages, the follow-up frame changes shape: it
 states that the tool has answered, includes the original request and the tool output in a
-fenced block, and instructs the agent not to call that tool again but to finish with the
-final answer. The relay also records the originating human message so the agent stays on
-task.
+fenced block, and lets the agent call the tool again with a new command (still one call
+per tool per message) or finish with a final answer that has no `@` mention. The relay
+also records the originating human message so the agent stays on task.
 
 ### 5.6 Client node (split deployment)
 
@@ -713,6 +739,11 @@ Message {
 
 Store file: `{ version, users, rooms, messages: { [roomId]: Message[] }, meta }`.
 Messages are capped per room (default 2 000) and the file is rewritten atomically.
+A message's text is capped at **1 MB of UTF-8** (`MAX_MESSAGE_BYTES`): longer text is
+rejected with `413` and tag `message-too-long` instead of being silently truncated.
+The cap applies to message text only — image/file uploads (for example avatar uploads,
+2 MB) are excluded. JSON request bodies are capped at 3 MB (`413`, tag `body-too-large`)
+on both the relay and the client-node proxy; raw avatar uploads bypass that JSON cap.
 
 ---
 
@@ -741,11 +772,11 @@ Messages are capped per room (default 2 000) and the file is rewritten atomicall
 | DELETE | `/api/rooms/:id` | delete a group (creator only) |
 | GET | `/api/rooms/:id/messages?limit=&before=` | history (ascending) |
 | DELETE | `/api/rooms/:id/messages` | clear all messages in the room for everyone (effective members only); resets stored per-room sessions, broadcasts `room:cleared` |
-| POST | `/api/rooms/:id/messages` | send a human/agent message; stored/switched/forwarded only (no runtime dispatch); `meta` must be an object (400 otherwise) |
+| POST | `/api/rooms/:id/messages` | send a human/agent message; stored/switched/forwarded only (no runtime dispatch); `meta` must be an object (400 otherwise); text max 1 MB UTF-8 (413 `message-too-long`) |
 | POST | `/api/rooms/:id/read` | mark a room read up to a timestamp (stored on the user) |
 | POST | `/api/typing` | optional typing presentation signal |
 | GET | `/api/runtime/config` | internal: raw agent config for the signed-in user's client runtime (browser proxy blocks this) |
-| POST | `/api/runtime/messages` | internal: post a tool-authored reply for a tool owned by the signed-in user |
+| POST | `/api/runtime/messages` | internal: post a tool-authored reply for a tool owned by the signed-in user; text max 1 MB UTF-8 (413 `message-too-long`) |
 | POST | `/api/runtime/events` | internal: broadcast validated runtime presentation events (`agent:typing`, `agent:delta`, `agent:cancelled`, `agent:error`, `triage:*`, `toast`) to the room audience |
 
 Relay WebSocket `/ws` requires the session cookie (and client token when configured).
@@ -781,15 +812,15 @@ The web client uses the **AllChat/Weave design system** (replaced the earlier We
 
 - **Night mode**: Settings → Preferences → Appearance has a Night mode switch styled like Reduce motion (`allchat.theme` in localStorage, defaults to the OS `prefers-color-scheme` when unset; applied before CSS loads to avoid flash). Night mode swaps the design tokens to a dark blue-slate palette (`#0d131d` background, `#151e2b` surfaces, `#e8eef8` ink), darkens rails/overlays/code blocks and keeps the same component layout; the sign-in page follows the stored theme too.
 - **Design tokens & fonts**: light mode uses white surfaces `#ffffff`, blue-tinted page/sidebar `#f5f8ff`, warm accent `#eaf1ff`, ink `#101828`, secondary `#344054`, muted `#667085`, border `#d7e0ef` / `#edf2f8`, accent `#2563eb`, success `#16a34a`, warn `#f59e0b`, danger `#ef4444`. Inter for display and body, IBM Plex Mono for meta/code (self-hosted under `web/assets/fonts/`). Radii 10–20 px, soft shadows and 150/240 ms motion with standard easing; `prefers-reduced-motion` and the manual Reduce motion preference are respected.
-- **Shell**: four-column desktop grid — 68 px dark **rail** (brand/home, Chats, Agents & tools, Notifications, Settings, avatar), 292 px **conversation sidebar**, flexible **chat** column, 308 px **context panel**. The context panel is open by default on ≥1280 px, a slide-over on 1024–1279 px, and below 1024 px the sidebar becomes a slide-over drawer; below 720 px the rail is hidden and mobile quick actions (Agents & tools / Settings) appear in the sidebar footer. No horizontal overflow from 360 px upward.
+- **Shell**: four-column desktop grid — 68 px dark **rail** (brand/home, Chats, Agents & tools, Notifications, Settings, avatar), 292 px **conversation sidebar**, flexible **chat** column, 308 px **context panel**. The context panel is open by default on ≥1280 px and its open/closed state is persisted per browser (`allchat.panel`), so a closed panel stays closed across page reloads; it is a slide-over on 1024–1279 px, and below 1024 px the sidebar becomes a slide-over drawer; below 720 px the rail is hidden and mobile quick actions (Agents & tools / Settings) appear in the sidebar footer. No horizontal overflow from 360 px upward.
 - **Rail**: blue brand tile returns to the default room; Chats highlights; Agents & tools opens the modal; Notifications opens the popover and shows an unread dot; Settings/avatar open the settings modal with tooltips. Active rail buttons show a 3 px accent bar.
 - **Sidebar**: **Search** trigger (`Ctrl/Cmd+K` search modal) and **New group** button (no brand/wordmark row). Below, conversations are split into **Groups** and **Direct messages**, each sorted by last activity: 38 px square group avatar or circular DM avatar with live presence dot, name, relative time, one-line preview (`Author: …`), working dot while a participant is typing/running, and a blue unread pill. Agent replies in the unread backlog add a sparkle glyph inside the pill and update its title; colour is not the sole signal. The sidebar footer carries only the mobile quick actions (Agents & tools / Settings); the signed-in user profile entry point is the rail avatar.
 - **Chat header**: menu button on mobile, room/person avatar, name, and meta line with live online/offline status or member/agent/tool counts plus topic; a `reconnecting…` label appears only when the WebSocket drops. Actions: search, **Add agent** (opens Agents & tools modal) for groups, and an **Info** toggle that shows/hides the context panel. No separate connected pill.
 - **Pin bar**: when a group has a topic, a tinted strip below the header shows the pinned topic with a **View** button that opens the context panel. Hidden for DMs.
-- **Messages**: other participants' rows are left-aligned with avatar, author name, role/agent/tool pill, optional `You` pill, forwarded tag, timestamp and hover action strip (reply, copy, **Ask my agent** on other people's messages when your agent is enabled, and a more menu with copy/reply/mention/ask agent) at its original right-edge position in the header. Messages are flat (no message bubbles) and all left-aligned on the canvas with 42 px avatars in medium-rich gradient default tones (blue, sky, violet, green, amber, rose with a soft 135° top-left-to-bottom-right gradient and matching deep coloured foreground; no gray/white defaults) — teammates, tools, groups and the signed-in user's own messages (human, streaming preview, `/agent` pending/exchange cards and agent replies posted under their account) use the original left layout with the avatar on the left; tool outputs are flat mono command header + Markdown output without an enclosing card. Message bodies render sanitised Markdown (`marked` + `DOMPurify`, fenced code, tables, quotes, links with `noopener`, copy buttons). Quote replies show a clickable reference to the parent message that scrolls to and flashes it. Tool messages use an Agent-style card with a mono `$ command` header, exit code/duration/timeout/truncated meta and Markdown output. Agent `/agent` exchanges render as one card with the question and answer; streaming previews use the same card with a cursor. Human `via agent` messages show an Agent pill. Day dividers separate days; system messages use a quiet system line.
+- **Messages**: other participants' rows are left-aligned with avatar, author name, role/agent/tool pill, optional `You` pill, forwarded tag, timestamp and hover action strip (reply, copy, **Ask my agent** on other people's messages when your agent is enabled, and a more menu with copy/reply/mention/ask agent) at its original right-edge position in the header. Messages are flat (no message bubbles) and all left-aligned on the canvas with 42 px avatars in medium-rich gradient default tones (blue, sky, violet, green, amber, rose with a soft 135° top-left-to-bottom-right gradient and matching deep coloured foreground; no gray/white defaults) — teammates, tools, groups and the signed-in user's own messages (human, streaming preview, `/agent` pending/exchange cards and agent replies posted under their account) use the original left layout with the avatar on the left; tool outputs are flat mono command header + Markdown output without an enclosing card. Message bodies render sanitised Markdown (`marked` + `DOMPurify`, fenced code, tables, quotes, links with `noopener`, copy buttons). Quote replies show a clickable reference to the parent message that scrolls to and flashes it. Tool messages use an Agent-style card with a mono `$ command` header (truncated with an expand toggle when it overflows, expands to the full command), exit code/duration/timeout/truncated meta and Markdown output. Agent `/agent` exchanges render as one card with the question and answer; streaming previews use the same card with a cursor. Human `via agent` messages show an Agent pill. Day dividers separate days; system messages use a quiet system line.
 - **Empty state**: an illustrative avatar, room welcome title and short hint occupy the message pane when a room has no messages.
 - **Scroll/read model**: preserved from the previous client — `scroll-behavior: auto`, incremental append into `#msgList` rather than rebuilding, exact reading-position restore when returning to a room, per-message read-progress updates and server-stored read markers, an **unread divider** before the first unread message, a floating **`N new messages`** jump pill when scrolled up, and a follow-to-bottom only while the reader is at the bottom or sent/started their own agent. Sending always jumps to the bottom.
-- **Composer**: bordered rounded composer with auto-growing textarea, mention button, hint line (`Enter` sends, `Shift+Enter` newline, `/agent` asks your agent) and send button; focus shows a thin 1px accent highlight (no heavy glow); Stop button appears beside Send while your own agent is replying and calls the client-node cancel endpoint. Reply strip shows the message being replied to. Drafts (text + reply target) are kept per room in memory: switching rooms saves the current draft, shows the target room's own draft (empty if none) and stops typing in the room you left; sending or `/agent` clears that room's draft. `/agent <question>` runs the local ask flow and displays a pending Q/A card; the answer streams into it and then settles as one exchange card without posting the question as a separate message. Pending state suppresses duplicate/empty replies silently.
+- **Composer**: bordered rounded composer with compact one-line-high auto-growing textarea (composer height does not jump when the send button appears) that grows as text wraps onto new lines up to 132 px before scrolling (max 1 MB of message text; over-limit sends show a warning toast) and a send button that only appears while the composer has non-empty text (the `@` mention autocomplete still opens while typing `@`); focus shows a thin 1px accent highlight (no heavy glow); Stop button appears beside Send while your own agent is replying and calls the client-node cancel endpoint. Reply strip shows the message being replied to. Drafts (text + reply target) are kept per room in memory: switching rooms saves the current draft, shows the target room's own draft (empty if none) and stops typing in the room you left; sending or `/agent` clears that room's draft. `/agent <question>` runs the local ask flow and displays a pending Q/A card; the answer streams into it and then settles as one exchange card without posting the question as a separate message. Pending state suppresses duplicate/empty replies silently.
 - **Waiting zone**: unaddressed group messages triaged by agents show a tinted bar above the composer with compact agent chips (waiting vs thinking dots). It never becomes a message row and disappears chip-by-chip.
 - **Context panel**: for groups it shows the square avatar/name/topic/meta, **Agents** section (members with enabled agents, trigger status, click opens profile; when none are present it shows only the empty hint, no Add button), and **Members** section (humans, tools, child groups with role/handle, owner pill, click opens profile/room, expand/collapse beyond four). Group settings (header gear), including Clear history and Delete group (creator only), live in the group settings modal. For DMs it shows contact summary with presence, profile details, agent attachment summary (credentials only on the user's own profile/settings), shared groups and actions (Direct message / Profile / Edit profile). Tool profiles show command/owner/mode/timeout and Edit/Start conversation actions.
 - **Agents & tools modal**: rail/Header access; searchable card grid with filters All / People / Agents / Tools; cards show avatar, name, role, description, tags (person/agent/tool, role, enabled status, tool owner), availability and actions (**Profile**, **Edit** for tools, **Add to group** when compatible with the active group or **In this group** when already present). Footer offers **Create tool**.
@@ -966,6 +997,17 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 2.30 | 2026-12-28 | Composer input starts compact at one-line height (~30 px, original padding) and grows as text wraps onto new lines up to 132 px, then scrolls; composer height still stays fixed when the send button appears. Added UI smoke coverage. Version 0.21.6. |
+| 2.29 | 2026-12-28 | Composer input starts at one-line height (40 px), keeps that height through two lines of text, and grows only once text exceeds two lines (up to 132 px, then scrolls). Added UI smoke coverage. Version 0.21.5. |
+| 2.28 | 2026-12-28 | Composer keeps the same height whether the send button is visible or not (`composer-bar` reserves 40 px) and the input is two lines high by default, growing only once text exceeds two lines (up to 132 px, then scrolls); restored `autoGrow` resizing. Added UI smoke coverage. Version 0.21.4. |
+| 2.27 | 2026-12-28 | Composer input height is fixed at 40 px (internal scroll for multi-line text) instead of auto-growing up to 132 px; removed autoGrow resizing. Added UI smoke coverage. Version 0.21.3. |
+| 2.26 | 2026-12-28 | Send button is hidden while the composer is empty and appears as soon as there is text; it hides again after sending/clearing. Added UI smoke coverage. Version 0.21.2. |
+| 2.25 | 2026-12-28 | Removed the composer toolbar (the `@` mention button and the Enter/Shift+Enter hint line); typing `@` still opens mention autocomplete and the send button stays right-aligned. Version 0.21.1. |
+| 2.24 | 2026-12-28 | Message text limit raised to 1 MB of UTF-8 (`MAX_MESSAGE_BYTES`), enforced with `413 message-too-long` instead of silent 20k truncation; composer allows up to 1 MB and warns client-side when over. JSON request bodies are capped at 3 MB (`413 body-too-large`) on relay and client proxy, while image/file uploads (avatar endpoint) are excluded and keep their own 2 MB limit. Added relay and client tests. Version 0.21.0. |
+| 2.23 | 2026-12-27 | Agent prompts now state the tool-call rule explicitly in every room that has tools (including shared/ordinary rooms): each tool runs at most once per message, only the first `@tool <command>` line for that tool executes, repeating `@tool` in the same message does not run it again, and the next command needs a new message after the reply. Tool-group and single-tool guidance now spell out the first-line-only behavior too. Documented the rationale for the one-call-per-tool-per-message rule in FR-6 (single command string, reply correlation/dedupe, ordering/statefulness, loop control). Added prompt tests. Version 0.20.9. |
+| 2.22 | 2026-12-27 | Tool command header is expandable: long commands stay one-line ellipsized with a chevron toggle, and clicking expands the full `$ command` (pre-wrapped, newlines/long tokens preserved) and collapses again; expansion state is remembered per message in the session. Added UI smoke coverage. Version 0.20.8. |
+| 2.21 | 2026-12-27 | Tool cards now wrap the full `$ command` in the header (no ellipsis/clipping, preserves newlines and long tokens), so long SQL/commands and the complete tool info are visible. Added UI smoke coverage. Version 0.20.7. |
+| 2.20 | 2026-12-27 | Context panel open/closed state is persisted per browser (`allchat.panel`) so a closed group Info panel no longer reappears on page reload; Home respects the saved preference. Added UI smoke coverage. Version 0.20.6. |
 | 2.19 | 2026-12-27 | Switched the UI font from Poppins / Open Sans to self-hosted Inter (variable, weight 100–900) for display and body; IBM Plex Mono stays for meta/code. Fixed `@font-face` URLs to absolute `/assets/fonts/...` (the relative URLs resolved under `/css/` and returned the HTML fallback, so fonts never loaded). Removed the old font files. Version 0.20.5. |
 | 2.18 | 2026-12-27 | Removed the group **Actions** section (Edit group / Clear history / Delete group) from the context panel; those actions remain in the group settings modal opened from the header gear. Updated UI smoke coverage. Version 0.20.4. |
 | 2.17 | 2026-12-27 | Removed the **Add** button from the context panel's empty Agents section (the empty-state hint remains; adding agents is still available from the section header and rail). Version 0.20.3. |

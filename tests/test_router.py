@@ -521,8 +521,27 @@ class ToolResultPromptTest(unittest.TestCase):
         self.assertIn("own line", prompt)
         self.assertIn("at most ONE", prompt)
         self.assertIn("Multiple @pg lines in one message do NOT all run", prompt)
+        self.assertIn("each tool runs at most ONCE per message", prompt)
         self.assertNotIn("Do NOT call @pg again", prompt)
         self.assertIn("no @ signals completion", prompt)
+
+    def test_shared_room_prompt_notifies_agent_of_single_call_rule(self):
+        owner = human("u_a", "alice", url="http://127.0.0.1:9")
+        peer = human("u_b", "bob")
+        tool_user = {"id": "u_r", "handle": "redis", "displayName": "Redis", "kind": "tool", "tool": {}}
+        room = {"id": "r_shared", "type": "group", "name": "dev", "memberIds": ["u_a", "u_b", "u_r"]}
+        prompt = build_agent_prompt(
+            owner=owner,
+            room=room,
+            users=[owner, peer, tool_user],
+            transcript_messages=[],
+            message=message(roomId="r_shared", authorId="u_b", text="@alice check redis"),
+            reason="mention",
+        )
+        self.assertIn("each tool runs at most ONCE per message", prompt)
+        self.assertIn("only the first", prompt)
+        self.assertIn("repeating @tool later in the same message does NOT run it again", prompt)
+        self.assertIn("Multiple call lines for the same tool in one message do NOT all run", prompt)
 
     def test_tool_group_prompt_explains_agent_loop_and_one_call_per_message(self):
         owner = human("u_a", "alice", url="http://127.0.0.1:9")

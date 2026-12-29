@@ -18,7 +18,7 @@
         if (themeMeta) themeMeta.setAttribute('content', darkTheme ? '#0d131d' : '#f5f8ff');
       } catch (e) {}
     </script>
-  <link rel="stylesheet" href="/css/styles.css?v=0.20.5">
+  <link rel="stylesheet" href="/css/styles.css?v=0.21.6">
 </head>
 <body>
 <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
@@ -101,15 +101,11 @@
         <div class="composer" id="composer">
           <div class="reply-strip" id="replyStrip" hidden></div>
           <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention a member or tool" hidden></div>
-          <textarea id="composerInput" rows="1" maxlength="20000" placeholder="Message…" aria-label="Message" data-od-id="composer-input"></textarea>
+          <textarea id="composerInput" rows="1" maxlength="1048576" placeholder="Message…" aria-label="Message" data-od-id="composer-input"></textarea>
           <div class="composer-bar">
-            <div class="composer-tools">
-              <button type="button" class="tool-btn has-tip" id="open-mention" data-action="open-mention" aria-label="Mention a member or tool" data-tip="Mention"><svg class="icon" aria-hidden="true"><use href="#i-at"></use></svg></button>
-              <span class="composer-hint" data-i18n-html="chat.enterToSend"><b>Enter</b> to send · <b>Shift+Enter</b> new line</span>
-            </div>
             <div class="composer-actions">
               <button id="agent-stop-btn" class="stop-btn" type="button" hidden data-i18n="agents.stop">Stop</button>
-              <button type="button" class="send-btn" id="sendBtn" data-action="send-message" aria-label="Send message" data-od-id="send-button" disabled><svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg></button>
+              <button type="button" class="send-btn" id="sendBtn" data-action="send-message" aria-label="Send message" data-od-id="send-button" disabled hidden><svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg></button>
             </div>
           </div>
         </div>
@@ -128,6 +124,6 @@
 
   <script src="/vendor/marked.min.js"></script>
   <script src="/vendor/purify.min.js"></script>
-  <script type="module" src="/js/app.js?v=0.20.5"></script>
+  <script type="module" src="/js/app.js?v=0.21.6"></script>
 </body>
 </html>

@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from client.opencode import OpencodeClient, OpencodeError, detect_local_opencode
 from client.runtime import RuntimeApiError, RuntimeManager
-from shared.config import CLIENT_DATA_DIR, DEFAULT_CLIENT_PORT, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
+from shared.config import CLIENT_DATA_DIR, DEFAULT_CLIENT_PORT, MAX_JSON_BODY_BYTES, PROJECT_ROOT, VERSION, WEB_ROOT, listen_hosts
 
 log = logging.getLogger("allchat.client")
 
@@ -257,7 +257,21 @@ def create_app(
         target = f"{relay_origin}{relay_base}{request.url.path}"
         if request.url.query:
             target = f"{target}?{request.url.query}"
-        body = await request.body()
+        if path == "avatars":
+            # Image uploads are excluded from the JSON/message body cap.
+            body = await request.body()
+        else:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_JSON_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"error": {"status": 413, "message": "Request body is too large.", "tag": "body-too-large"}},
+                    )
+                chunks.append(chunk)
+            body = b"".join(chunks)
         if request.method == "PATCH" and path.startswith("users/") and body:
             try:
                 payload = json.loads(body.decode("utf-8"))

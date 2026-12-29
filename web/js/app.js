@@ -28,6 +28,15 @@ const LS_ROOM = 'allchat.room';
 const LS_DENSITY = 'allchat.density';
 const LS_REDUCE_MOTION = 'allchat.reduceMotion';
 const LS_THEME = 'allchat.theme';
+const LS_PANEL = 'allchat.panel';
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+
+function storedPanelOpen() {
+  const stored = localStorage.getItem(LS_PANEL);
+  if (stored === 'open') return true;
+  if (stored === 'closed') return false;
+  return null;
+}
 
 const state = {
   meId: null,
@@ -53,6 +62,7 @@ const state = {
   booted: false,
   mention: { open: false, items: [], index: 0, start: 0, end: 0 },
   toolsExpanded: false,
+  expandedTools: new Set(), // message ids whose tool command header is expanded
 };
 
 const mqFallback = { matches: true, addEventListener() {}, removeEventListener() {} };
@@ -60,7 +70,10 @@ const mqDesktop = window.matchMedia ? window.matchMedia('(min-width: 1280px)') :
 const mqWide = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : mqFallback;
 
 const ui = {
-  panelOpen: mqDesktop.matches,
+  panelOpen: (() => {
+    const stored = storedPanelOpen();
+    return stored === null ? mqDesktop.matches : stored;
+  })(),
   panelView: 'info',
   sidebarOpen: mqWide.matches,
   noticeOpen: false,
@@ -353,6 +366,11 @@ function applyPreferences() {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', ui.theme === 'dark' ? '#0d131d' : '#f5f8ff');
 }
 
+function setPanelOpen(open, { persist = true } = {}) {
+  ui.panelOpen = open;
+  if (persist && mqDesktop.matches) localStorage.setItem(LS_PANEL, open ? 'open' : 'closed');
+}
+
 function syncLayout() {
   const app = $('#app');
   const scrim = $('#scrim');
@@ -633,10 +651,13 @@ function buildMessageRow(message, previous = null) {
   if (isTool) {
     const tool = message.meta?.tool || {};
     const failed = Number(tool.exitCode) !== 0;
+    const expanded = state.expandedTools.has(message.id);
     const card = document.createElement('section');
-    card.className = 'agent-card tool-card tool-bubble';
+    card.className = `agent-card tool-card tool-bubble${expanded ? ' is-expanded' : ''}`;
+    const toggleLabel = expanded ? t('tool.collapseCommand') : t('tool.expandCommand');
     card.innerHTML = `<div class="ac-head"><span class="ac-kicker">${icon('code')}${esc(t('common.tool'))}</span></div>
       <div class="tool-head"><span class="prompt-sign">$</span><span class="tool-command">${esc(tool.command || t('room.noCommand'))}</span>
+        <button type="button" class="tool-toggle" data-action="toggle-tool-command" data-msg="${esc(message.id)}" aria-expanded="${expanded}" aria-label="${esc(toggleLabel)}" title="${esc(toggleLabel)}" hidden>${icon('chevron-down')}</button>
         <span class="exit${failed ? ' fail' : ''}"><span>exit ${esc(tool.exitCode ?? 0)}</span>${tool.durationMs !== undefined ? `<span>${esc(tool.durationMs)} ms</span>` : ''}${tool.timedOut ? `<span>${esc(t('tool.timeoutBadge'))}</span>` : ''}${tool.truncated ? `<span>${esc(t('tool.truncated'))}</span>` : ''}</span>
       </div><div class="tool-body"></div>`;
     const mdHost = card.querySelector('.tool-body');
@@ -791,6 +812,17 @@ function placeUnreadDivider(room) {
   row.before(htmlToEl(`<div class="unread-divider" id="unread-divider"><span>${esc(t('chat.unreadDivider'))}</span></div>`));
 }
 
+function refreshToolToggles(root = document) {
+  root.querySelectorAll('.tool-card').forEach((card) => {
+    const cmd = card.querySelector('.tool-command');
+    const toggle = card.querySelector('.tool-toggle');
+    if (!cmd || !toggle) return;
+    const expanded = card.classList.contains('is-expanded');
+    if (!expanded) card.dataset.expandable = cmd.scrollWidth > cmd.clientWidth + 1 ? '1' : '';
+    toggle.hidden = !(expanded || card.dataset.expandable === '1');
+  });
+}
+
 function renderMessages({ forceScroll = false } = {}) {
   const list = $('#msgList');
   const box = $('#msgScroll');
@@ -856,6 +888,7 @@ function renderMessages({ forceScroll = false } = {}) {
   }
 
   placeUnreadDivider(room);
+  refreshToolToggles(list);
   updateJumpLatest();
   if (forceScroll) scrollToBottom();
   if (!observedRoomId || observedRoomId !== room.id) observedRoomId = room.id;
@@ -1159,17 +1192,20 @@ function renderContactPanel(ctx, room) {
 // Composer, triage and mentions
 // ---------------------------------------------------------------------------
 
-function autoGrow(el, max = 132) {
+function autoGrow(el, min = 30, max = 132) {
   if (!el) return;
   el.style.height = 'auto';
   const h = el.scrollHeight;
-  el.style.height = h ? `${Math.min(Math.max(h, 29), max)}px` : '';
+  el.style.height = `${Math.min(Math.max(h, min), max)}px`;
 }
 
 function updateSendButton() {
   const ta = $('#composerInput');
   const btn = $('#sendBtn');
-  if (ta && btn) btn.disabled = sendingMessage || !ta.value.trim();
+  if (!ta || !btn) return;
+  const hasText = Boolean(ta.value.trim());
+  btn.hidden = !hasText;
+  btn.disabled = sendingMessage || !hasText;
 }
 
 function saveDraft(roomId = state.activeRoomId) {
@@ -1215,8 +1251,8 @@ function renderComposer() {
   const stopBtn = $('#agent-stop-btn');
   if (stopBtn) stopBtn.hidden = !ownAgentReplying(room);
   updateSendButton();
+  autoGrow(ta);
   renderTriage();
-  autoGrow(ta, 132);
 }
 
 function ownAgentReplying(room) {
@@ -1348,7 +1384,7 @@ function chooseMention(index) {
   const cursor = start + user.handle.length + 2;
   ta.selectionStart = ta.selectionEnd = cursor;
   hideMentionPop();
-  autoGrow(ta, 132);
+  autoGrow(ta);
   updateSendButton();
   ta.focus();
 }
@@ -1370,8 +1406,8 @@ function openMentionFromButton() {
   } catch {
     /* noop */
   }
-  autoGrow(ta, 132);
   updateSendButton();
+  autoGrow(ta);
   updateMentionPop();
 }
 
@@ -1382,7 +1418,6 @@ function insertAtCursor(text) {
   const end = ta.selectionEnd ?? ta.value.length;
   ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
   ta.selectionStart = ta.selectionEnd = start + text.length;
-  autoGrow(ta, 132);
   renderComposer();
 }
 
@@ -1418,6 +1453,10 @@ async function sendMessage() {
   if (!room || !user || !ta) return;
   const raw = ta.value.trim();
   if (!raw) return;
+  if (new TextEncoder().encode(raw).length > MAX_MESSAGE_BYTES) {
+    showToast(t('chat.messageTooLong'), 'warn');
+    return;
+  }
   const command = parseAgentCommand(raw);
   sendingMessage = true;
   updateSendButton();
@@ -1435,7 +1474,6 @@ async function sendMessage() {
     ta.value = '';
     state.replyTo = null;
     state.drafts.delete(room.id);
-    autoGrow(ta, 132);
     renderComposer();
     pendingForceScroll = true;
     scrollToBottom();
@@ -1463,7 +1501,6 @@ async function askAgent(room, user, raw, question) {
   if (ta) ta.value = '';
   state.replyTo = null;
   state.drafts.delete(room.id);
-  autoGrow(ta, 132);
   renderComposer();
   pendingForceScroll = true;
   renderMessages();
@@ -1477,7 +1514,6 @@ async function askAgent(room, user, raw, question) {
     state.pendingAsk.delete(key);
     if (room.id === state.activeRoomId && ta && !ta.value.trim()) {
       ta.value = raw;
-      autoGrow(ta, 132);
     }
     showToast(t('agents.failed', { name: user.displayName, error: error.message }), 'error');
   } finally {
@@ -2484,7 +2520,7 @@ async function handleCreateGroup(form) {
     });
     state.rooms.set(data.room.id, data.room);
     closeModal(false);
-    if (mqDesktop.matches) ui.panelOpen = true;
+    if (mqDesktop.matches) setPanelOpen(true);
     await openRoom(data.room.id, { load: true, forceScroll: true });
     renderAll();
     showToast(t('room.created', { name: roomDisplayName(data.room) }), 'success');
@@ -3575,7 +3611,6 @@ async function boot() {
     renderAll();
     syncLayout();
     if (state.activeRoomId) await openRoom(state.activeRoomId, { load: true, forceScroll: true });
-    autoGrow($('#composerInput'), 132);
     setInterval(tickEphemeral, 1500);
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
@@ -3615,6 +3650,7 @@ function handleMediaChange() {
   syncLayout();
   renderHeader();
   renderContext();
+  requestAnimationFrame(() => refreshToolToggles());
 }
 
 function handleClick(event) {
@@ -3644,7 +3680,7 @@ function handleClick(event) {
       closeModal(false);
       const first = sortedRooms().find((room) => room.type === 'group') || sortedRooms()[0];
       if (first) {
-        if (mqDesktop.matches) ui.panelOpen = true;
+        if (mqDesktop.matches && storedPanelOpen() !== false) ui.panelOpen = true;
         void openRoom(first.id);
       }
       break;
@@ -3691,9 +3727,9 @@ function handleClick(event) {
       break;
     }
     case 'toggle-info': {
-      if (ui.panelOpen && ui.panelView === 'info') ui.panelOpen = false;
+      if (ui.panelOpen && ui.panelView === 'info') setPanelOpen(false);
       else {
-        ui.panelOpen = true;
+        setPanelOpen(true);
         ui.panelView = 'info';
         if (!mqWide.matches) ui.sidebarOpen = false;
       }
@@ -3703,12 +3739,29 @@ function handleClick(event) {
       break;
     }
     case 'close-panel':
-      ui.panelOpen = false;
+      setPanelOpen(false);
       ui.panelView = 'info';
       syncLayout();
       renderHeader();
       renderContext();
       break;
+    case 'toggle-tool-command': {
+      const card = el.closest('.tool-card');
+      if (!card) break;
+      const expanded = !card.classList.contains('is-expanded');
+      card.classList.toggle('is-expanded', expanded);
+      const msgId = el.dataset.msg;
+      if (msgId) {
+        if (expanded) state.expandedTools.add(msgId);
+        else state.expandedTools.delete(msgId);
+      }
+      el.setAttribute('aria-expanded', String(expanded));
+      const label = t(expanded ? 'tool.collapseCommand' : 'tool.expandCommand');
+      el.setAttribute('aria-label', label);
+      el.setAttribute('title', label);
+      refreshToolToggles(card.closest('#msgList') || document);
+      break;
+    }
     case 'expand-members':
       ui.showAllMembers = !ui.showAllMembers;
       renderContext();
@@ -3941,7 +3994,7 @@ function handleInput(event) {
   const target = event.target;
   if (!target) return;
   if (target.id === 'composerInput') {
-    autoGrow(target, 132);
+    autoGrow(target);
     updateSendButton();
     updateMentionPop();
     notifyTyping();

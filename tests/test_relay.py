@@ -717,6 +717,38 @@ class RelayTest(unittest.TestCase):
         _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
         self.assertTrue(any(message["text"] == unique for message in listing["messages"]))
 
+    def test_message_text_limit_is_1mb(self):
+        _, rooms, _ = self.api.get("/api/rooms")
+        room_id = rooms["rooms"][0]["id"]
+        # Messages beyond the old 20k cap are accepted up to 1 MB of UTF-8 text.
+        long_text = "a" * 30_000
+        status, body, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": long_text})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(len(body["message"]["text"]), 30_000)
+        one_mb = "b" * (1024 * 1024)
+        status, body, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": one_mb})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(len(body["message"]["text"]), 1024 * 1024)
+        # One byte over the limit is rejected with a clear 413 error.
+        over = "c" * (1024 * 1024 + 1)
+        status, body, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": over})
+        self.assertEqual(status, 413)
+        self.assertEqual(body["error"]["tag"], "message-too-long")
+        # The limit is bytes, not characters: multibyte text counts by UTF-8 size.
+        multibyte = "é" * 600_000
+        status, body, _ = self.api.post(f"/api/rooms/{room_id}/messages", json={"text": multibyte})
+        self.assertEqual(status, 413)
+        self.assertEqual(body["error"]["tag"], "message-too-long")
+
+    def test_image_upload_is_excluded_from_message_limit(self):
+        # A >1 MB image is still accepted by the avatar upload endpoint (2 MB cap).
+        big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (1536 * 1024)
+        status, body, _ = self.api.post(
+            "/api/avatars", content=big, headers={"Content-Type": "image/png"}
+        )
+        self.assertEqual(status, 201, body)
+        self.assertTrue(body["url"].startswith("/api/avatars/"))
+
     def test_mentions_are_resolved(self):
         _, rooms, _ = self.api.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]

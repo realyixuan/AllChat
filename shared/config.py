@@ -22,6 +22,11 @@ CLIENT_DATA_DIR = pathlib.Path(
     os.environ.get("CLIENT_DATA_DIR") or os.environ.get("ALLCHAT_CLIENT_DATA_DIR") or (PROJECT_ROOT / "data" / "client")
 ).resolve()
 MAX_TEXT = 20_000
+#: Maximum UTF-8 byte size of a message's text (1 MB). Image/file uploads use
+#: their own limits and are not counted against this cap.
+MAX_MESSAGE_BYTES = 1024 * 1024
+#: Maximum raw JSON request body (message text + escaping/meta headroom).
+MAX_JSON_BODY_BYTES = 3 * 1024 * 1024
 MAX_TOOL_OUTPUT = 16_000
 DEFAULT_TOOL_TIMEOUT = 20_000
 JOB_TTL_MS = 120_000

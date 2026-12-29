@@ -137,6 +137,19 @@ class ClientNodeTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["status"], 404)
 
+    def test_proxy_caps_json_but_allows_image_uploads(self):
+        # Oversized non-avatar JSON bodies are rejected at the client node.
+        huge = "x" * (3 * 1024 * 1024 + 1)
+        status, body, _ = self.api.post("/api/auth/session", json={"text": huge})
+        self.assertEqual(status, 413)
+        self.assertEqual(body["error"]["tag"], "body-too-large")
+        # Avatar uploads are excluded from the JSON/message limit.
+        big_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * (1536 * 1024)
+        status, body, _ = self.api.post(
+            "/api/avatars", content=big_png, headers={"Content-Type": "image/png"}
+        )
+        self.assertEqual(status, 201, body)
+
     def test_tunnels_the_websocket(self):
         token = self.api.session_token()
 

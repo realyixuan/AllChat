@@ -160,6 +160,7 @@ const en = {
   'chat.enterToSend': '<b>Enter</b> to send · <b>Shift+Enter</b> new line · <b>/agent</b> asks your agent',
   'chat.agentCommandEmpty': 'Type your question after /agent.',
   'chat.agentCommandDisabled': 'Enable your agent in Edit my profile first.',
+  'chat.messageTooLong': 'Message is too long (1 MB max).',
   'chat.composerHint': 'Enter to send · Shift+Enter for a new line',
   'chat.replyingTo': 'Replying to',
   'chat.quoteJump': 'Jump to the quoted message',
@@ -373,6 +374,8 @@ const en = {
   'toast.agentError': 'Agent error',
   'tool.timedOut': 'timed out',
   'tool.truncated': 'truncated',
+  'tool.expandCommand': 'Show full command',
+  'tool.collapseCommand': 'Collapse command',
 
   'lang.label': 'Language',
   'lang.switched': 'Language: {name}',
@@ -710,6 +713,7 @@ const zh = {
   'chat.enterToSend': '<b>Enter</b> 发送 · <b>Shift+Enter</b> 换行 · <b>/agent</b> 让智能体回答',
   'chat.agentCommandEmpty': '在 /agent 后面输入你的问题。',
   'chat.agentCommandDisabled': '请先在“编辑我的资料”中启用你的智能体。',
+  'chat.messageTooLong': '消息过长（最大 1MB）。',
   'chat.composerHint': 'Enter 发送 · Shift+Enter 换行',
   'chat.replyingTo': '回复',
   'chat.quoteJump': '跳到被回复的消息',
@@ -922,6 +926,8 @@ const zh = {
   'toast.agentError': '智能体错误',
   'tool.timedOut': '已超时',
   'tool.truncated': '已截断',
+  'tool.expandCommand': '展开完整命令',
+  'tool.collapseCommand': '收起命令',
 
   'lang.label': '语言',
   'lang.switched': '语言：{name}',
