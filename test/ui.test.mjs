@@ -594,6 +594,13 @@ async function main() {
         && !document.querySelector('.msg-row .act-btn[data-action="msg-menu"]')
         && !document.getElementById('popoverRoot');
     }), 'message actions live in the hover strip with an @ button and no secondary menu');
+    await page.hover('.msg-row-self');
+    await sleep(180);
+    check(await page.evaluate(() => {
+      const row = document.querySelector('.msg-row-self');
+      const bg = row ? getComputedStyle(row).backgroundColor : 'transparent';
+      return bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)';
+    }), 'own messages get the hover background like other messages');
     const askBtnExists = await page.evaluate(() => Boolean(document.querySelector('.msg-row:not(.msg-row-self) .act-btn.ask-agent')));
     if (askBtnExists) {
       try {

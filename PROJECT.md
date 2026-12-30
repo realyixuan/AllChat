@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 2.42 · **Status:** Implemented (v0.22.11, Python) · **Last updated:** 2026-12-30
+> **Version:** 2.43 · **Status:** Implemented (v0.22.12, Python) · **Last updated:** 2026-12-30
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -1038,6 +1038,7 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 2.43 | 2026-12-30 | Own messages now get the same light-blue hover/focus background as other messages; removed the transparent hover override on self/agent/tool/group rows. Added UI smoke coverage. Version 0.22.12. |
 | 2.42 | 2026-12-30 | Removed the light-blue focus glow (box-shadow focus ring) from the composer, thread composer and text inputs/selects/textareas in both light and night themes; focused fields keep a thin 1px accent border edge. Version 0.22.11. |
 | 2.41 | 2026-12-30 | Removed the message secondary **more** menu: copy, reply, **@ mention** (moved out of the menu into the hover action strip) and the Ask-my-agent sparkle action on teammates' human messages are all direct icons in the message action strip. Deleted the dead popover code, styles and root element. Added UI smoke coverage. Version 0.22.10. |
 | 2.40 | 2026-12-30 | Made tool settings user-customizable instead of hardcoded: added per-tool `tool.env` (validated env vars, `ALLCHAT_*` reserved, max 32/2000 chars) persisted in store.json and passed to the tool process; template env defaults for PostgreSQL (`PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`) and Redis (`REDIS_HOST/REDIS_PORT/REDIS_DB`), Filesystem workdir via `cwd`; Redis supports `REDIS_PASSWORD` via `REDISCLI_AUTH`; tool editor gains an env key/value editor prefilled by templates. Tests/docs updated; remembered as a design preference. Version 0.22.9. |

@@ -1349,8 +1349,7 @@ button.member-row:hover { background: color-mix(in oklab, var(--surface) 60%, tr
 .msg { padding: 8px 10px 9px; margin: 0 -10px; border-radius: 10px; background: transparent; box-shadow: none; }
 .msg + .msg { margin-top: 2px; }
 .msg:hover, .msg:focus-within { background: color-mix(in oklab, var(--bg) 62%, transparent); }
-.msg.msg-row-self, .msg.msg-row-agent, .msg.msg-row-tool, .msg.msg-row-group,
-.msg.msg-row-self:hover, .msg.msg-row-agent:hover, .msg.msg-row-tool:hover, .msg.msg-row-group:hover { background: transparent; box-shadow: none; }
+.msg.msg-row-self, .msg.msg-row-agent, .msg.msg-row-tool, .msg.msg-row-group { background: transparent; box-shadow: none; }
 .msg:hover, .msg:focus-within { background: color-mix(in oklab, var(--bg) 62%, transparent); }
 .msg .msg-head { position: static; min-height: 21px; margin-bottom: 2px; gap: 2px 6px; }
 .msg .msg-author { font-size: 16px; font-weight: 700; line-height: 1.3; letter-spacing: -0.005em; }
