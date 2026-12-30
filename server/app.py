@@ -85,6 +85,60 @@ def normalize_trigger(value: Any) -> str:
 # by magic bytes, capped at 2 MB and stored under data/avatars/.
 TOOL_LANGUAGES = {"python": "py", "bash": "sh"}
 MAX_TOOL_CODE = 32 * 1024
+# Default tools offered as customizable bases in the Create tool dialog.
+TOOL_TEMPLATE_DEFS = (
+    (
+        "files",
+        "Filesystem",
+        "Tool · Filesystem",
+        "File browser confined to the working directory: ls, cat, head/tail, grep, read/write, mkdir, rm, mv, cp, stat. Set the tool's working directory to choose its root.",
+        "files_tool.py",
+        20_000,
+        {},
+    ),
+    (
+        "pg",
+        "PostgreSQL",
+        "Tool · PostgreSQL",
+        "Query a PostgreSQL database (tables, describe, SELECT/INSERT/UPDATE/DELETE). Connection settings are configurable below.",
+        "pg_tool.py",
+        15_000,
+        {
+            "PGHOST": "127.0.0.1",
+            "PGPORT": "5432",
+            "PGDATABASE": "allchat_demo",
+            "PGUSER": "allchat",
+            "PGPASSWORD": "allchat",
+        },
+    ),
+    (
+        "redis",
+        "Redis",
+        "Tool · Key-value store",
+        "Query and update a Redis instance (GET, KEYS *, HGETALL, ...). Connection settings are configurable below.",
+        "redis_tool.py",
+        15_000,
+        {"REDIS_HOST": "127.0.0.1", "REDIS_PORT": "6379", "REDIS_DB": "15"},
+    ),
+    (
+        "ci",
+        "CI",
+        "Tool · Build pipeline",
+        "Mock CI/CD pipeline: inspect status, trigger builds and deployments.",
+        "ci_tool.py",
+        15_000,
+        {},
+    ),
+    (
+        "ops",
+        "Ops",
+        "Tool · Host operations",
+        "Read-only host checks: uptime, disk, memory, ports, ping.",
+        "ops_tool.py",
+        15_000,
+        {},
+    ),
+)
 
 
 def tool_interpreter(language: str) -> str:
@@ -130,6 +184,38 @@ def validate_tool_code(value: Any) -> str:
     if len(value.encode("utf-8")) > MAX_TOOL_CODE:
         raise ApiError("Tool code is too large (32 KB max).")
     return value
+
+
+TOOL_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+MAX_TOOL_ENV_KEYS = 32
+MAX_TOOL_ENV_VALUE = 2000
+
+
+def validate_tool_env(value: Any) -> dict[str, str]:
+    """Validate per-tool environment variables passed to the tool process."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ApiError("Tool env must be an object.")
+    env: dict[str, str] = {}
+    for raw_key, raw_value in value.items():
+        key = str(raw_key).strip()
+        if not TOOL_ENV_KEY_RE.match(key):
+            raise ApiError("Environment variable names must be 1–64 chars: letters, digits or _.")
+        if key.upper().startswith("ALLCHAT_"):
+            raise ApiError("ALLCHAT_* environment variables are reserved.")
+        if isinstance(raw_value, bool):
+            text_value = "true" if raw_value else "false"
+        elif isinstance(raw_value, (str, int, float)):
+            text_value = str(raw_value)
+        else:
+            raise ApiError(f"Environment variable {key} must be a string.")
+        if len(text_value) > MAX_TOOL_ENV_VALUE:
+            raise ApiError(f"Environment variable {key} is too long (2000 chars max).")
+        env[key] = text_value
+        if len(env) > MAX_TOOL_ENV_KEYS:
+            raise ApiError(f"At most {MAX_TOOL_ENV_KEYS} environment variables are allowed.")
+    return env
 
 
 AVATAR_PREFIX = "/api/avatars/"
@@ -400,7 +486,6 @@ def create_app(
 ) -> FastAPI:
     data_dir = pathlib.Path(data_dir or DATA_DIR)
     avatar_dir = data_dir / "avatars"
-    tool_script_dir = data_dir / "tools"
     project_root = pathlib.Path(project_root or PROJECT_ROOT)
     if client_token is None:
         client_token = os.environ.get("ALLCHAT_CLIENT_TOKEN") or ""
@@ -417,10 +502,17 @@ def create_app(
         if isinstance(reads, dict):
             reads.pop(room_id, None)
 
-    def write_tool_script(tool_id: str, language: str, code: str) -> str:
+    def _user_tools_dir(owner_id: str) -> pathlib.Path:
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(owner_id or "unknown")).strip("_") or "unknown"
+        path = data_dir / "users" / safe / "tools"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def write_tool_script(owner_id: str, handle: str, language: str, code: str) -> str:
         ext = TOOL_LANGUAGES[language]
-        tool_script_dir.mkdir(parents=True, exist_ok=True)
-        path = tool_script_dir / f"{tool_id}.{ext}"
+        stem = re.sub(r"[^a-zA-Z0-9_-]", "_", str(handle or "tool")).strip("_") or "tool"
+        tools_dir = _user_tools_dir(owner_id)
+        path = tools_dir / f"{stem}.{ext}"
         tmp = path.with_suffix(f".{ext}.tmp")
         tmp.write_text(code, encoding="utf-8")
         with contextlib.suppress(OSError):
@@ -431,13 +523,17 @@ def create_app(
         for other in TOOL_LANGUAGES.values():
             if other != ext:
                 with contextlib.suppress(OSError):
-                    (tool_script_dir / f"{tool_id}.{other}").unlink()
+                    (tools_dir / f"{stem}.{other}").unlink()
         return str(path)
 
-    def remove_tool_script(tool_id: str) -> None:
+    def remove_tool_script(owner_id: str, handle: str) -> None:
+        stem = re.sub(r"[^a-zA-Z0-9_-]", "_", str(handle or "")).strip("_")
+        if not stem:
+            return
+        tools_dir = data_dir / "users" / (re.sub(r"[^a-zA-Z0-9_-]", "_", str(owner_id or "unknown")).strip("_") or "unknown") / "tools"
         for ext in TOOL_LANGUAGES.values():
             with contextlib.suppress(OSError):
-                (tool_script_dir / f"{tool_id}.{ext}").unlink()
+                (tools_dir / f"{stem}.{ext}").unlink()
 
     def remove_local_avatar(store: Store, image_url: str) -> None:
         """Delete an uploaded avatar file once no profile references it."""
@@ -459,6 +555,18 @@ def create_app(
         app.state.detected = detected
         store = await Store(data_dir, project_root, opencode=None, seed=seed).init()
         app.state.store = store
+        for tool in store.users:
+            config = tool.get("tool") if tool.get("kind") == "tool" else None
+            if not isinstance(config, dict):
+                continue
+            if config.get("mode") == "code" and str(config.get("code") or "").strip():
+                language = config.get("language") if config.get("language") in TOOL_LANGUAGES else "python"
+                write_tool_script(
+                    tool.get("ownerId") or tool["id"],
+                    tool.get("handle") or tool["id"],
+                    language,
+                    str(config.get("code")),
+                )
         try:
             yield
         finally:
@@ -926,6 +1034,45 @@ def create_app(
         me = actor(request)
         return {"users": sanitize_users(visible_users(store, me["id"]))}
 
+    @app.get("/api/tool-templates")
+    async def list_tool_templates(request: Request) -> dict:
+        """Default tools that users can copy and customize as their own."""
+        store = store_of(request)
+        actor(request)
+        templates = []
+        for template_id, name, role, description, filename, timeout_ms, env in TOOL_TEMPLATE_DEFS:
+            path = project_root / "tools" / filename
+            try:
+                code = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if len(code.encode("utf-8")) > MAX_TOOL_CODE:
+                continue
+            handle = template_id
+            suffix = 2
+            while _handle_taken(store, handle):
+                handle = f"{template_id}-{suffix}"
+                suffix += 1
+            templates.append(
+                {
+                    "id": template_id,
+                    "handle": handle,
+                    "displayName": name,
+                    "role": role,
+                    "description": description,
+                    "tool": {
+                        "mode": "code",
+                        "language": "python",
+                        "code": code,
+                        "cwd": "",
+                        "timeoutMs": timeout_ms,
+                        "description": description,
+                        "env": env,
+                    },
+                }
+            )
+        return {"templates": templates}
+
     @app.post("/api/users", status_code=201)
     async def create_user(request: Request) -> dict:
         store = store_of(request)
@@ -976,17 +1123,16 @@ def create_app(
             "cwd": as_string(tool.get("cwd"), 500).strip() or str(project_root),
             "timeoutMs": _timeout_ms(tool.get("timeoutMs")),
             "description": as_string(tool.get("description"), 400),
+            "env": validate_tool_env(tool.get("env")),
         }
         if mode == "code":
             if not code.strip():
                 raise ApiError("Write some code or switch to Command template.")
-            script_path = write_tool_script(user_id, language, code)
             tool_config.update(
                 {
-                    "command": tool_auto_command(language, script_path),
+                    "command": tool_auto_command(language, f"{handle}.{TOOL_LANGUAGES[language]}"),
                     "language": language,
                     "code": code,
-                    "scriptPath": script_path,
                     "autoCommand": True,
                 }
             )
@@ -996,6 +1142,8 @@ def create_app(
             tool_config["command"] = command
             tool_config["autoCommand"] = False
         user["tool"] = tool_config
+        if mode == "code":
+            write_tool_script(me["id"], handle, language, code)
 
         store.add_user(user)
         await hub.broadcast(
@@ -1137,20 +1285,26 @@ def create_app(
                     if incoming.get("description") is not None
                     else current.get("description")
                 ),
+                "env": (
+                    validate_tool_env(incoming.get("env"))
+                    if incoming.get("env") is not None
+                    else dict(current.get("env") or {})
+                ),
             }
             if mode == "code":
                 if not code.strip():
                     raise ApiError("Write some code or switch to Command template.")
-                script_path = write_tool_script(tool_id, language, code)
                 new_config.update(
                     {
-                        "command": tool_auto_command(language, script_path),
+                        "command": tool_auto_command(
+                            language, f"{user.get('handle') or tool_id}.{TOOL_LANGUAGES[language]}"
+                        ),
                         "language": language,
                         "code": code,
-                        "scriptPath": script_path,
                         "autoCommand": True,
                     }
                 )
+                write_tool_script(user.get("ownerId") or me["id"], user.get("handle") or tool_id, language, code)
             else:
                 if not command:
                     raise ApiError("A tool needs a command template.")
@@ -1158,16 +1312,8 @@ def create_app(
                 new_config["autoCommand"] = False
                 # Keep saved code available so the user can switch back to Code.
                 if code.strip():
-                    script_path = write_tool_script(tool_id, language, code)
-                    new_config.update(
-                        {
-                            "language": language,
-                            "code": code,
-                            "scriptPath": script_path,
-                        }
-                    )
-                elif code_provided and (current.get("code") or "").strip():
-                    remove_tool_script(tool_id)
+                    new_config.update({"language": language, "code": code})
+                remove_tool_script(user.get("ownerId") or me["id"], user.get("handle") or tool_id)
             user["tool"] = new_config
 
         if user["id"] == me["id"] and body.get("password"):
@@ -1209,9 +1355,11 @@ def create_app(
             ]
             for tool in owned_tools:
                 tool_image = (tool.get("avatar") or {}).get("imageUrl") or ""
+                remove_tool_script(tool.get("ownerId") or user_id, tool.get("handle") or tool["id"])
                 store.remove_user(tool["id"])
                 remove_local_avatar(store, tool_image)
-                remove_tool_script(tool["id"])
+        if user.get("kind") == "tool":
+            remove_tool_script(user.get("ownerId") or me["id"], user.get("handle") or user_id)
         store.remove_user(user_id)
         remove_local_avatar(store, old_image)
         if user.get("kind") == "human":
@@ -1235,8 +1383,6 @@ def create_app(
                         },
                         user_ids=room_audience(store, room),
                     )
-        if user.get("kind") == "tool":
-            remove_tool_script(user_id)
         if user.get("kind") == "tool":
             await hub.broadcast({"type": "user:removed", "userId": user_id}, user_ids=[me["id"]])
         else:

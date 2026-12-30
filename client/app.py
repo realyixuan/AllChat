@@ -184,6 +184,30 @@ def create_app(
         except (RuntimeApiError, OpencodeError) as error:
             return runtime_error(error)
 
+    @app.post("/api/tools/generate")
+    async def tool_generate(request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            result = await runtime.generate_tool(str(body.get("description") or ""))
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
+    @app.post("/api/tools/{tool_id}/fix")
+    async def tool_fix(tool_id: str, request: Request):
+        try:
+            runtime = await runtime_for_request(request)
+            body = await request_json(request)
+            result = await runtime.fix_tool(
+                tool_id,
+                str(body.get("problem") or ""),
+                str(body.get("context") or ""),
+            )
+            return JSONResponse(result)
+        except (RuntimeApiError, OpencodeError) as error:
+            return runtime_error(error)
+
     @app.post("/api/tools/{tool_id}/test")
     async def tool_test(tool_id: str, request: Request):
         try:

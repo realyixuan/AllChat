@@ -1,6 +1,6 @@
 # AllChat — Project Description
 
-> **Version:** 2.30 · **Status:** Implemented (v0.21.6, Python) · **Last updated:** 2026-12-28
+> **Version:** 2.40 · **Status:** Implemented (v0.22.9, Python) · **Last updated:** 2026-12-30
 >
 > This is the single source of truth for what AllChat is, how it works, and what it must
 > do. If a feature, API, protocol, or UI behaviour changes, this document **must** be
@@ -376,15 +376,37 @@ Safety rules:
   the fan-in explicitly waits for all of them before producing one combined
   `tool-result` turn.
 - Tool execution is client-node side (the script runs on the client-node host).
+- **Default tool templates.** `GET /api/tool-templates` serves the built-in tool scripts
+  (`tools/files_tool.py`, `pg_tool.py`, `redis_tool.py`, `ci_tool.py`, `ops_tool.py`)
+  as copyable code-mode bases with fresh non-colliding handle suggestions and
+  template default settings (PostgreSQL `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`,
+  Redis `REDIS_HOST/REDIS_PORT/REDIS_DB`; the Filesystem template uses the tool's
+  working directory `cwd`). The Create tool page shows them as template cards;
+  selecting one prefills handle, name, role, description, timeout, mode/language,
+  full source and environment variables, which the user can then customize and
+  save as their own private tool.
+- **Per-tool config (`cwd` + `env`).** Connection info and other settings are
+  user-customizable rather than hardcoded: `tool.cwd` is the working directory
+  (root for the Filesystem tool) and `tool.env` is a validated string map of
+  environment variables (max 32 entries, names `[A-Za-z_][A-Za-z0-9_]{0,63}`,
+  values ≤2000 chars, `ALLCHAT_*` reserved) persisted in `store.json`. The
+  client runtime merges `tool.env` into the tool subprocess environment before
+  execution; patching unrelated tool fields preserves the saved env. Redis also
+  supports `REDIS_PASSWORD` (passed to `redis-cli` via `REDISCLI_AUTH`).
 - Config: command template, working directory, timeout (default 20 s).
 - Each tool has a **mode**: `code` (write Python/Bash inline in the editor with
   a starter template) or `command` (run an existing script or custom template).
   Only the fields for the chosen mode are shown; switching modes keeps the
-  saved code. In code mode the relay writes the script atomically to
-  `data/tools/<tool-id>.py|.sh` (0600) and sets the command to
-  `python3 <path>` / `bash <path>` automatically, follows the script path when
-  the code or language changes, and removes the file when the tool is deleted.
-  Code is capped at 32 KB.
+  saved code. In code mode the **relay** (authoritative user data) atomically
+  saves each script (0600) under its per-user directory
+  `DATA_DIR/users/<ownerId>/tools/<handle>.py|sh` when a tool is created,
+  updated, or synced at relay boot, and removes it on language switch, command
+  mode, or tool/account deletion. The owner's **client node** keeps its local
+  execution copy under `CLIENT_DATA_DIR/users/<userId>/tools/<handle>.py|sh`
+  (also atomic 0600, saved on create/update/bootstrap/execution, including
+  agent-created/fixed tools; removed on language switch, command mode, or
+  deletion) and derives the execution command `python3 <client path>` /
+  `bash <client path>`. Code is capped at 32 KB.
 - The command text is the message text with all `@mentions` stripped. It is passed:
   - as env `ALLCHAT_COMMAND` (preferred, no shell-injection risk),
   - plus `ALLCHAT_MESSAGE`, `ALLCHAT_ROOM`, `ALLCHAT_ROOM_ID`, `ALLCHAT_FROM`,
@@ -413,13 +435,18 @@ The script path must be **absolute**: the command runs with `cwd` set to the
 sandbox, so a relative `tools/files_tool.py` would be looked up inside the
 allowed directory.
 
-Add that tool to the room (agents and tools are both participants). The agent
-then calls commands such as `@files ls src`, `@files read README.md`,
-`@files write --mkdir notes/todo.md` (body on the following lines),
-`@files grep TODO src`, `@files rm old.txt`. The tool runs on the **relay
-host** with `cwd` as its root; the agent only receives the posted tool output.
-This is how an isolated agent (container, another OS user, scratch working
-directory) can still work on a mounted/selected directory.
+Add that tool to the room (agents and tools are both participants). It
+replicates shell command semantics while staying confined to `cwd`: `ls [-a]
+[-l] [-h] [-R] [path...]`, `cat [-n] <file...>`, `read <path>` (Markdown file
+viewer), `head`/`tail [-n N] <file...>`, `grep [-i] [-n] [-v] [-l] [-c] [-r]
+[-F] <pattern> [path...]`, `mkdir [-p] <path...>`, `rm [-r] [-f] <path...>`,
+`mv <src...> <dst>`, `cp [-r] [-p] <src...> <dst>`, `stat <path...>`, `pwd`,
+and the AllChat-specific `write [--mkdir] <path>` / `append <path>` (body on
+the lines after the call). Combined short flags (`-la`, `-rf`, `-rn`) and `--`
+are supported. The tool runs on the **client node** with `cwd` as its root;
+the agent only receives the posted tool output. This is how an isolated agent
+(container, another OS user, scratch working directory) can still work on a
+mounted/selected directory.
 
 All paths resolve inside `cwd`; absolute paths, `..` escapes and symlinks that
 leave the root are refused. Reads/writes are capped at 256 KB, binary files are
@@ -713,7 +740,8 @@ User {
     command, cwd, timeoutMs, description,
     mode?: "code"|"command",
     language?: "python"|"bash",   // when inline code is stored
-    code?: string, scriptPath?: string, autoCommand?: boolean
+    code?: string, autoCommand?: boolean,
+    env?: { [name]: string }      // per-tool env vars passed to the tool process
   }
 }
 
@@ -761,6 +789,7 @@ on both the relay and the client-node proxy; raw avatar uploads bypass that JSON
 | GET | `/api/auth/me` | the signed-in user |
 | GET | `/api/bootstrap` | me, visible users (people + my own tools), rooms (with unread), settings |
 | GET | `/api/users` | visible participants: all people + only my own tools |
+| GET | `/api/tool-templates` | default tools (`files`, `pg`, `redis`, `ci`, `ops`) as copyable bases: `{templates: [{id, handle, displayName, role, description, tool}]}` with template `env` defaults and a fresh non-colliding handle suggestion per caller |
 | POST | `/api/users` | create a **tool** owned by the signed-in human (people register instead); handle must not collide with a user or group handle |
 | POST | `/api/avatars` | upload a raw image body (PNG/JPEG/WebP/GIF, max 2 MB); returns `{url}` |
 | GET | `/api/avatars/:name` | serve an uploaded avatar (session-protected, immutable cache) |
@@ -795,6 +824,8 @@ presence). Client → server: `{ "type": "hello" }`. Server → client events: `
 | POST | `/api/agent/cancel` | cancel my active agent turn in a room (`{roomId}`) |
 | GET | `/api/opencode/capabilities?userId=` | proxy local OpenCode models/agents for my config |
 | POST | `/api/opencode/detect` | detect local OpenCode on the client host; returns `{url, username, hasPassword, source, found, reachable, info}` and never the raw password |
+| POST | `/api/tools/generate` | ask my enabled agent to design a new tool from a description (`{description}`); the agent returns a JSON tool spec which is validated and created via the relay; returns `{user}` |
+| POST | `/api/tools/:id/fix` | ask my enabled agent to update/modify one of my tools (`{problem?, context?}` = requested change text and optional latest test output); returns updated `{user}` |
 | POST | `/api/tools/:id/test` | execute my own tool locally without posting |
 
 All other `/api/*` requests are proxied to the relay. Browser access to
@@ -828,7 +859,9 @@ The web client uses the **AllChat/Weave design system** (replaced the earlier We
   - **New group**: name, topic, People / Tools / Groups segmented type (exclusive — never mixed), dedicated member checklist for the selected type (self locked for people), validation and POST `/api/rooms`.
   - **Group settings**: name, topic, existing member checklist with creator lock rules, edit save (`PATCH /api/rooms/:id`), plus Clear history and Delete group confirmations.
   - **Settings/Profile**: a 760 px tabbed modal with the original three small text tabs (Profile / Agent / Preferences) and section cards, sticky footer and mobile bottom-sheet layout. **Profile**: card-based avatar editor (68 px live preview, Upload/Remove photo PNG/JPEG/WebP/GIF ≤ 2 MB, single-line URL input, compact emoji fallback), Basic info card (display name, role, description, optional new password), Danger zone card (delete account). **Agent**: Connection card (enable switch, OpenCode URL with Detect/Test buttons, Basic-auth username/password, connection status) and Behavior card (reply trigger, working directory, model and agent selects populated from capabilities). **Preferences**: Appearance card (English/中文 language switch, Night mode switch (same style as Reduce motion), comfortable/compact density applied immediately, reduce-motion switch), Desktop notifications card (status, diagnostics, enable/test actions) and Account card (signed-in user, sign out, app name/tagline/version). Footer button reads **Save changes**.
-  - **Tool editor**: create/edit tool with handle, display name, role, description, mode (Write code vs Command template), timeout, language (Python/Bash) with Starter template, dark code editor, command field with guide link `/tools.html`, working directory, and (on edit) test runner that saves then runs `POST /api/tools/:id/test` and shows output/exit status.
+  - **Create tool page (mode switch + templates)**: creating a tool opens a redesigned modal with a two-card mode switch at the top (**Write it myself** active / **Create with agent**) and a **Start from a default tool** gallery of default template cards (Filesystem, PostgreSQL, Redis, CI, Ops). Clicking a card prefills the form and code editor with that tool's source and a free handle, ready to customize. The same switch appears in the agent builder modal, letting the user jump between the manual editor and the agent builder without leaving the create flow (tabs collapse to one column on narrow screens).
+  - **Tool editor**: create/edit tool with handle, display name, role, description, mode (Write code vs Command template), timeout, language (Python/Bash) with Starter template, dark code editor, command field with guide link `/tools.html`, an **Environment variables** editor (key/value rows with Add/Remove, prefilled from templates), working directory, and (on edit) test runner that saves then runs `POST /api/tools/:id/test` and shows output/exit status. The edit modal also has **Change with agent** with an optional change-request input: it sends the requested change plus the latest test output to `POST /api/tools/:id/fix`; the runtime asks the owner's enabled agent to return an updated tool spec (same handle preserved), parses/validates it and PATCHes the tool via the relay, then refreshes the editor with the updated code.
+  - **Tool builder (create with agent)**: a modal with a description textarea (max 4000 chars, `Generate tool` button). Submitting calls the local client-node `POST /api/tools/generate`; the runtime asks the owner's enabled agent (via a dedicated short-lived OpenCode session, model/agent/directory from the owner's config) to return a strict JSON tool spec (handle, displayName, role, description, tool `{mode, language, code, command, cwd, timeoutMs}`). The reply is parsed (Markdown fences tolerated), validated/clamped (handle normalized and de-duplicated against existing handles; code ≤32 KB; timeout 1000–120000 ms), posted to the relay `POST /api/users` as a private tool owned by the caller, and the short-lived session is deleted. The UI then refreshes, shows a success toast and opens the created tool in the tool editor for review/testing. Errors surface as toasts without closing the modal.
   - **Search modal** (`Ctrl/Cmd+K`): searches conversations, people/tools and quick actions (New group, Agents & tools, Settings) with arrow-key/Enter selection and Esc close.
   - **Profile modal** for other people/tools; **confirm** dialogs for destructive actions.
 - **Notifications popover**: bell in rail opens a panel listing local incoming notices (mentions, agent replies, messages) plus server-unread rooms after reload, with unread markers, **Mark all read** (clears notices and server read markers for unread rooms) and click-to-open. Desktop OS notifications remain opt-in from Settings Preferences, never prompt on load, and skip the active visible room/own messages.
@@ -890,11 +923,14 @@ AllChat is designed for a trusted network, but it now has real accounts.
 
 ## 10. Persistence and configuration
 
-- Relay `DATA_DIR` (default `./data`) contains `store.json`, `avatars/` and
-  `tools/` scripts/settings; client `CLIENT_DATA_DIR` (default `./data/client`,
-  packaged installs `/var/lib/allchat/client`, created by the installer/deb for the
-  service user) contains captured sessions and the OpenCode session map
-  (`runtime-sessions.json`).
+- Relay `DATA_DIR` (default `./data`) contains `store.json`, `avatars/`, and
+  per-user tool scripts under `users/<ownerId>/tools/<handle>.py|sh` (the
+  authoritative saved copy for code-mode/agent-created tools); client
+  `CLIENT_DATA_DIR` (default `./data/client`, packaged installs
+  `/var/lib/allchat/client`, created by the installer/deb for the service user)
+  contains captured sessions and the OpenCode session map
+  (`runtime-sessions.json`) plus the local execution copies under
+  `users/<userId>/tools/<handle>.py|sh`.
 - Environment: `PORT` (default relay 8899 / client 8900), `HOST` (default
   `0.0.0.0`), `OPENCODE_URL`, `OPENCODE_USERNAME` (default `opencode`),
   `OPENCODE_PASSWORD`, `ALLCHAT_DISABLE_AUTODETECT=1`, `ALLCHAT_MAX_HOPS`,
@@ -997,6 +1033,16 @@ Node.js is only needed for the optional browser smoke test.
 
 | Version | Date | Change |
 |---------|------|--------|
+| 2.40 | 2026-12-30 | Made tool settings user-customizable instead of hardcoded: added per-tool `tool.env` (validated env vars, `ALLCHAT_*` reserved, max 32/2000 chars) persisted in store.json and passed to the tool process; template env defaults for PostgreSQL (`PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`) and Redis (`REDIS_HOST/REDIS_PORT/REDIS_DB`), Filesystem workdir via `cwd`; Redis supports `REDIS_PASSWORD` via `REDISCLI_AUTH`; tool editor gains an env key/value editor prefilled by templates. Tests/docs updated; remembered as a design preference. Version 0.22.9. |
+| 2.39 | 2026-12-30 | Added default tools as customizable templates: new `GET /api/tool-templates` serves the built-in tool scripts (files, pg, redis, ci, ops) as code-mode bases with fresh handle suggestions; the Create tool page shows a template card gallery that prefills handle/name/role/description/timeout/code for customization. Added API + UI tests. Version 0.22.8. |
+| 2.38 | 2026-12-30 | Redesigned the create-tool flow: moved **Create with agent** out of the Agents & tools footer into a two-card mode switch at the top of the Create tool page (**Write it myself** / **Create with agent**), with matching tabs in the agent builder modal so both modes switch in place; responsive one-column tabs on narrow screens. Updated UI smoke coverage. Version 0.22.7. |
+| 2.37 | 2026-12-30 | `tools/files_tool.py` now follows shell command semantics while staying confined to its root: `ls` gains `-a/-l/-h/-R` and multiple paths, `cat [-n]` (raw output), `head`/`tail [-n N]`, `grep` gains `-v/-l/-c/-r/-F` and multiple paths, `rm -f/-rf`, `cp -p` and multiple sources, `mv`/`mkdir` multiple operands, combined short flags and `--`; removed the non-shell `list` helper in favour of `ls -R`. Added tests. Version 0.22.6. |
+| 2.36 | 2026-12-29 | Tool scripts are now also saved authoritatively on the relay under per-user directories: `DATA_DIR/users/<ownerId>/tools/<handle>.py|sh` (atomic 0600; written on create/update and synced at relay boot, removed on language switch, command mode, tool/account deletion). The client node keeps its local execution copy under `CLIENT_DATA_DIR/users/<userId>/tools/`. Updated tests/docs. Version 0.22.5. |
+| 2.35 | 2026-12-29 | Moved code-mode tool script storage to the client node under a per-user directory: `CLIENT_DATA_DIR/users/<userId>/tools/<handle>.py|sh` (atomic, mode 0600), saved on tool create/update/bootstrap/execution (including agent-created/fixed tools) and removed on language switch, command mode, or tool deletion. The relay now stores only code/language in `store.json` and no longer writes `data/tools` scripts. Updated tests and docs. Version 0.22.4. |
+| 2.34 | 2026-12-29 | Fixed starter-template pitfall seen with generated tools: editing an existing tool no longer falls back to the starter template when its code is missing (empty code is shown instead, and the relay rejects saving empty code), so a save/test can no longer overwrite a real script with the placeholder; the starter template also no longer hardcodes `@my_tool` and is labelled as a template. Version 0.22.3. |
+| 2.33 | 2026-12-29 | Renamed the tool editor agent action from **Fix with agent** to **Change with agent** and updated its labels/prompt wording to describe modifying/updating the tool (requested change + latest test output), not only fixing errors. Version 0.22.2. |
+| 2.32 | 2026-12-29 | Added **Fix with agent** to the tool editor: optional problem input plus the latest test output are sent to new client-node `POST /api/tools/:id/fix`; runtime `fix_tool` asks the owner's enabled agent (short-lived session, tool-fixer prompt) for a corrected tool spec (same handle preserved), validates it and PATCHes the tool, then refreshes the editor. Prompt/parser/runtime/endpoint/UI tests added. Version 0.22.1. |
+| 2.31 | 2026-12-29 | Added **Create with agent** tool builder: Agents & tools footer button opens a description modal; new client-node `POST /api/tools/generate` asks the owner's agent to design a JSON tool spec, validates/normalizes it (handle dedupe, 32 KB code cap, timeout clamp) and creates the private tool via the relay, then opens it in the tool editor. New OpenCode tool-builder prompt + parser (`client/opencode.py`) and runtime `generate_tool`; tests for prompt/parser/runtime/endpoint/UI. Version 0.22.0. |
 | 2.30 | 2026-12-28 | Composer input starts compact at one-line height (~30 px, original padding) and grows as text wraps onto new lines up to 132 px, then scrolls; composer height still stays fixed when the send button appears. Added UI smoke coverage. Version 0.21.6. |
 | 2.29 | 2026-12-28 | Composer input starts at one-line height (40 px), keeps that height through two lines of text, and grows only once text exceeds two lines (up to 132 px, then scrolls). Added UI smoke coverage. Version 0.21.5. |
 | 2.28 | 2026-12-28 | Composer keeps the same height whether the send button is visible or not (`composer-bar` reserves 40 px) and the input is two lines high by default, growing only once text exceeds two lines (up to 132 px, then scrolls); restored `autoGrow` resizing. Added UI smoke coverage. Version 0.21.4. |

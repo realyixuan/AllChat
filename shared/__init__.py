@@ -1,3 +1,3 @@
 """Shared configuration and helpers used by both AllChat roles."""
 
-__version__ = "0.21.6"
+__version__ = "0.22.9"

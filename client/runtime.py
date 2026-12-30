@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import time
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -26,7 +27,10 @@ from client.opencode import (
     OpencodeClient,
     OpencodeError,
     build_agent_prompt,
+    build_tool_builder_prompt,
+    build_tool_fixer_prompt,
     is_no_reply,
+    parse_tool_creation_reply,
     summarize_models,
 )
 from client.runtime_router import plan_dispatch
@@ -38,6 +42,14 @@ from shared.util import new_id, now_ms, parse_model_ref, shell_quote, truncate
 log = logging.getLogger("allchat.client.runtime")
 
 CLIENT_TOKEN_HEADER = "x-allchat-client"
+
+
+def user_tools_dir(data_dir: pathlib.Path, user_id: str) -> pathlib.Path:
+    """Per-user directory on the client node where tool scripts are saved."""
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(user_id or "unknown")).strip("_") or "unknown"
+    path = pathlib.Path(data_dir) / "users" / safe / "tools"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 class RuntimeApiError(Exception):
@@ -73,6 +85,9 @@ class RuntimeManager:
         self._by_user: dict[str, UserRuntime] = {}
         self._tokens_by_user: dict[str, list[str]] = {}
         self._loading_lock = asyncio.Lock()
+
+    def tools_dir_for_user(self, user_id: str) -> pathlib.Path:
+        return user_tools_dir(self.data_dir, user_id)
 
     def load_state(self) -> None:
         try:
@@ -265,6 +280,7 @@ class UserRuntime:
         self.processed_order: list[str] = []
         self.executed_tools: dict[str, int] = {}
         self.tool_batches: dict[str, dict] = {}
+        self.tool_files: dict[str, pathlib.Path] = {}
         self.events: asyncio.Queue[dict] = asyncio.Queue()
         self.agent_queue: asyncio.Queue[dict] = asyncio.Queue()
         self.active_invocation: dict | None = None
@@ -359,10 +375,16 @@ class UserRuntime:
         self._dispatch_tasks.add(task)
         task.add_done_callback(self._dispatch_tasks.discard)
 
+    def _save_owned_tool_scripts(self) -> None:
+        for user in self.users.values():
+            if user.get("kind") == "tool" and user.get("ownerId") == self.user_id:
+                self._save_tool_script(user)
+
     async def refresh_bootstrap(self) -> None:
         data = await self.request("GET", "/api/bootstrap")
         self.users = {user["id"]: user for user in data.get("users") or []}
         self.rooms = {room["id"]: room for room in data.get("rooms") or []}
+        self._save_owned_tool_scripts()
 
     async def refresh_rooms(self) -> None:
         data = await self.request("GET", "/api/rooms")
@@ -446,11 +468,16 @@ class UserRuntime:
                 previous = self.users.get(user["id"])
                 if user.get("kind") != "tool" or user.get("ownerId") == self.user_id or user["id"] == self.user_id:
                     self.users[user["id"]] = user
+                    if user.get("kind") == "tool" and user.get("ownerId") == self.user_id:
+                        self._save_tool_script(user)
                 if user["id"] == self.user_id and previous:
                     if json.dumps(previous.get("agent") or {}, sort_keys=True) != json.dumps(user.get("agent") or {}, sort_keys=True):
                         self.manager.clear_agent_sessions(self.token)
         elif etype == "user:removed":
-            self.users.pop(event.get("userId"), None)
+            removed_id = event.get("userId")
+            self.users.pop(removed_id, None)
+            if removed_id:
+                self._remove_tool_script(removed_id)
 
     # -- messages & dispatch ----------------------------------------------
     def _remember_message(self, message: dict) -> None:
@@ -608,24 +635,62 @@ class UserRuntime:
             )
 
     # -- tools -------------------------------------------------------------
+    def _save_tool_script(self, tool: dict) -> pathlib.Path | None:
+        """Save a code-mode tool under CLIENT_DATA_DIR/users/<user>/tools."""
+        if self.manager is None or not isinstance(tool, dict) or tool.get("kind") != "tool":
+            return None
+        tool_id = str(tool.get("id") or "")
+        config = tool.get("tool") or {}
+        if tool.get("ownerId") and tool.get("ownerId") != self.user_id:
+            return None
+        if config.get("mode") != "code":
+            if tool_id and tool_id in self.tool_files:
+                self._remove_tool_script(tool_id)
+            return None
+        code = config.get("code") if isinstance(config.get("code"), str) else ""
+        if not code.strip():
+            return None
+        language = config.get("language") or "python"
+        ext = "sh" if language == "bash" else "py"
+        handle = re.sub(r"[^a-zA-Z0-9_-]", "_", str(tool.get("handle") or "")).strip("_")
+        stem = handle or re.sub(r"[^a-zA-Z0-9_-]", "_", tool_id or "tool")
+        tools_dir = self.manager.tools_dir_for_user(self.user_id)
+        path = tools_dir / f"{stem}.{ext}"
+        tmp = path.with_suffix(f".{ext}.tmp")
+        tmp.write_text(code, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+        for other in ("py", "sh"):
+            if other != ext:
+                with contextlib.suppress(OSError):
+                    (tools_dir / f"{stem}.{other}").unlink()
+        if tool_id:
+            self.tool_files[tool_id] = path
+        return path
+
+    def _remove_tool_script(self, tool_id: str) -> None:
+        path = self.tool_files.pop(tool_id, None)
+        if path is not None:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            for ext in ("py", "sh"):
+                with contextlib.suppress(OSError):
+                    path.with_suffix(f".{ext}").unlink()
+
     def _prepare_tool(self, tool: dict) -> dict:
         """Materialize inline tool code locally on the client node."""
         config = dict(tool.get("tool") or {})
         code = config.get("code") if isinstance(config.get("code"), str) else ""
         if config.get("mode") == "code" and code.strip():
-            language = config.get("language") or "python"
-            ext = "sh" if language == "bash" else "py"
-            tools_dir = self.manager.data_dir / "tools"
-            tools_dir.mkdir(parents=True, exist_ok=True)
-            path = tools_dir / f"{tool['id']}.{ext}"
-            tmp = path.with_suffix(f".{ext}.tmp")
-            tmp.write_text(code, encoding="utf-8")
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, 0o600)
-            tmp.replace(path)
-            interpreter = "bash" if language == "bash" else "python3"
-            config["command"] = f"{interpreter} {shell_quote(str(path))}"
-            config["scriptPath"] = str(path)
+            path = self._save_tool_script(tool)
+            if path is not None:
+                language = config.get("language") or "python"
+                interpreter = "bash" if language == "bash" else "python3"
+                config["command"] = f"{interpreter} {shell_quote(str(path))}"
+                config["scriptPath"] = str(path)
         return {**tool, "tool": config}
 
     async def _execute_tool_job(self, *, tool: dict, room: dict, message: dict, split_lines: bool) -> None:
@@ -1099,6 +1164,7 @@ class UserRuntime:
     async def refresh_users(self) -> list[dict]:
         data = await self.request("GET", "/api/users")
         self.users = {user["id"]: user for user in data.get("users") or []}
+        self._save_owned_tool_scripts()
         return list(self.users.values())
 
     async def tool_test(self, tool_id: str, text: str) -> dict:
@@ -1118,6 +1184,134 @@ class UserRuntime:
             project_root=str(PROJECT_ROOT),
         )
         return {"result": result, "output": format_tool_output(result)}
+
+    async def generate_tool(self, description: str) -> dict:
+        """Ask the owner's agent to design a tool from a description and create it."""
+        description = str(description or "").strip()
+        if not description:
+            raise RuntimeApiError("Describe the tool you want to create.", 400)
+        if len(description) > 4000:
+            raise RuntimeApiError("Description is too long (4000 characters max).", 400)
+        if self._agent_busy():
+            raise RuntimeApiError("That agent is already working.", 409, "already-working")
+        config = await self._raw_agent_config()
+        agent = config.get("agent") or {}
+        if not agent.get("enabled"):
+            raise RuntimeApiError("Enable your agent in Settings first.", 400)
+        if not agent.get("url"):
+            raise RuntimeApiError("Configure a valid OpenCode URL for this profile first.", 400)
+        await self.refresh_users()
+        existing = [str(user.get("handle") or "") for user in self.users.values() if user.get("handle")]
+        client = OpencodeClient(
+            agent["url"],
+            agent.get("username") or "opencode",
+            agent.get("password") or "",
+        )
+        model = parse_model_ref(agent.get("model"))
+        directory = agent.get("directory") or str(PROJECT_ROOT)
+        session_id: str | None = None
+        try:
+            created = await client.create_session(
+                title=f"AllChat · tool builder · {self.handle or 'tool'}",
+                model=model,
+                agent_id=agent.get("agentID"),
+                directory=directory,
+            )
+            session_id = (created or {}).get("id")
+            if not session_id:
+                raise OpencodeError("OpenCode did not return a session id.", status=502)
+            since = now_ms()
+            await client.prompt(session_id, build_tool_builder_prompt(description, existing))
+            reply = await client.wait_for_reply(
+                session_id, since=since, timeout_ms=120_000, poll_ms=500
+            )
+            if reply.get("partial"):
+                raise RuntimeApiError("The agent did not finish designing the tool in time.", 504, "tool-builder-timeout")
+            try:
+                body = parse_tool_creation_reply(reply.get("text") or "", existing)
+            except ValueError as error:
+                raise RuntimeApiError(str(error), 502, "invalid-tool-spec") from None
+            data = await self.request("POST", "/api/users", body={"kind": "tool", **body})
+            user = data.get("user") if isinstance(data, dict) else None
+            if not isinstance(user, dict) or not user.get("id"):
+                raise RuntimeApiError("Could not create the tool.", 502)
+            self._save_tool_script(user)
+            await self.refresh_users()
+            return {"user": user}
+        finally:
+            if session_id:
+                with contextlib.suppress(Exception):
+                    await client.delete_session(session_id)
+
+    async def fix_tool(self, tool_id: str, problem: str = "", context: str = "") -> dict:
+        """Ask the owner's agent to repair an existing tool and save the fix."""
+        tool_id = str(tool_id or "").strip()
+        problem = str(problem or "").strip()
+        context = str(context or "").strip()
+        if len(problem) > 4000 or len(context) > 6000:
+            raise RuntimeApiError("Problem/context is too long.", 400)
+        await self.refresh_users()
+        tool_user = self.users.get(tool_id)
+        if not tool_user or tool_user.get("kind") != "tool" or tool_user.get("ownerId") != self.user_id:
+            raise RuntimeApiError("Unknown tool.", 404)
+        if self._agent_busy():
+            raise RuntimeApiError("That agent is already working.", 409, "already-working")
+        config = await self._raw_agent_config()
+        agent = config.get("agent") or {}
+        if not agent.get("enabled"):
+            raise RuntimeApiError("Enable your agent in Settings first.", 400)
+        if not agent.get("url"):
+            raise RuntimeApiError("Configure a valid OpenCode URL for this profile first.", 400)
+        handle = str(tool_user.get("handle") or "")
+        existing = [
+            str(user.get("handle") or "")
+            for user in self.users.values()
+            if user.get("handle") and str(user.get("handle")).lower() != handle.lower()
+        ]
+        client = OpencodeClient(
+            agent["url"],
+            agent.get("username") or "opencode",
+            agent.get("password") or "",
+        )
+        model = parse_model_ref(agent.get("model"))
+        directory = agent.get("directory") or str(PROJECT_ROOT)
+        session_id: str | None = None
+        try:
+            created = await client.create_session(
+                title=f"AllChat · tool fix · {handle or 'tool'}",
+                model=model,
+                agent_id=agent.get("agentID"),
+                directory=directory,
+            )
+            session_id = (created or {}).get("id")
+            if not session_id:
+                raise OpencodeError("OpenCode did not return a session id.", status=502)
+            since = now_ms()
+            await client.prompt(session_id, build_tool_fixer_prompt(tool_user, problem, context))
+            reply = await client.wait_for_reply(
+                session_id, since=since, timeout_ms=120_000, poll_ms=500
+            )
+            if reply.get("partial"):
+                raise RuntimeApiError("The agent did not finish fixing the tool in time.", 504, "tool-fixer-timeout")
+            try:
+                spec = parse_tool_creation_reply(reply.get("text") or "", existing)
+            except ValueError as error:
+                raise RuntimeApiError(str(error), 502, "invalid-tool-spec") from None
+            spec["handle"] = handle
+            body: dict[str, Any] = {"tool": spec["tool"]}
+            if spec.get("description"):
+                body["description"] = spec["description"]
+            data = await self.request("PATCH", f"/api/users/{tool_id}", body=body)
+            user = data.get("user") if isinstance(data, dict) else None
+            if not isinstance(user, dict) or not user.get("id"):
+                raise RuntimeApiError("Could not update the tool.", 502)
+            self._save_tool_script(user)
+            await self.refresh_users()
+            return {"user": user}
+        finally:
+            if session_id:
+                with contextlib.suppress(Exception):
+                    await client.delete_session(session_id)
 
     async def opencode_capabilities(self, user_id: str | None = None) -> dict:
         if user_id and user_id != self.user_id:

@@ -62,6 +62,7 @@ const state = {
   booted: false,
   mention: { open: false, items: [], index: 0, start: 0, end: 0 },
   toolsExpanded: false,
+  toolTemplates: null, // default tools offered as bases in the create-tool dialog
   expandedTools: new Set(), // message ids whose tool command header is expanded
 };
 
@@ -2371,6 +2372,7 @@ function renderModal() {
   } else if (modal.type === 'group-settings') html = groupSettingsModal(modal);
   else if (modal.type === 'settings') html = settingsModal();
   else if (modal.type === 'tool-editor') html = toolEditorModal(modal);
+  else if (modal.type === 'tool-builder') html = toolBuilderModal();
   else if (modal.type === 'profile') html = profileModal(modal);
   else if (modal.type === 'confirm') html = confirmModal(modal);
   if (!html) {
@@ -2380,6 +2382,7 @@ function renderModal() {
   root.innerHTML = `<div class="${layerClass}">${html}</div>`;
   if (modal.type === 'agents') renderAgentResults();
   else if (modal.type === 'search') renderSearchResults();
+  else if (modal.type === 'tool-editor' && !modal.userId) void hydrateToolTemplatePicker();
   else if (modal.type === 'create-group') updateCreateGroupCounts();
   else if (modal.type === 'group-settings') updateGroupSettingsCounts();
   const auto = root.querySelector('[data-autofocus]');
@@ -3358,14 +3361,14 @@ async function signOut() {
 const TOOL_TEMPLATES = {
   python: [
     '#!/usr/bin/env python3',
-    '"""My AllChat tool."""',
+    '"""Starter AllChat tool — replace this code with the real logic."""',
     'import os',
     '',
     'command = (os.environ.get("ALLCHAT_COMMAND") or "").strip()',
     'if not command or command.lower() in ("help", "help?"):',
-    '    print("Usage: `@my_tool <text>` — describe what this tool does.")',
+    '    print("Usage: `<text>` — starter template; edit the code to implement this tool.")',
     'else:',
-    '    print(f"**My tool** got: `{command}`")',
+    '    print(f"**Starter tool** got: `{command}`")',
     '',
   ].join('\n'),
   bash: [
@@ -3373,9 +3376,9 @@ const TOOL_TEMPLATES = {
     'set -eu',
     'command="${ALLCHAT_COMMAND:-}"',
     'if [ -z "$command" ] || [ "$command" = "help" ]; then',
-    "  echo 'Usage: `@my_tool <text>` — describe what this tool does.'",
+    "  echo 'Usage: `<text>` — starter template; edit the code to implement this tool.'",
     'else',
-    "  printf '**My tool** got: `%s`\\n' \"$command\"",
+    "  printf '**Starter tool** got: `%s`\\n' \"$command\"",
     'fi',
     '',
   ].join('\n'),
@@ -3385,6 +3388,139 @@ function toolTemplateFor(language) {
   return TOOL_TEMPLATES[language] || TOOL_TEMPLATES.python;
 }
 
+function toolCreateModeTabs(active) {
+  const manual = active === 'manual';
+  const agent = active === 'agent';
+  return `<div class="create-mode-tabs" role="tablist" aria-label="${esc(t('tool.createTitle'))}">
+    <button type="button" class="create-mode-tab${manual ? ' is-active' : ''}" role="tab" aria-selected="${manual}" ${manual ? '' : 'data-action="open-tool-create"'}>
+      ${icon('code')}<span class="create-mode-copy"><strong>${esc(t('tool.createTabManual'))}</strong><small>${esc(t('tool.createModeManualHint'))}</small></span>
+    </button>
+    <button type="button" class="create-mode-tab${agent ? ' is-active' : ''}" role="tab" aria-selected="${agent}" ${agent ? '' : 'data-action="open-tool-builder"'}>
+      ${icon('sparkles')}<span class="create-mode-copy"><strong>${esc(t('agents.createWithAgent'))}</strong><small>${esc(t('tool.createModeAgentHint'))}</small></span>
+    </button>
+  </div>`;
+}
+
+function toolBuilderModal() {
+  return `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" data-od-id="tool-builder-modal">
+    ${modalHead('sparkles', t('tool.builderTitle'), t('tool.builderSubtitle'))}
+    <form id="toolBuilderForm" novalidate>
+      <div class="modal-body">
+        ${toolCreateModeTabs('agent')}
+        <div class="field full">
+          <label for="toolBuilderDescription">${esc(t('tool.builderLabel'))}</label>
+          <textarea id="toolBuilderDescription" rows="4" maxlength="4000" placeholder="${esc(t('tool.builderPlaceholder'))}" data-autofocus></textarea>
+          <p class="field-hint">${esc(t('tool.builderHint'))}</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div class="foot-right">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">${esc(t('common.cancel'))}</button>
+          <button type="submit" class="btn btn-primary" data-od-id="generate-tool">${icon('sparkles')}${esc(t('tool.builderGenerate'))}</button>
+        </div>
+      </div>
+    </form>
+  </div>`;
+}
+
+async function handleGenerateTool(form) {
+  const input = $('#toolBuilderDescription');
+  const description = input?.value.trim() || '';
+  if (!description) {
+    showToast(t('tool.builderNeedDescription'), 'warn');
+    input?.focus();
+    return;
+  }
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit?.disabled) return;
+  if (submit) {
+    submit.disabled = true;
+    submit.innerHTML = `${icon('sparkles')}${esc(t('tool.builderWorking'))}`;
+  }
+  try {
+    const data = await api('/api/tools/generate', { method: 'POST', body: { description } });
+    if (data?.user) state.users.set(data.user.id, data.user);
+    closeModal(false);
+    renderAll();
+    if (data?.user) {
+      showToast(t('tool.builderCreated', { name: data.user.displayName, handle: data.user.handle }), 'success');
+      openToolEditor(data.user.id);
+    }
+  } catch (error) {
+    showToast(error.message, 'error');
+    if (submit) {
+      submit.disabled = false;
+      submit.innerHTML = `${icon('sparkles')}${esc(t('tool.builderGenerate'))}`;
+    }
+  }
+}
+
+async function hydrateToolTemplatePicker() {
+  const host = $('#toolTemplatePicker');
+  if (!host) return;
+  try {
+    const data = await api('/api/tool-templates');
+    ui.toolTemplates = Array.isArray(data?.templates) ? data.templates : [];
+  } catch (error) {
+    ui.toolTemplates = [];
+    const current = $('#toolTemplatePicker');
+    if (current) current.innerHTML = `<p class="field-hint">${esc(error.message)}</p>`;
+    return;
+  }
+  const current = $('#toolTemplatePicker');
+  if (!current) return;
+  if (!ui.toolTemplates.length) {
+    current.innerHTML = `<p class="field-hint">${esc(t('tool.templatesNone'))}</p>`;
+    return;
+  }
+  current.innerHTML = ui.toolTemplates
+    .map((tpl) => `<button type="button" class="tool-template-card" data-action="apply-tool-template" data-id="${esc(tpl.id)}">
+      <span class="tool-template-name">${icon('code')}<strong>${esc(tpl.displayName)}</strong></span>
+      <small>${esc(tpl.description)}</small>
+    </button>`)
+    .join('');
+}
+
+function toolEnvRowHtml(key = '', value = '') {
+  return `<div class="tool-env-row">
+    <input type="text" class="tool-env-key" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('tool.envKeyPlaceholder'))}" value="${esc(key)}" aria-label="${esc(t('tool.envKeyPlaceholder'))}">
+    <input type="text" class="tool-env-value" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="${esc(t('tool.envValuePlaceholder'))}" value="${esc(value)}" aria-label="${esc(t('tool.envValuePlaceholder'))}">
+    <button type="button" class="icon-btn sm" data-action="remove-tool-env-row" aria-label="${esc(t('tool.removeEnv'))}" title="${esc(t('tool.removeEnv'))}">${icon('close')}</button>
+  </div>`;
+}
+
+function applyToolTemplate(id) {
+  const tpl = (ui.toolTemplates || []).find((item) => item.id === id);
+  if (!tpl) return;
+  const tool = tpl.tool || {};
+  const setValue = (selector, value) => {
+    const el = $(selector);
+    if (el) el.value = value;
+  };
+  setValue('#toolHandle', tpl.handle || '');
+  setValue('#toolName', tpl.displayName || '');
+  setValue('#toolRole', tpl.role || 'Tool');
+  setValue('#toolDescription', tpl.description || '');
+  setValue('#toolTimeout', String(tool.timeoutMs || 20000));
+  const modeSelect = $('#toolMode');
+  if (modeSelect) {
+    modeSelect.value = tool.mode === 'command' ? 'command' : 'code';
+    modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  const langSelect = $('#toolLanguage');
+  if (langSelect) langSelect.value = tool.language === 'bash' ? 'bash' : 'python';
+  if ((tool.mode || 'code') === 'code') setValue('#toolCode', tool.code || '');
+  else setValue('#toolCommand', tool.command || '');
+  const envHost = $('#toolEnvRows');
+  if (envHost) {
+    envHost.innerHTML = Object.entries(tool.env || {}).map(([envKey, envValue]) => toolEnvRowHtml(envKey, envValue)).join('');
+  }
+  if (tool.cwd) setValue('#toolCwd', tool.cwd);
+  $$('.tool-template-card', $('#toolTemplatePicker') || document).forEach((card) => {
+    card.classList.toggle('is-active', card.dataset.id === id);
+  });
+}
+
 function toolEditorModal(modal) {
   const editing = Boolean(modal.userId);
   const user = editing ? getUser(modal.userId) : null;
@@ -3392,14 +3528,20 @@ function toolEditorModal(modal) {
   const cfg = user?.tool || {};
   const mode = cfg.mode || 'code';
   const language = cfg.language === 'bash' ? 'bash' : 'python';
-  const code = cfg.code || toolTemplateFor(language);
+  const code = editing ? cfg.code || '' : toolTemplateFor(language);
   const command = cfg.command || '';
   const cwd = cfg.cwd || state.settings?.defaults?.projectRoot || '';
   const timeout = cfg.timeoutMs || 20000;
+  const envRows = Object.entries(cfg.env || {}).map(([envKey, envValue]) => toolEnvRowHtml(envKey, envValue)).join('');
   return `<div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="modalTitle" data-od-id="tool-editor-modal">
     ${modalHead('code', esc(editing ? `${user.displayName} · @${user.handle}` : t('tool.createTitle')), esc(editing ? t('profile.toolHint') : t('tool.createSubtitle')))}
     <form id="toolEditorForm" ${editing ? `data-tool="${esc(user.id)}"` : ''} novalidate>
       <div class="modal-body">
+        ${editing ? '' : toolCreateModeTabs('manual')}
+        ${editing ? '' : `<div class="tool-template-section">
+          <div class="tool-template-label">${esc(t('tool.templatesTitle'))}</div>
+          <div class="tool-template-grid" id="toolTemplatePicker"><p class="field-hint">${esc(t('tool.templatesLoading'))}</p></div>
+        </div>`}
         <div class="form-grid">
           ${editing ? '' : `<div class="field"><label for="toolHandle">${esc(t('profile.handle'))}</label><input type="text" id="toolHandle" maxlength="32" autocomplete="off" placeholder="${esc(t('profile.handlePlaceholderTool'))}" data-autofocus></div>`}
           <div class="field"><label for="toolName">${esc(t('profile.displayName'))}</label><input type="text" id="toolName" maxlength="80" value="${esc(user?.displayName || '')}" placeholder="${esc(t('profile.namePlaceholderTool'))}" ${editing ? 'data-autofocus' : ''}></div>
@@ -3410,11 +3552,19 @@ function toolEditorModal(modal) {
           <div class="field full" id="toolLanguageField" ${mode === 'code' ? '' : 'hidden'}><label for="toolLanguage">${esc(t('tool.language'))}</label><div class="inline-actions"><select id="toolLanguage"><option value="python" ${language === 'python' ? 'selected' : ''}>${esc(t('tool.languagePython'))}</option><option value="bash" ${language === 'bash' ? 'selected' : ''}>${esc(t('tool.languageBash'))}</option></select><button type="button" class="btn btn-secondary small" data-action="tool-template">${esc(t('tool.insertTemplate'))}</button></div></div>
           <div class="field full" id="toolCodeField" ${mode === 'code' ? '' : 'hidden'}><label for="toolCode">${esc(t('tool.code'))}</label><textarea id="toolCode" class="code-input" rows="9" spellcheck="false" placeholder="${esc(t('tool.codePlaceholder'))}">${esc(code)}</textarea><p class="field-hint">${esc(t('tool.codeHint'))}</p></div>
           <div class="field full" id="toolCommandField" ${mode === 'command' ? '' : 'hidden'}><label for="toolCommand">${esc(t('tool.command'))}</label><input type="text" id="toolCommand" maxlength="500" value="${esc(command)}" placeholder="${esc(t('tool.commandPlaceholder'))}"><p class="field-hint">${esc(t('tool.commandHint'))} <a href="/tools.html" target="_blank" rel="noopener">${esc(t('tool.guide'))}</a></p></div>
+          <div class="field full">
+            <label>${esc(t('tool.env'))}</label>
+            <div class="tool-env-rows" id="toolEnvRows">${envRows}</div>
+            <div class="inline-actions"><button type="button" class="btn btn-secondary small" data-action="add-tool-env-row">${icon('plus')}${esc(t('tool.addEnv'))}</button></div>
+            <p class="field-hint">${esc(t('tool.envHint'))}</p>
+          </div>
           <div class="field full"><label for="toolCwd">${esc(t('common.workingDirectory'))}</label><input type="text" id="toolCwd" value="${esc(cwd)}" placeholder="${esc(t('tool.cwdPlaceholder'))}"></div>
         </div>
         ${editing ? `<div class="form-section">
           <div class="section-title"><span>${esc(t('tool.runner'))}</span></div>
           <div class="inline-actions"><input type="text" id="toolTestInput" style="flex:1;min-width:180px" value="help" placeholder="${esc(t('tool.testPlaceholder'))}"><button type="button" class="btn btn-secondary small" data-action="tool-test">${esc(t('tool.runTest'))}</button></div>
+          <div class="inline-actions" style="margin-top:8px"><input type="text" id="toolFixInput" style="flex:1;min-width:180px" maxlength="2000" placeholder="${esc(t('tool.fixPlaceholder'))}"><button type="button" class="btn btn-secondary small" data-action="tool-fix">${icon('sparkles')}${esc(t('tool.fixWithAgent'))}</button></div>
+          <p class="field-hint">${esc(t('tool.fixHint'))}</p>
           <pre class="tooltest-out" id="toolTestOut"></pre>
         </div>` : ''}
       </div>
@@ -3431,11 +3581,18 @@ function toolEditorModal(modal) {
 function collectToolConfig() {
   const mode = $('#toolMode')?.value || 'code';
   const description = $('#toolDescription')?.value.trim() || '';
+  const env = {};
+  $$('#toolEnvRows .tool-env-row').forEach((row) => {
+    const key = row.querySelector('.tool-env-key')?.value.trim() || '';
+    const value = row.querySelector('.tool-env-value')?.value ?? '';
+    if (key) env[key] = value;
+  });
   const config = {
     mode,
     cwd: $('#toolCwd')?.value.trim() || '',
     timeoutMs: Number($('#toolTimeout')?.value) || 20000,
     description,
+    env,
   };
   if (mode === 'code') {
     config.language = $('#toolLanguage')?.value || 'python';
@@ -3514,6 +3671,37 @@ async function runToolTest() {
     if (out) {
       out.classList.add('fail');
       out.textContent = error.message;
+    }
+  }
+}
+
+async function runToolFix() {
+  const modal = ui.modal;
+  if (!modal || modal.type !== 'tool-editor' || !modal.userId) return;
+  const problem = $('#toolFixInput')?.value.trim() || '';
+  const out = $('#toolTestOut');
+  const outText = out && out.style.display !== 'none' ? out.textContent.trim() : '';
+  const context = outText && outText !== t('tool.running') ? outText : '';
+  const btn = document.querySelector('#toolEditorForm [data-action="tool-fix"]');
+  if (btn?.disabled) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `${icon('sparkles')}${esc(t('tool.fixing'))}`;
+  }
+  try {
+    const data = await api(`/api/tools/${encodeURIComponent(modal.userId)}/fix`, {
+      method: 'POST',
+      body: { problem, context },
+    });
+    if (data?.user) state.users.set(data.user.id, data.user);
+    showToast(t('tool.fixDone'), 'success');
+    renderAll();
+    if (ui.modal?.type === 'tool-editor' && ui.modal.userId === modal.userId) renderModal();
+  } catch (error) {
+    showToast(error.message, 'error');
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `${icon('sparkles')}${esc(t('tool.fixWithAgent'))}`;
     }
   }
 }
@@ -3897,6 +4085,12 @@ function handleClick(event) {
     case 'open-tool-create':
       openToolEditor(null);
       break;
+    case 'open-tool-builder':
+      openModal('tool-builder');
+      break;
+    case 'apply-tool-template':
+      applyToolTemplate(el.dataset.id);
+      break;
     case 'search-pick': {
       const item = ui.searchItems[Number(el.dataset.index)];
       if (item) pickSearchItem(item);
@@ -3964,8 +4158,23 @@ function handleClick(event) {
       if (codeInput) codeInput.value = toolTemplateFor(language);
       break;
     }
+    case 'add-tool-env-row': {
+      const host = $('#toolEnvRows');
+      if (host) {
+        host.insertAdjacentHTML('beforeend', toolEnvRowHtml());
+        const rows = [...host.querySelectorAll('.tool-env-row')];
+        rows[rows.length - 1]?.querySelector('.tool-env-key')?.focus();
+      }
+      break;
+    }
+    case 'remove-tool-env-row':
+      el.closest('.tool-env-row')?.remove();
+      break;
     case 'tool-test':
       void runToolTest();
+      break;
+    case 'tool-fix':
+      void runToolFix();
       break;
     case 'clear-history': {
       const room = ui.modal?.type === 'group-settings' ? getRoom(ui.modal.roomId) : activeRoom();
@@ -4100,6 +4309,9 @@ function handleSubmit(event) {
   } else if (form.id === 'toolEditorForm') {
     event.preventDefault();
     void handleSaveTool(form);
+  } else if (form.id === 'toolBuilderForm') {
+    event.preventDefault();
+    void handleGenerateTool(form);
   }
 }
 

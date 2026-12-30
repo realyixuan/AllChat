@@ -137,6 +137,16 @@ class ClientNodeTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["status"], 404)
 
+    def test_tool_generate_endpoint_requires_a_description(self):
+        status, body, _ = self.api.post("/api/tools/generate", json={"description": ""})
+        self.assertEqual(status, 400)
+        self.assertIn("Describe the tool", body["error"]["message"])
+
+    def test_tool_fix_endpoint_rejects_unknown_tool(self):
+        status, body, _ = self.api.post("/api/tools/t_missing/fix", json={"problem": "broken"})
+        self.assertEqual(status, 404)
+        self.assertIn("Unknown tool", body["error"]["message"])
+
     def test_proxy_caps_json_but_allows_image_uploads(self):
         # Oversized non-avatar JSON bodies are rejected at the client node.
         huge = "x" * (3 * 1024 * 1024 + 1)
@@ -212,6 +222,156 @@ class ClientNodeTest(unittest.TestCase):
         finally:
             self.relay = start_relay(port=self.relay_port, data_dir=pathlib.Path(self.tmp.name))
             wait_health(self.relay_base)
+
+
+class ToolBuilderRuntimeTest(unittest.TestCase):
+    def test_generate_tool_calls_agent_and_creates_tool(self):
+        from unittest.mock import patch
+
+        from client.runtime import RuntimeManager, UserRuntime
+
+        tmp = tempfile.TemporaryDirectory()
+        manager = RuntimeManager(relay="http://relay.invalid", data_dir=pathlib.Path(tmp.name))
+        posted = []
+        deleted = []
+
+        class FakeOpencode:
+            def __init__(self, url, username, password):
+                self.url = url
+
+            async def create_session(self, **kwargs):
+                return {"id": "sess-tool-1"}
+
+            async def prompt(self, session_id, text):
+                self.prompt_text = text
+                return {}
+
+            async def wait_for_reply(self, session_id, **kwargs):
+                self.session_id = session_id
+                return {
+                    "partial": False,
+                    "text": (
+                        '{"handle": "json_keys", "displayName": "JSON Keys", '
+                        '"description": "Print JSON keys", "tool": {"mode": "code", '
+                        '"language": "python", "code": "print(\\"ok\\")"}}'
+                    ),
+                }
+
+            async def delete_session(self, session_id):
+                deleted.append(session_id)
+
+        runtime = UserRuntime(
+            manager=manager, relay="http://relay.invalid", token="tok", user_id="u_test", handle="tester"
+        )
+
+        async def fake_request(method, path, *, body=None, **kwargs):
+            if method == "GET" and path == "/api/runtime/config":
+                return {
+                    "agent": {"enabled": True, "url": "http://opencode.invalid"},
+                    "user": {"id": "u_test", "handle": "tester"},
+                }
+            if method == "GET" and path == "/api/users":
+                return {"users": [{"id": "u_old", "handle": "ops", "kind": "tool"}]}
+            if method == "POST" and path == "/api/users":
+                posted.append(body)
+                return {
+                    "user": {
+                        "id": "t_new",
+                        "handle": body["handle"],
+                        "displayName": body["displayName"],
+                        "kind": "tool",
+                        "ownerId": "u_test",
+                        "tool": body["tool"],
+                    }
+                }
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        runtime.request = fake_request  # type: ignore[method-assign]
+        with patch("client.runtime.OpencodeClient", FakeOpencode):
+            result = asyncio.run(runtime.generate_tool("Print JSON keys"))
+        self.assertEqual(result["user"]["handle"], "json_keys")
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["kind"], "tool")
+        self.assertEqual(posted[0]["tool"]["mode"], "code")
+        self.assertEqual(posted[0]["tool"]["code"], 'print("ok")')
+        self.assertEqual(deleted, ["sess-tool-1"])
+        script_path = pathlib.Path(tmp.name) / "users" / "u_test" / "tools" / "json_keys.py"
+        self.assertTrue(script_path.is_file())
+        self.assertEqual(script_path.read_text(encoding="utf-8"), 'print("ok")')
+        asyncio.run(runtime.stop())
+        tmp.cleanup()
+
+    def test_fix_tool_calls_agent_and_patches_tool(self):
+        from unittest.mock import patch
+
+        from client.runtime import UserRuntime
+
+        patched = []
+        prompts = []
+        deleted = []
+
+        existing_tool = {
+            "id": "t_1",
+            "handle": "json_keys",
+            "displayName": "JSON Keys",
+            "kind": "tool",
+            "ownerId": "u_test",
+            "tool": {"mode": "code", "language": "python", "code": "print('old')", "timeoutMs": 20000},
+        }
+
+        class FakeOpencode:
+            def __init__(self, url, username, password):
+                self.url = url
+
+            async def create_session(self, **kwargs):
+                return {"id": "sess-fix-1"}
+
+            async def prompt(self, session_id, text):
+                prompts.append(text)
+                return {}
+
+            async def wait_for_reply(self, session_id, **kwargs):
+                return {
+                    "partial": False,
+                    "text": (
+                        '{"handle": "ignored", "displayName": "JSON Keys", '
+                        '"description": "Print JSON keys", "tool": {"mode": "code", '
+                        '"language": "python", "code": "print(\\"fixed\\")", "timeoutMs": 20000}}'
+                    ),
+                }
+
+            async def delete_session(self, session_id):
+                deleted.append(session_id)
+
+        runtime = UserRuntime(
+            manager=None, relay="http://relay.invalid", token="tok", user_id="u_test", handle="tester"
+        )
+
+        async def fake_request(method, path, *, body=None, **kwargs):
+            if method == "GET" and path == "/api/runtime/config":
+                return {
+                    "agent": {"enabled": True, "url": "http://opencode.invalid"},
+                    "user": {"id": "u_test", "handle": "tester"},
+                }
+            if method == "GET" and path == "/api/users":
+                return {"users": [existing_tool]}
+            if method == "PATCH" and path == "/api/users/t_1":
+                patched.append(body)
+                updated = {**existing_tool, "tool": {**existing_tool["tool"], **body["tool"]}}
+                return {"user": updated}
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        runtime.request = fake_request  # type: ignore[method-assign]
+        with patch("client.runtime.OpencodeClient", FakeOpencode):
+            result = asyncio.run(runtime.fix_tool("t_1", "prints old value", "old output"))
+        self.assertEqual(result["user"]["tool"]["code"], 'print("fixed")')
+        self.assertEqual(len(patched), 1)
+        self.assertEqual(patched[0]["tool"]["code"], 'print("fixed")')
+        self.assertNotIn("handle", patched[0])
+        self.assertIn("prints old value", prompts[0])
+        self.assertIn("old output", prompts[0])
+        self.assertEqual(deleted, ["sess-fix-1"])
+        asyncio.run(runtime.stop())
 
 
 class ClientTokenTest(unittest.TestCase):

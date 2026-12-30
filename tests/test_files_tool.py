@@ -169,6 +169,112 @@ class FilesToolTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Unknown command", result.stderr)
 
+    def test_ls_shell_flags(self):
+        (self.root / "src").mkdir()
+        (self.root / "src/a.txt").write_text("aaa", encoding="utf-8")
+        (self.root / "src/.hidden").write_text("h", encoding="utf-8")
+        (self.root / "src/sub").mkdir()
+        (self.root / "src/sub/b.txt").write_text("bb", encoding="utf-8")
+
+        plain = self.run_tool("ls src")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("a.txt", plain.stdout)
+        self.assertIn("sub/", plain.stdout)
+        self.assertNotIn(".hidden", plain.stdout)
+
+        hidden = self.run_tool("ls -a src")
+        self.assertIn(".hidden", hidden.stdout)
+
+        long = self.run_tool("ls -lh src")
+        self.assertEqual(long.returncode, 0, long.stderr)
+        self.assertRegex(long.stdout, r"(?m)^[d-][rwx-]{9}\s+")
+        self.assertRegex(long.stdout, r"a\.txt")
+
+        recursive = self.run_tool("ls -R src")
+        self.assertEqual(recursive.returncode, 0, recursive.stderr)
+        self.assertIn("src/sub:", recursive.stdout)
+        self.assertIn("b.txt", recursive.stdout)
+
+        missing = self.run_tool("ls -- nope", "@files ls -- nope")
+        self.assertEqual(missing.returncode, 1)
+
+    def test_cat_head_tail_shell_semantics(self):
+        (self.root / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        (self.root / "b.txt").write_text("four\nfive\n", encoding="utf-8")
+
+        cat = self.run_tool("cat a.txt b.txt")
+        self.assertEqual(cat.returncode, 0, cat.stderr)
+        self.assertEqual(cat.stdout, "one\ntwo\nthree\nfour\nfive\n")
+
+        numbered = self.run_tool("cat -n a.txt")
+        self.assertEqual(numbered.returncode, 0, numbered.stderr)
+        self.assertIn("1\tone", numbered.stdout)
+        self.assertIn("3\tthree", numbered.stdout)
+
+        head = self.run_tool("head -n 2 a.txt")
+        self.assertEqual(head.returncode, 0, head.stderr)
+        self.assertEqual(head.stdout.strip().splitlines(), ["one", "two"])
+
+        tail = self.run_tool("tail -n 1 a.txt")
+        self.assertEqual(tail.returncode, 0, tail.stderr)
+        self.assertEqual(tail.stdout.strip(), "three")
+
+        both = self.run_tool("head -n 1 a.txt b.txt")
+        self.assertIn("==> a.txt <==", both.stdout)
+        self.assertIn("==> b.txt <==", both.stdout)
+
+    def test_grep_flags(self):
+        (self.root / "src").mkdir()
+        (self.root / "src/a.py").write_text("alpha\nTODO: one\nbeta\nTODO: two\n", encoding="utf-8")
+        (self.root / "src/b.py").write_text("gamma\n", encoding="utf-8")
+
+        inverted = self.run_tool("grep -v TODO src/a.py")
+        self.assertEqual(inverted.returncode, 0, inverted.stderr)
+        self.assertIn("src/a.py:1: alpha", inverted.stdout)
+        self.assertNotIn("src/a.py:2:", inverted.stdout)
+        self.assertNotIn("TODO: one", inverted.stdout)
+
+        files_only = self.run_tool("grep -rl TODO src")
+        self.assertEqual(files_only.returncode, 0, files_only.stderr)
+        self.assertIn("src/a.py", files_only.stdout)
+        self.assertNotIn("src/b.py", files_only.stdout)
+
+        counted = self.run_tool("grep -c TODO src/a.py")
+        self.assertEqual(counted.returncode, 0, counted.stderr)
+        self.assertIn("src/a.py:2", counted.stdout)
+
+        fixed = self.run_tool("grep -F 'TODO:' src/a.py")
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.assertIn("TODO: one", fixed.stdout)
+
+        bad = self.run_tool("grep -z TODO src")
+        self.assertEqual(bad.returncode, 1)
+
+    def test_ls_rm_cp_mv_mkdir_multiple_operands(self):
+        mk = self.run_tool("mkdir -p one/two three")
+        self.assertEqual(mk.returncode, 0, mk.stderr)
+        self.assertTrue((self.root / "one/two").is_dir())
+        self.assertTrue((self.root / "three").is_dir())
+
+        (self.root / "one/a.txt").write_text("a", encoding="utf-8")
+        (self.root / "one/b.txt").write_text("b", encoding="utf-8")
+        cp = self.run_tool("cp one/a.txt one/b.txt three")
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertTrue((self.root / "three/a.txt").is_file())
+        self.assertTrue((self.root / "three/b.txt").is_file())
+
+        mv = self.run_tool("mv three/a.txt three/b.txt one/two")
+        self.assertEqual(mv.returncode, 0, mv.stderr)
+        self.assertTrue((self.root / "one/two/a.txt").is_file())
+        self.assertTrue((self.root / "one/two/b.txt").is_file())
+
+        forced = self.run_tool("rm -f missing.txt")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+
+        recursive = self.run_tool("rm -rf one")
+        self.assertEqual(recursive.returncode, 0, recursive.stderr)
+        self.assertFalse((self.root / "one").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

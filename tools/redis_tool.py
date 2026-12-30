@@ -15,6 +15,7 @@ import subprocess
 HOST = os.environ.get("REDIS_HOST", "127.0.0.1")
 PORT = os.environ.get("REDIS_PORT", "6379")
 DB = os.environ.get("REDIS_DB", "15")
+PASSWORD = os.environ.get("REDIS_PASSWORD") or os.environ.get("REDISCLI_AUTH") or ""
 
 ALLOWED = {
     "PING", "ECHO", "GET", "MGET", "SET", "SETNX", "DEL", "EXISTS", "TYPE", "TTL", "PTTL",
@@ -80,11 +81,15 @@ def redis(args: list[str], timeout: float = 6.0) -> tuple[str, str, int]:
     if not binary:
         return "", "redis-cli not found in PATH.", 127
     try:
+        env = os.environ.copy()
+        if PASSWORD:
+            env["REDISCLI_AUTH"] = PASSWORD
         completed = subprocess.run(
             [binary, "-h", HOST, "-p", PORT, "-n", DB, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
         return completed.stdout, completed.stderr, completed.returncode
     except subprocess.TimeoutExpired:

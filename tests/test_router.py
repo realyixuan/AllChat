@@ -5,7 +5,13 @@ from __future__ import annotations
 import unittest
 
 from client.runtime_router import is_agent_eligible, plan_dispatch
-from client.opencode import build_agent_prompt, is_no_reply
+from client.opencode import (
+    build_agent_prompt,
+    build_tool_builder_prompt,
+    build_tool_fixer_prompt,
+    is_no_reply,
+    parse_tool_creation_reply,
+)
 from shared.messaging import (
     extract_mentions,
     is_addressed,
@@ -643,6 +649,82 @@ class EligibilityTest(unittest.TestCase):
     def test_addressed_without_mentions_is_everyone(self):
         self.assertTrue(is_addressed({"mentions": []}, "u_a"))
         self.assertFalse(is_addressed({"mentions": ["u_b"]}, "u_a"))
+
+
+class ToolBuilderTest(unittest.TestCase):
+    def test_prompt_lists_contract_and_existing_handles(self):
+        prompt = build_tool_builder_prompt("Look up JSON keys", ["redis", "ops"])
+        self.assertIn("Return ONLY one valid JSON object", prompt)
+        self.assertIn("ALLCHAT_COMMAND", prompt)
+        self.assertIn("ops, redis", prompt)
+        self.assertIn("Look up JSON keys", prompt)
+
+    def test_parse_strips_markdown_fence_and_fills_defaults(self):
+        reply = (
+            "Here you go:\n```json\n"
+            '{"handle": "Json Keys", "displayName": "JSON Keys", '
+            '"description": "Prints JSON keys", '
+            '"tool": {"mode": "code", "language": "python", "code": "print(1)", "timeoutMs": 999999}}\n'
+            "```"
+        )
+        spec = parse_tool_creation_reply(reply, existing_handles=["ops"])
+        self.assertEqual(spec["handle"], "json-keys")
+        self.assertEqual(spec["displayName"], "JSON Keys")
+        self.assertEqual(spec["role"], "Tool")
+        self.assertEqual(spec["tool"]["mode"], "code")
+        self.assertEqual(spec["tool"]["language"], "python")
+        self.assertEqual(spec["tool"]["code"], "print(1)")
+        self.assertEqual(spec["tool"]["timeoutMs"], 120000)
+        self.assertEqual(spec["avatar"]["emoji"], "🧰")
+
+    def test_parse_avoids_handle_collisions(self):
+        reply = '{"handle": "redis", "displayName": "Redis 2", "tool": {"mode": "code", "code": "print(2)"}}'
+        spec = parse_tool_creation_reply(reply, existing_handles=["redis"])
+        self.assertEqual(spec["handle"], "redis-2")
+
+    def test_parse_supports_command_mode(self):
+        reply = '{"handle": "echoer", "tool": {"mode": "command", "command": "echo {command}"}}'
+        spec = parse_tool_creation_reply(reply)
+        self.assertEqual(spec["tool"]["mode"], "command")
+        self.assertEqual(spec["tool"]["command"], "echo {command}")
+        self.assertNotIn("code", spec["tool"])
+
+    def test_parse_rejects_missing_or_invalid_payloads(self):
+        with self.assertRaises(ValueError):
+            parse_tool_creation_reply("not json at all")
+        with self.assertRaises(ValueError):
+            parse_tool_creation_reply('{"handle": "empty", "tool": {"mode": "code"}}')
+        with self.assertRaises(ValueError):
+            parse_tool_creation_reply('{"handle": "cmd", "tool": {"mode": "command", "command": " "}}')
+        oversized = "x" * (33 * 1024)
+        with self.assertRaises(ValueError):
+            parse_tool_creation_reply(
+                '{"handle": "big", "tool": {"mode": "code", "code": "' + oversized + '"}}'
+            )
+
+
+    def test_fixer_prompt_includes_current_tool_and_problem(self):
+        tool_user = {
+            "id": "t_1",
+            "handle": "json_keys",
+            "displayName": "JSON Keys",
+            "kind": "tool",
+            "tool": {
+                "mode": "code",
+                "language": "python",
+                "code": "print('old')",
+                "timeoutMs": 20000,
+                "cwd": "/tmp",
+                "description": "Print JSON keys",
+            },
+        }
+        prompt = build_tool_fixer_prompt(tool_user, "It crashes on empty files", "Traceback: boom")
+        self.assertIn("Keep the handle exactly `json_keys`", prompt)
+        self.assertIn("print('old')", prompt)
+        self.assertIn("It crashes on empty files", prompt)
+        self.assertIn("Traceback: boom", prompt)
+        self.assertIn("Requested change", prompt)
+        self.assertIn("Return ONLY one valid JSON object", prompt)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import shutil
 import time
 import urllib.parse
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 import httpx
 
@@ -600,4 +600,200 @@ def build_agent_prompt(
         "3. Never invent tool output. Call the tool and wait for its reply in the next message.\n"
         "4. Mention a teammate with @handle only when they must act; otherwise answer the room. Do not @mention the person you are replying to just to greet or acknowledge them.\n"
         "5. Keep it under ~200 words unless the question needs more detail. Use Markdown tables/code when useful."
+    )
+
+
+TOOL_BUILDER_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+MAX_GENERATED_TOOL_CODE = 32 * 1024
+
+
+def build_tool_builder_prompt(description: str, existing_handles: list[str] | tuple[str, ...] | set[str] = ()) -> str:
+    """Prompt asking the owner's agent to design an AllChat tool from a description."""
+    handles = ", ".join(sorted({str(h).lower() for h in existing_handles if h})) or "(none)"
+    return (
+        "You are designing a new AllChat tool on behalf of the user. AllChat tools are chat "
+        "participants invoked with `@handle <command>`; they run locally on the owner's "
+        "client node and print Markdown output.\n\n"
+        "Return ONLY one valid JSON object (no Markdown fences, no commentary) with this shape:\n"
+        "{\n"
+        '  "handle": "short_unique_handle",\n'
+        '  "displayName": "Human readable name",\n'
+        '  "role": "Tool",\n'
+        '  "description": "One sentence describing what the tool does",\n'
+        '  "tool": {\n'
+        '    "mode": "code",\n'
+        '    "language": "python",\n'
+        '    "code": "…script source…",\n'
+        '    "cwd": "",\n'
+        '    "timeoutMs": 20000\n'
+        "  }\n"
+        "}\n\n"
+        "Rules:\n"
+        "- handle: 2–32 chars, lowercase letters, digits, `-` or `_`, starts with a letter/digit, "
+        "and must not collide with existing handles.\n"
+        f"- Existing handles to avoid: {handles}.\n"
+        '- mode is "code" for an inline Python/Bash script (preferred), or "command" for an '
+        "existing command template.\n"
+        '- For mode "code": provide "language" ("python" or "bash") and "code". The script reads '
+        "the command from the ALLCHAT_COMMAND environment variable, writes Markdown to stdout, "
+        "and exits non-zero with a short usage/error message on invalid input. It must be "
+        "non-interactive, self-contained, under 32 KB, and safe (no destructive actions unless "
+        "explicitly requested).\n"
+        '- For mode "command": provide "command" instead of code. Placeholders {command}, '
+        "{message} and {room} are shell-quoted when substituted.\n"
+        '- cwd: optional existing working directory; leave "" to use the project root.\n'
+        "- timeoutMs: integer between 1000 and 120000.\n"
+        "- description: at most 400 characters, plain text.\n"
+        "- Do not invent credentials or secrets.\n"
+    ) + f"\nTool request from the user:\n{description}\n"
+
+
+def _extract_json_object(text: str) -> dict | None:
+    source = str(text or "").strip()
+    if not source:
+        return None
+    candidates: list[str] = [source]
+    fence = re.search(r"```(?:json)?\s*(.*?)```", source, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    start, end = source.find("{"), source.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(source[start : end + 1])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _normalize_tool_handle(raw: Any, display: str) -> str:
+    base = str(raw or "").strip().lower()
+    if not TOOL_BUILDER_HANDLE_RE.match(base):
+        base = re.sub(r"[^a-z0-9_-]+", "-", str(display or "agent-tool").strip().lower()).strip("-_")
+    if not base or not base[0].isalnum():
+        base = "agent-tool"
+    base = base[:32].strip("-_") or "agent-tool"
+    if len(base) < 2:
+        base = f"{base}tool"
+    return base
+
+
+def _unique_tool_handle(base: str, existing_handles: Iterable[str]) -> str:
+    taken = {str(handle).lower() for handle in existing_handles if handle}
+    if base not in taken:
+        return base
+    for index in range(2, 1000):
+        suffix = f"-{index}"
+        candidate = f"{base[: 32 - len(suffix)].rstrip('-_')}{suffix}"
+        if candidate not in taken:
+            return candidate
+    return base
+
+
+def parse_tool_creation_reply(
+    text: str,
+    existing_handles: Iterable[str] = (),
+) -> dict:
+    """Turn the agent's JSON answer into a validated POST /api/users tool body."""
+    data = _extract_json_object(text)
+    if data is None:
+        raise ValueError("The agent did not return a valid JSON tool definition.")
+    tool_in = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    raw_handle = data.get("handle")
+    raw_name = data.get("displayName") or data.get("name") or raw_handle
+    display = str(raw_name or "").strip()[:80]
+    handle = _unique_tool_handle(_normalize_tool_handle(raw_handle, display), existing_handles)
+    if not display:
+        display = handle
+    role = str(data.get("role") or "Tool").strip()[:80] or "Tool"
+    description = str(data.get("description") or tool_in.get("description") or "").strip()[:400]
+    mode = tool_in.get("mode")
+    if mode not in ("code", "command"):
+        mode = "command" if tool_in.get("command") and not tool_in.get("code") else "code"
+    language = tool_in.get("language") if tool_in.get("language") in ("python", "bash") else "python"
+    code = tool_in.get("code") if isinstance(tool_in.get("code"), str) else ""
+    command = tool_in.get("command") if isinstance(tool_in.get("command"), str) else ""
+    if len(code.encode("utf-8")) > MAX_GENERATED_TOOL_CODE:
+        raise ValueError("The generated tool code is too large (32 KB max).")
+    if mode == "code" and not code.strip():
+        raise ValueError("The agent did not provide any tool code.")
+    if mode == "command" and not command.strip():
+        raise ValueError("The agent did not provide a command template.")
+    try:
+        timeout_ms = int(tool_in.get("timeoutMs") or 20_000)
+    except (TypeError, ValueError):
+        timeout_ms = 20_000
+    timeout_ms = min(max(timeout_ms, 1_000), 120_000)
+    cwd = str(tool_in.get("cwd") or "").strip()[:500]
+    tool: dict[str, Any] = {
+        "mode": mode,
+        "cwd": cwd,
+        "timeoutMs": timeout_ms,
+        "description": description,
+    }
+    if mode == "code":
+        tool["language"] = language
+        tool["code"] = code
+    else:
+        tool["command"] = command.strip()[:500]
+    return {
+        "handle": handle,
+        "displayName": display,
+        "role": role,
+        "description": description,
+        "avatar": {"emoji": "🧰", "color": "#4c6ef5"},
+        "tool": tool,
+    }
+
+
+def build_tool_fixer_prompt(tool_user: dict, problem: str = "", context: str = "") -> str:
+    """Prompt asking the owner's agent to repair an existing AllChat tool."""
+    handle = str(tool_user.get("handle") or "")
+    cfg = tool_user.get("tool") or {}
+    current = {
+        key: cfg.get(key)
+        for key in ("mode", "language", "code", "command", "cwd", "timeoutMs", "description")
+        if cfg.get(key) is not None
+    }
+    current_json = json.dumps(current, ensure_ascii=False, indent=2)
+    problem_block = problem.strip() or "(no problem description provided)"
+    context_block = context.strip() or "(no test output provided)"
+    return (
+        "You are updating an existing AllChat tool according to the user's requested change. AllChat tools are chat "
+        f"participants invoked with `@{handle} <command>`; they run locally on the owner's client "
+        "node and print Markdown output.\n\n"
+        "Return ONLY one valid JSON object (no Markdown fences, no commentary) with the same shape:\n"
+        "{\n"
+        '  "handle": "' + handle + '",\n'
+        '  "displayName": "Human readable name",\n'
+        '  "role": "Tool",\n'
+        '  "description": "One sentence describing what the tool does",\n'
+        '  "tool": {\n'
+        '    "mode": "code",\n'
+        '    "language": "python",\n'
+        '    "code": "…fixed script source…",\n'
+        '    "cwd": "",\n'
+        '    "timeoutMs": 20000\n'
+        "  }\n"
+        "}\n\n"
+        "Rules:\n"
+        f"- Keep the handle exactly `{handle}`.\n"
+        '- mode is "code" for an inline Python/Bash script (preferred), or "command" for an '
+        "existing command template. For mode \"command\" provide \"command\" instead of code.\n"
+        '- For mode "code": provide "language" ("python" or "bash") and "code". The script reads '
+        "the command from the ALLCHAT_COMMAND environment variable, writes Markdown to stdout, "
+        "and exits non-zero with a short usage/error message on invalid input. It must be "
+        "non-interactive, self-contained, under 32 KB, and safe.\n"
+        '- cwd: optional existing working directory; keep the existing value unless it must change.\n'
+        "- timeoutMs: integer between 1000 and 120000.\n"
+        "- description: at most 400 characters, plain text.\n"
+        "- Apply the requested change with the smallest correct edit; do not invent credentials.\n\n"
+        f"Current tool definition:\n```json\n{current_json}\n```\n\n"
+        f"Requested change from the user:\n{problem_block}\n\n"
+        f"Most recent test output (may be empty or stale):\n{context_block}\n"
     )

@@ -66,6 +66,12 @@ async def run_tool_script(
             "ALLCHAT_FROM_ID": variables["fromId"],
         }
     )
+    configured_env = tool.get("env")
+    if isinstance(configured_env, dict):
+        for key, value in configured_env.items():
+            if not isinstance(key, str) or not key or key.upper().startswith("ALLCHAT_"):
+                continue
+            env[key] = str(value)
 
     try:
         process = await asyncio.create_subprocess_shell(

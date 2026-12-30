@@ -717,6 +717,105 @@ class RelayTest(unittest.TestCase):
         _, listing, _ = self.api.get(f"/api/rooms/{room_id}/messages?limit=50")
         self.assertTrue(any(message["text"] == unique for message in listing["messages"]))
 
+    def test_default_tool_templates_are_listed(self):
+        status, body, _ = self.api.get("/api/tool-templates")
+        self.assertEqual(status, 200, body)
+        templates = {item["id"]: item for item in body["templates"]}
+        for template_id in ("files", "pg", "redis", "ci", "ops"):
+            self.assertIn(template_id, templates)
+            template = templates[template_id]
+            self.assertRegex(template["handle"], r"^[a-z0-9][a-z0-9_-]{1,31}$")
+            self.assertTrue(template["displayName"])
+            self.assertTrue(template["description"])
+            tool = template["tool"]
+            self.assertEqual(tool["mode"], "code")
+            self.assertEqual(tool["language"], "python")
+            self.assertIn("ALLCHAT_COMMAND", tool["code"])
+            self.assertGreater(len(tool["code"]), 100)
+        self.assertEqual(templates["pg"]["tool"]["env"]["PGDATABASE"], "allchat_demo")
+        self.assertEqual(templates["redis"]["tool"]["env"]["REDIS_PORT"], "6379")
+        self.assertEqual(templates["files"]["tool"]["env"], {})
+
+        # The suggested handle is unique, and a tool can be created from the
+        # template as a starting point then customized by its new owner.
+        files = templates["files"]
+        status, created, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": files["handle"],
+                "displayName": "My Filesystem",
+                "role": files["role"],
+                "description": files["description"],
+                "tool": {
+                    "mode": "code",
+                    "language": "python",
+                    "code": files["tool"]["code"],
+                    "timeoutMs": files["tool"]["timeoutMs"],
+                },
+            },
+        )
+        self.assertEqual(status, 201, created)
+        self.assertEqual(created["user"]["handle"], files["handle"])
+        self.assertEqual(created["user"]["tool"]["code"], files["tool"]["code"])
+
+        # A fresh listing suggests a new non-colliding handle.
+        _, again, _ = self.api.get("/api/tool-templates")
+        new_files = next(item for item in again["templates"] if item["id"] == "files")
+        self.assertNotEqual(new_files["handle"], files["handle"])
+
+    def test_tool_env_is_configurable_and_passed(self):
+        tag = str(time.time_ns())[-6:]
+        handle = f"envtool{tag}"
+        status, body, _ = self.api.post(
+            "/api/users",
+            json={
+                "kind": "tool",
+                "handle": handle,
+                "displayName": "Env tool",
+                "tool": {
+                    "command": 'printf "%s:%s" "$MY_HOST" "$MY_PORT"',
+                    "env": {"MY_HOST": "db.local", "MY_PORT": "5433"},
+                },
+            },
+        )
+        self.assertEqual(status, 201, body)
+        tool_id = body["user"]["id"]
+        self.assertEqual(body["user"]["tool"]["env"], {"MY_HOST": "db.local", "MY_PORT": "5433"})
+
+        test = self.api.post(f"/api/tools/{tool_id}/test", json={"text": "help"})[1]
+        self.assertEqual(test["output"], "db.local:5433")
+        self.assertEqual(test["result"]["exitCode"], 0)
+
+        # Customizing the config persists and changes execution.
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}",
+            json={"tool": {"env": {"MY_HOST": "cache.internal", "MY_PORT": "6380"}}},
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["user"]["tool"]["env"], {"MY_HOST": "cache.internal", "MY_PORT": "6380"})
+        test = self.api.post(f"/api/tools/{tool_id}/test", json={"text": "help"})[1]
+        self.assertEqual(test["output"], "cache.internal:6380")
+
+        # Patching unrelated fields keeps the saved env.
+        status, updated, _ = self.api.patch(
+            f"/api/users/{tool_id}", json={"tool": {"timeoutMs": 9000}}
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["user"]["tool"]["env"]["MY_HOST"], "cache.internal")
+
+        # Invalid names, overly long values and reserved ALLCHAT_* are rejected.
+        for bad_env in (
+            {"1BAD": "x"},
+            {"BAD-NAME": "x"},
+            {"ALLCHAT_COMMAND": "x"},
+            {"OK": "x" * 2001},
+        ):
+            status, bad, _ = self.api.patch(
+                f"/api/users/{tool_id}", json={"tool": {"env": bad_env}}
+            )
+            self.assertEqual(status, 400, (bad_env, bad))
+
     def test_message_text_limit_is_1mb(self):
         _, rooms, _ = self.api.get("/api/rooms")
         room_id = rooms["rooms"][0]["id"]
@@ -1653,9 +1752,19 @@ class RelayTest(unittest.TestCase):
         tool_id = tool["id"]
         config = tool["tool"]
         self.assertTrue(config["command"].startswith("python3 "))
-        self.assertTrue(config["scriptPath"].endswith(".py"))
-        py_path = pathlib.Path(config["scriptPath"])
-        self.assertTrue(py_path.is_file())
+        self.assertNotIn("scriptPath", config)
+        # The script is saved per user on both the relay (authoritative user data)
+        # and the client node (local execution copy).
+        server_tools_dir = self.data_dir / "relay" / "users" / self.api.user["id"] / "tools"
+        tools_dir = self.data_dir / "client" / "users" / self.api.user["id"] / "tools"
+        py_path = tools_dir / f"{handle}.py"
+        server_py = server_tools_dir / f"{handle}.py"
+        wait_for(lambda: py_path.is_file(), label="client tool script saved")
+        self.assertEqual(py_path.read_text(encoding="utf-8"), python_code)
+        self.assertEqual(py_path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(server_py.is_file())
+        self.assertEqual(server_py.read_text(encoding="utf-8"), python_code)
+        self.assertEqual(server_py.stat().st_mode & 0o777, 0o600)
 
         status, test, _ = self.api.post(
             f"/api/tools/{tool_id}/test", json={"text": f"@{handle} hello"}
@@ -1663,19 +1772,25 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 200, test)
         self.assertIn("py:hello", test["output"])
 
-        # Editing the code updates the saved script and the test output.
+        # Editing the code updates the saved client script and the test output.
         new_code = 'import os\nprint("v2:" + (os.environ.get("ALLCHAT_COMMAND") or ""))\n'
         status, updated, _ = self.api.patch(
             f"/api/users/{tool_id}", json={"tool": {"code": new_code}}
         )
         self.assertEqual(status, 200, updated)
-        self.assertTrue(updated["user"]["tool"]["scriptPath"].endswith(".py"))
+        self.assertNotIn("scriptPath", updated["user"]["tool"])
+        wait_for(
+            lambda: py_path.is_file() and "v2:" in py_path.read_text(encoding="utf-8"),
+            label="client tool script updated",
+        )
+        self.assertTrue(server_py.is_file())
+        self.assertEqual(server_py.read_text(encoding="utf-8"), new_code)
         test = self.api.post(
             f"/api/tools/{tool_id}/test", json={"text": f"@{handle} again"}
         )[1]
         self.assertIn("v2:again", test["output"])
 
-        # Switching to Bash writes a .sh script and updates the auto command.
+        # Switching to Bash writes a .sh script and removes the old .py file.
         bash_code = 'printf "bash:%s" "$ALLCHAT_COMMAND"'
         status, updated, _ = self.api.patch(
             f"/api/users/{tool_id}",
@@ -1684,16 +1799,19 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 200, updated)
         config = updated["user"]["tool"]
         self.assertTrue(config["command"].startswith("bash "))
-        self.assertTrue(config["scriptPath"].endswith(".sh"))
+        sh_path = tools_dir / f"{handle}.sh"
+        server_sh = server_tools_dir / f"{handle}.sh"
+        wait_for(lambda: sh_path.is_file(), label="client bash tool script saved")
         self.assertFalse(py_path.exists())
-        sh_path = pathlib.Path(config["scriptPath"])
+        self.assertTrue(server_sh.is_file())
+        self.assertFalse(server_py.exists())
         test = self.api.post(
             f"/api/tools/{tool_id}/test", json={"text": f"@{handle} yo"}
         )[1]
         self.assertIn("bash:yo", test["output"])
 
-        # Switch to command mode with a custom command; the script stays saved
-        # so the tool can be switched back to code mode.
+        # Switch to command mode with a custom command; code stays stored so
+        # the tool can switch back, while the client removes the script file.
         status, updated, _ = self.api.patch(
             f"/api/users/{tool_id}",
             json={"tool": {"mode": "command", "command": 'printf "cmd:%s" "$ALLCHAT_COMMAND"'}},
@@ -1701,6 +1819,9 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 200, updated)
         self.assertEqual(updated["user"]["tool"]["mode"], "command")
         self.assertTrue(updated["user"]["tool"]["command"].startswith("printf"))
+        self.assertIn("code", updated["user"]["tool"])
+        wait_for(lambda: not sh_path.exists(), label="client script removed in command mode")
+        self.assertFalse(server_sh.exists())
         test = self.api.post(
             f"/api/tools/{tool_id}/test", json={"text": f"@{handle} one"}
         )[1]
@@ -1716,6 +1837,8 @@ class RelayTest(unittest.TestCase):
             f"/api/tools/{tool_id}/test", json={"text": f"@{handle} two"}
         )[1]
         self.assertEqual(test["output"], "bash:two")
+        wait_for(lambda: sh_path.is_file(), label="client script restored in code mode")
+        self.assertTrue(server_sh.is_file())
 
         # Code mode requires actual code.
         status, _, _ = self.api.post(
@@ -1724,10 +1847,11 @@ class RelayTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
-        # Deleting the tool removes the saved script.
+        # Deleting the tool removes the saved client script.
         status, _, _ = self.api.delete(f"/api/users/{tool_id}")
         self.assertEqual(status, 200)
-        self.assertFalse(sh_path.exists())
+        wait_for(lambda: not sh_path.exists(), label="client script removed with tool")
+        self.assertFalse(server_sh.exists())
 
         # Invalid language and oversized code are rejected without creating a user.
         status, _, _ = self.api.post(

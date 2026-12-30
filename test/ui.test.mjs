@@ -425,6 +425,46 @@ async function main() {
     check(await page.evaluate(() => /Agents & tools/i.test(document.querySelector('.modal-head h2')?.textContent || '')), 'rail agents button opens the agents & tools modal');
     check(await page.evaluate(() => document.querySelectorAll('#agentGrid .agent-option').length >= 4), 'agents modal lists people and tools');
     check(await page.evaluate(() => /Ops/.test(document.querySelector('#agentGrid').innerText) && /Bob Li/.test(document.querySelector('#agentGrid').innerText)), 'agents modal includes teammates and own tools');
+    await page.click('#modalRoot [data-action="open-tool-create"]');
+    await page.waitForSelector('#toolEditorForm', { timeout: 5_000 });
+    check(await page.evaluate(() => {
+      const tabs = [...document.querySelectorAll('#toolEditorForm .create-mode-tab')];
+      return tabs.length === 2
+        && tabs[0].classList.contains('is-active')
+        && /Write it myself/i.test(tabs[0].innerText)
+        && Boolean(document.querySelector('#toolEditorForm [data-action="open-tool-builder"]'));
+    }), 'Create tool page offers manual and agent modes');
+    await page.waitForSelector('#toolTemplatePicker .tool-template-card', { timeout: 5_000 });
+    const templateCount = await page.$$eval('#toolTemplatePicker .tool-template-card', (nodes) => nodes.length);
+    check(templateCount >= 5, `Create tool page lists default tool templates (${templateCount})`);
+    await page.click('#toolTemplatePicker [data-id="pg"]');
+    const applied = await page.evaluate(() => ({
+      active: Boolean(document.querySelector('#toolTemplatePicker .tool-template-card.is-active')),
+      handle: document.querySelector('#toolHandle')?.value || '',
+      code: document.querySelector('#toolCode')?.value || '',
+      env: [...document.querySelectorAll('#toolEnvRows .tool-env-row')].map((row) => ({
+        key: row.querySelector('.tool-env-key')?.value,
+        value: row.querySelector('.tool-env-value')?.value,
+      })),
+    }));
+    check(applied.active && applied.handle.length >= 2 && applied.code.includes('ALLCHAT_COMMAND'), `applying a default tool template prefills the editor (${applied.handle})`);
+    check(applied.env.some((row) => row.key === 'PGHOST' && row.value === '127.0.0.1') && applied.env.some((row) => row.key === 'PGDATABASE'), 'template connection settings populate the env editor');
+    const envBefore = await page.$$eval('#toolEnvRows .tool-env-row', (rows) => rows.length);
+    await page.click('#toolEditorForm [data-action="add-tool-env-row"]');
+    const envAfter = await page.$$eval('#toolEnvRows .tool-env-row', (rows) => rows.length);
+    check(envAfter === envBefore + 1, 'tool editor can add environment variables');
+    await page.click('#toolEnvRows .tool-env-row:last-child [data-action="remove-tool-env-row"]');
+    check((await page.$$eval('#toolEnvRows .tool-env-row', (rows) => rows.length)) === envBefore, 'tool editor can remove environment variables');
+    await page.click('#toolEditorForm [data-action="open-tool-builder"]');
+    await page.waitForSelector('#toolBuilderForm', { timeout: 5_000 });
+    check(await page.evaluate(() => Boolean(document.querySelector('#toolBuilderDescription')) && document.querySelector('#toolBuilderForm').innerText.includes('Generate tool') && document.querySelector('#toolBuilderForm .create-mode-tab.is-active')?.innerText.includes('Create with agent')), 'Create with agent tab opens the tool builder modal');
+    await page.click('#toolBuilderForm [data-action="open-tool-create"]');
+    await page.waitForSelector('#toolEditorForm', { timeout: 5_000 });
+    check(await page.evaluate(() => Boolean(document.querySelector('#toolEditorForm #toolHandle'))), 'tool builder can switch back to the manual editor');
+    await page.keyboard.press('Escape');
+    await sleep(150);
+    await page.click('#rail-agents');
+    await page.waitForSelector('#modalRoot .agent-grid', { timeout: 5_000 });
     await page.evaluate(() => {
       const chip = [...document.querySelectorAll('#modalRoot .filter-chip')].find((node) => /Tools/i.test(node.textContent));
       chip?.click();
@@ -433,6 +473,7 @@ async function main() {
     await page.click('#agentGrid [data-action="edit-user"]');
     await page.waitForSelector('#toolEditorForm', { timeout: 5_000 });
     check(await page.evaluate(() => /Edit tool/i.test(document.querySelector('.modal-head h2')?.textContent || '') || document.querySelectorAll('#toolEditorForm input, #toolEditorForm textarea, #toolEditorForm select').length >= 5), 'tool edit modal opens from the agents list');
+    check(await page.evaluate(() => Boolean(document.querySelector('#toolFixInput')) && /Change with agent/i.test(document.querySelector('#toolEditorForm [data-action="tool-fix"]')?.textContent || '')), 'tool editor offers Change with agent');
     await page.keyboard.press('Escape');
     await sleep(150);
 
