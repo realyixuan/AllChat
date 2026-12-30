@@ -588,6 +588,12 @@ async function main() {
     await clickRoomByName('allchat-dev');
     check((await page.$$('.conn-pill')).length === 0, 'header has no presence pill');
     await sleep(250);
+    check(await page.evaluate(() => {
+      const row = document.querySelector('.msg-row:not(.msg-row-self)');
+      return Boolean(row?.querySelector('.act-btn[data-action="mention-author"]'))
+        && !document.querySelector('.msg-row .act-btn[data-action="msg-menu"]')
+        && !document.getElementById('popoverRoot');
+    }), 'message actions live in the hover strip with an @ button and no secondary menu');
     const askBtnExists = await page.evaluate(() => Boolean(document.querySelector('.msg-row:not(.msg-row-self) .act-btn.ask-agent')));
     if (askBtnExists) {
       try {

@@ -78,7 +78,6 @@ const ui = {
   panelView: 'info',
   sidebarOpen: mqWide.matches,
   noticeOpen: false,
-  popover: null,
   modal: null,
   lastFocus: null,
   showAllMembers: false,
@@ -632,11 +631,15 @@ function buildMessageRow(message, previous = null) {
   const actions = [];
   actions.push(`<button type="button" class="act-btn" data-action="start-reply" data-msg="${esc(message.id)}" aria-label="${esc(t('chat.reply'))}" title="${esc(t('chat.reply'))}">${icon('reply')}</button>`);
   actions.push(`<button type="button" class="act-btn" data-action="copy-msg" data-msg="${esc(message.id)}" aria-label="${esc(t('chat.copy'))}" title="${esc(t('chat.copyText'))}">${icon('copy')}</button>`);
+  const mentionAuthor = getUser(message.authorId);
+  if (mentionAuthor?.handle) {
+    const mentionLabel = t('chat.mentionHandle', { handle: mentionAuthor.handle });
+    actions.push(`<button type="button" class="act-btn" data-action="mention-author" data-msg="${esc(message.id)}" aria-label="${esc(mentionLabel)}" title="${esc(mentionLabel)}">${icon('at')}</button>`);
+  }
   const meUser = me();
   if (author.id !== state.meId && author.kind === 'human' && meUser?.kind === 'human' && meUser.agent?.enabled) {
     actions.push(`<button type="button" class="act-btn ask-agent" data-action="ask-agent-msg" data-msg="${esc(message.id)}" aria-label="${esc(t('chat.runMyAgent'))}" title="${esc(t('chat.runMyAgent'))}">${icon('sparkles')}</button>`);
   }
-  actions.push(`<button type="button" class="act-btn" data-action="msg-menu" data-msg="${esc(message.id)}" aria-label="${esc(t('chat.more'))}">${icon('more', 'fill')}</button>`);
 
   const head = `<div class="msg-head">
     <span class="msg-author">${esc(author.displayName)}</span>
@@ -2259,46 +2262,6 @@ function markAllNoticesRead() {
 }
 
 // ---------------------------------------------------------------------------
-// Popover (message actions menu)
-// ---------------------------------------------------------------------------
-
-function renderPopover() {
-  const root = $('#popoverRoot');
-  if (!root) return;
-  const pop = ui.popover;
-  if (!pop) {
-    root.innerHTML = '';
-    return;
-  }
-  const message = (state.messages.get(state.activeRoomId) || []).find((m) => m.id === pop.msgId);
-  if (!message) {
-    ui.popover = null;
-    root.innerHTML = '';
-    return;
-  }
-  const author = getUser(message.authorId);
-  const meUser = me();
-  const askAgent = author && author.id !== state.meId && author.kind === 'human' && meUser?.agent?.enabled;
-  root.innerHTML = `<div class="msg-popover msg-menu" style="top:${pop.top}px;left:${pop.left}px" role="menu" aria-label="${esc(t('chat.more'))}">
-    <button type="button" data-action="copy-msg" data-msg="${esc(message.id)}" role="menuitem">${icon('copy')}${esc(t('chat.copyText'))}</button>
-    <button type="button" data-action="start-reply" data-msg="${esc(message.id)}" role="menuitem">${icon('reply')}${esc(t('chat.reply'))}</button>
-    ${author?.handle ? `<button type="button" data-action="mention-author" data-msg="${esc(message.id)}" role="menuitem">${icon('at')}${esc(t('chat.mentionHandle', { handle: author.handle }))}</button>` : ''}
-    ${askAgent ? `<button type="button" data-action="ask-agent-msg" data-msg="${esc(message.id)}" role="menuitem">${icon('sparkles')}${esc(t('chat.runMyAgent'))}</button>` : ''}
-  </div>`;
-}
-
-function openMsgMenu(btn, msgId) {
-  const rect = btn.getBoundingClientRect();
-  const width = 196;
-  const height = 160;
-  const left = clamp(rect.right - width, 8, window.innerWidth - width - 8);
-  let top = rect.bottom + 6;
-  if (top + height > window.innerHeight - 8) top = rect.top - height - 6;
-  ui.popover = { type: 'menu', msgId, top: Math.max(8, top), left };
-  renderPopover();
-}
-
-// ---------------------------------------------------------------------------
 // Modals
 // ---------------------------------------------------------------------------
 
@@ -3848,11 +3811,6 @@ function handleClick(event) {
     closeModal();
     return;
   }
-  const prevPopover = ui.popover;
-  if (ui.popover && !target.closest('.msg-popover')) {
-    ui.popover = null;
-    renderPopover();
-  }
   if (ui.noticeOpen && !target.closest('#noticePopover') && !target.closest('[data-action="toggle-notices"]')) {
     ui.noticeOpen = false;
     renderNotice();
@@ -3958,8 +3916,6 @@ function handleClick(event) {
       const message = activeMessages().find((m) => m.id === el.dataset.msg);
       if (!message) break;
       state.replyTo = message.id;
-      ui.popover = null;
-      renderPopover();
       hideMentionPop();
       renderComposer();
       $('#composerInput')?.focus();
@@ -3977,8 +3933,6 @@ function handleClick(event) {
       const message = activeMessages().find((m) => m.id === el.dataset.msg);
       if (!message) break;
       void copyText(message.text || '').then((ok) => showToast(ok ? t('common.copied') : t('status.copyFailed'), ok ? 'success' : 'error'));
-      ui.popover = null;
-      renderPopover();
       break;
     }
     case 'mention-author': {
@@ -3989,22 +3943,11 @@ function handleClick(event) {
         $('#composerInput')?.focus();
         updateMentionPop();
       }
-      ui.popover = null;
-      renderPopover();
       break;
     }
     case 'ask-agent-msg': {
       const message = activeMessages().find((m) => m.id === el.dataset.msg);
-      ui.popover = null;
-      renderPopover();
       if (message) void runAgentForMessage(state.meId, message);
-      break;
-    }
-    case 'msg-menu': {
-      if (prevPopover && prevPopover.type === 'menu' && prevPopover.msgId === el.dataset.msg) {
-        ui.popover = null;
-        renderPopover();
-      } else openMsgMenu(el, el.dataset.msg);
       break;
     }
     case 'send-message':
@@ -4098,10 +4041,6 @@ function handleClick(event) {
     }
     case 'toggle-notices':
       ui.noticeOpen = !ui.noticeOpen;
-      if (ui.noticeOpen) {
-        ui.popover = null;
-        renderPopover();
-      }
       renderNotice();
       break;
     case 'mark-all-read':
@@ -4331,11 +4270,6 @@ function handleKeydown(event) {
       closeModal();
       return;
     }
-    if (ui.popover) {
-      ui.popover = null;
-      renderPopover();
-      return;
-    }
     if (ui.noticeOpen) {
       ui.noticeOpen = false;
       renderNotice();
@@ -4437,10 +4371,6 @@ function bindGlobalEvents() {
   const scrollerEl = $('#msgScroll');
   if (scrollerEl) {
     scrollerEl.addEventListener('scroll', () => {
-      if (ui.popover) {
-        ui.popover = null;
-        renderPopover();
-      }
       const room = activeRoom();
       if (room) {
         scrollMemory.set(room.id, { top: scrollerEl.scrollTop });

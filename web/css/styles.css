@@ -543,18 +543,6 @@ a { color: var(--accent-hover); }
 /* ---------- Overlays: scrim, popovers, notices, toast ---------- */
 .scrim { position: fixed; inset: 0; z-index: 50; background: color-mix(in oklab, var(--fg) 40%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--motion-base) var(--ease-standard); }
 .scrim.show { opacity: 1; pointer-events: auto; }
-.popover-root { position: fixed; inset: 0; z-index: 90; pointer-events: none; }
-.msg-popover { position: fixed; pointer-events: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-pop); animation: popIn 150ms var(--ease-standard); }
-.react-pop { display: flex; align-items: center; gap: 2px; padding: 5px; }
-.react-pop button { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 8px; font-size: 18px; line-height: 1; transition: background-color var(--motion-fast), transform var(--motion-fast); }
-.react-pop button:hover { background: var(--bg); transform: translateY(-1px); }
-.msg-menu { width: 176px; padding: 5px; }
-.msg-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px; padding: 0 9px; border-radius: 8px; color: var(--fg); font-size: 12.5px; font-weight: 600; text-align: left; }
-.msg-menu button:hover { background: var(--bg); }
-.msg-menu button .icon { width: 16px; height: 16px; color: var(--fg-2); }
-.msg-menu button.danger { color: var(--danger-ink); }
-.msg-menu button.danger .icon { color: var(--danger-ink); }
-.msg-menu button.danger:hover { background: color-mix(in oklab, var(--danger) 9%, var(--surface)); }
 .notice-popover { position: fixed; left: 80px; top: 74px; z-index: 85; width: min(352px, calc(100vw - 96px)); max-height: min(72dvh, 520px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-pop); transform-origin: top left; animation: popIn 180ms var(--ease-standard); }
 .notice-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 10px 10px 16px; border-bottom: 1px solid var(--border-soft); }
 .notice-head h2 { margin: 0; color: var(--fg); font: 600 15px/1.3 var(--font-display); letter-spacing: -0.01em; }
